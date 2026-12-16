@@ -24,6 +24,7 @@ $sources = @(
     (Join-Path $srcDir "Models.cs"),
     (Join-Path $srcDir "SecurityGuard.cs"),
     (Join-Path $srcDir "CredentialVault.cs"),
+    (Join-Path $srcDir "AddressBook.cs"),
     (Join-Path $srcDir "RdpConfigBuilder.cs"),
     (Join-Path $srcDir "ProfileStore.cs"),
     (Join-Path $srcDir "PeerDiscovery.cs"),

@@ -131,6 +131,79 @@ namespace SecureRdpManager
             }
         }
 
+        // ---------------------------------------------------------------- OneLink unattended passwords
+
+        private static string OneLinkTarget(string partnerId)
+        {
+            string id = RemoteProtocol.NormalizeDigits(partnerId);
+            if (id.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
+            return "OneLink/" + id;
+        }
+
+        /// <summary>Remembers a partner PC's unattended password in Windows Credential Manager (this user only).</summary>
+        public static void SaveOneLinkPassword(string partnerId, string password)
+        {
+            if (string.IsNullOrEmpty(password)) throw new ArgumentException("Password cannot be empty.");
+            byte[] secret = Encoding.Unicode.GetBytes(password);
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                ptr = Marshal.AllocHGlobal(secret.Length);
+                Marshal.Copy(secret, 0, ptr, secret.Length);
+                var credential = new CREDENTIAL
+                {
+                    Type = CRED_TYPE_GENERIC,
+                    TargetName = OneLinkTarget(partnerId),
+                    UserName = "OneLink",
+                    CredentialBlob = ptr,
+                    CredentialBlobSize = (uint)secret.Length,
+                    Persist = CRED_PERSIST_LOCAL_MACHINE,
+                    Comment = "OneLink unattended access password"
+                };
+                if (!CredWriteW(ref credential, 0))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to save the password to Windows Credential Manager.");
+            }
+            finally
+            {
+                if (ptr != IntPtr.Zero)
+                {
+                    for (int i = 0; i < secret.Length; i++) Marshal.WriteByte(ptr, i, 0);
+                    Marshal.FreeHGlobal(ptr);
+                }
+                Array.Clear(secret, 0, secret.Length);
+            }
+        }
+
+        public static bool TryGetOneLinkPassword(string partnerId, out string password)
+        {
+            password = null;
+            IntPtr credPtr = IntPtr.Zero;
+            try
+            {
+                if (!CredReadW(OneLinkTarget(partnerId), CRED_TYPE_GENERIC, 0, out credPtr)) return false;
+                CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(credPtr, typeof(CREDENTIAL));
+                if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0) return false;
+                password = Marshal.PtrToStringUni(cred.CredentialBlob, (int)cred.CredentialBlobSize / 2);
+                return !string.IsNullOrEmpty(password);
+            }
+            catch { return false; }
+            finally
+            {
+                if (credPtr != IntPtr.Zero) CredFree(credPtr);
+            }
+        }
+
+        public static bool HasOneLinkPassword(string partnerId)
+        {
+            string unused;
+            return TryGetOneLinkPassword(partnerId, out unused);
+        }
+
+        public static void DeleteOneLinkPassword(string partnerId)
+        {
+            try { CredDeleteW(OneLinkTarget(partnerId), CRED_TYPE_GENERIC, 0); } catch { }
+        }
+
         public static bool DeleteCredential(string host)
         {
             if (string.IsNullOrWhiteSpace(host))

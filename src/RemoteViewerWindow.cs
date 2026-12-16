@@ -66,6 +66,9 @@ namespace SecureRdpManager
         private long _bytesInWindow;
         private DateTime _statsWindowStart = DateTime.UtcNow;
 
+        /// <summary>The partner PC accepted us. Argument: its computer name. Raised on the UI thread.</summary>
+        public event Action<string> Authenticated;
+
         public RemoteViewerWindow(string primaryRelayUrl, string fallbackRelayUrl, string relaySecret, string partnerId, string sessionPin, string viewerName)
         {
             _primaryRelayUrl = primaryRelayUrl;
@@ -490,6 +493,8 @@ namespace SecureRdpManager
                                 Title = AppVersion.ProductName + " — " + (string.IsNullOrWhiteSpace(msg) ? _partnerId : msg) + " (" + _partnerId + ")";
                                 SetStatusPill("● Live (" + relayHost + ")", true);
                                 _overlayPanel.Visibility = Visibility.Collapsed;
+                                var h = Authenticated;
+                                if (h != null) { try { h(msg); } catch { } }
                             });
 
                             // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames

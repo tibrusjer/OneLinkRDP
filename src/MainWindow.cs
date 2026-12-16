@@ -67,6 +67,11 @@ namespace SecureRdpManager
         private TextBox _partnerIdInput;
         private TextBox _partnerPinInput;
         private TextBlock _connectHintText;
+        private readonly AddressBookStore _addressBookStore = new AddressBookStore();
+        private List<AddressBookEntry> _addressBook;
+        private StackPanel _addressBookPanel;
+        private TextBlock _addressBookEmptyText;
+        private CheckBox _rememberPasswordCheck;
 
         // Home — Bottom Quick Info
         private TextBlock _homeFooterHint;
@@ -644,6 +649,40 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             cBtnGrid.Children.Add(pasteGoBtn);
             cStack.Children.Add(cBtnGrid);
 
+            _rememberPasswordCheck = UiTheme.CreateCheckBox("Remember unattended passwords on this PC");
+            _rememberPasswordCheck.Margin = new Thickness(2, 10, 0, 0);
+            _rememberPasswordCheck.IsChecked = true;
+            _rememberPasswordCheck.ToolTip = "Saved in Windows Credential Manager for your Windows account. Session PINs are never saved.";
+            cStack.Children.Add(_rememberPasswordCheck);
+
+            // Address book: favorites and recent partner PCs
+            cStack.Children.Add(new TextBlock
+            {
+                Text = "Recent & favorites",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = UiTheme.TextMuted,
+                Margin = new Thickness(2, 18, 0, 6)
+            });
+            _addressBookEmptyText = new TextBlock
+            {
+                Text = "Computers you connect to show up here. Star the ones you use often.",
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 0, 0, 0)
+            };
+            cStack.Children.Add(_addressBookEmptyText);
+            _addressBookPanel = new StackPanel();
+            cStack.Children.Add(new ScrollViewer
+            {
+                Content = _addressBookPanel,
+                MaxHeight = 260,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            });
+            _addressBook = _smokeTestMode ? new List<AddressBookEntry>() : _addressBookStore.Load();
+            RefreshAddressBookUi();
+
             Grid.SetColumn(ctrlCard, 2);
             twoCol.Children.Add(ctrlCard);
             rootStack.Children.Add(twoCol);
@@ -1205,6 +1244,19 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     partnerId,
                     pin,
                     Environment.MachineName);
+                bool isPassword = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.UnattendedPassword;
+                bool remember = isPassword && _rememberPasswordCheck.IsChecked == true;
+                viewer.Authenticated += remoteName =>
+                {
+                    AddressBookStore.RecordConnection(_addressBook, partnerId, remoteName, DateTime.UtcNow);
+                    _addressBookStore.Save(_addressBook);
+                    if (remember)
+                    {
+                        try { CredentialVault.SaveOneLinkPassword(partnerId, pin); }
+                        catch (Exception ex) { SetStatus("Could not remember the password: " + ex.Message); }
+                    }
+                    RefreshAddressBookUi();
+                };
                 viewer.Show();
                 SetStatus("Opened internet remote control session for " + RemoteProtocol.FormatPartnerId(partnerId) + ".");
             }
@@ -1212,6 +1264,188 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 MessageBox.Show("Could not open remote viewer:\n\n" + ex.Message, "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        // ------------------------------------------------------------------ address book
+
+        private void RefreshAddressBookUi()
+        {
+            if (_addressBookPanel == null) return;
+            _addressBookPanel.Children.Clear();
+            _addressBookEmptyText.Visibility = _addressBook.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            foreach (AddressBookEntry entry in _addressBook)
+                _addressBookPanel.Children.Add(BuildAddressBookRow(entry));
+        }
+
+        private UIElement BuildAddressBookRow(AddressBookEntry entry)
+        {
+            bool hasPassword = !_smokeTestMode && CredentialVault.HasOneLinkPassword(entry.PartnerId);
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var star = UiTheme.CreateGhostButton(entry.Favorite ? "★" : "☆");
+            star.FontSize = 15;
+            star.Padding = new Thickness(6, 2, 6, 2);
+            star.Foreground = entry.Favorite ? UiTheme.AccentAmberText : UiTheme.TextMuted;
+            star.ToolTip = entry.Favorite ? "Remove from favorites" : "Add to favorites";
+            star.Click += (s, e) =>
+            {
+                entry.Favorite = !entry.Favorite;
+                AddressBookStore.Sort(_addressBook);
+                _addressBookStore.Save(_addressBook);
+                RefreshAddressBookUi();
+            };
+            Grid.SetColumn(star, 0);
+            grid.Children.Add(star);
+
+            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) };
+            text.Children.Add(new TextBlock
+            {
+                Text = entry.DisplayName,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiTheme.TextPrimary,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            string sub = entry.DisplayId;
+            if (entry.LastConnectedUtc > DateTime.MinValue) sub += "  ·  " + FormatLastUsed(entry.LastConnectedUtc);
+            if (hasPassword) sub += "  ·  password saved";
+            text.Children.Add(new TextBlock { Text = sub, FontSize = 11.5, Foreground = UiTheme.TextMuted });
+            Grid.SetColumn(text, 1);
+            grid.Children.Add(text);
+
+            var connect = UiTheme.CreateSecondaryButton("Connect");
+            connect.FontSize = 12;
+            connect.Padding = new Thickness(10, 4, 10, 4);
+            connect.Click += (s, e) => ConnectToAddressBookEntry(entry);
+            Grid.SetColumn(connect, 2);
+            grid.Children.Add(connect);
+
+            var more = UiTheme.CreateGhostButton("⋯");
+            more.FontSize = 14;
+            more.Padding = new Thickness(8, 2, 8, 2);
+            more.Margin = new Thickness(4, 0, 0, 0);
+            more.ToolTip = "Rename, forget password, remove";
+            var menu = new ContextMenu();
+            var rename = new MenuItem { Header = "Rename..." };
+            rename.Click += (s, e) => RenameAddressBookEntry(entry);
+            menu.Items.Add(rename);
+            if (hasPassword)
+            {
+                var forget = new MenuItem { Header = "Forget saved password" };
+                forget.Click += (s, e) =>
+                {
+                    CredentialVault.DeleteOneLinkPassword(entry.PartnerId);
+                    SetStatus("Forgot the saved password for " + entry.DisplayName + ".");
+                    RefreshAddressBookUi();
+                };
+                menu.Items.Add(forget);
+            }
+            var remove = new MenuItem { Header = "Remove from list" };
+            remove.Click += (s, e) =>
+            {
+                CredentialVault.DeleteOneLinkPassword(entry.PartnerId);
+                _addressBook.Remove(entry);
+                _addressBookStore.Save(_addressBook);
+                RefreshAddressBookUi();
+            };
+            menu.Items.Add(remove);
+            more.ContextMenu = menu;
+            more.Click += (s, e) => { menu.PlacementTarget = more; menu.IsOpen = true; };
+            Grid.SetColumn(more, 3);
+            grid.Children.Add(more);
+
+            var row = new Border
+            {
+                Background = UiTheme.BgInput,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 6, 8, 6),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = grid,
+                ToolTip = "Double-click to connect"
+            };
+            row.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) ConnectToAddressBookEntry(entry); };
+            return row;
+        }
+
+        private static string FormatLastUsed(DateTime utc)
+        {
+            TimeSpan ago = DateTime.UtcNow - utc;
+            if (ago.TotalMinutes < 1) return "just now";
+            if (ago.TotalHours < 1) return (int)ago.TotalMinutes + " min ago";
+            if (ago.TotalDays < 1) return (int)ago.TotalHours + " h ago";
+            if (ago.TotalDays < 2) return "yesterday";
+            return utc.ToLocalTime().ToString("d MMM");
+        }
+
+        /// <summary>Fills in the ID (and a saved password). Connects at once when a password is saved.</summary>
+        private void ConnectToAddressBookEntry(AddressBookEntry entry)
+        {
+            _partnerIdInput.Text = entry.DisplayId;
+            string saved;
+            if (CredentialVault.TryGetOneLinkPassword(entry.PartnerId, out saved))
+            {
+                _partnerPinInput.Text = saved;
+                ConnectToPartner_Click(this, new RoutedEventArgs());
+                _partnerPinInput.Clear(); // don't leave the password on screen
+                return;
+            }
+            _partnerPinInput.Clear();
+            _partnerPinInput.Focus();
+            SetStatus("Enter the PIN or password for " + entry.DisplayName + ", then click Connect.");
+        }
+
+        private void RenameAddressBookEntry(AddressBookEntry entry)
+        {
+            string name = PromptForText("Rename computer", "Name for " + entry.DisplayId + ":", entry.DisplayName);
+            if (name == null) return;
+            AddressBookStore.Rename(entry, name);
+            _addressBookStore.Save(_addressBook);
+            RefreshAddressBookUi();
+        }
+
+        /// <summary>Small modal text prompt. Returns null when cancelled.</summary>
+        private string PromptForText(string title, string label, string initial)
+        {
+            var w = new Window
+            {
+                Title = title,
+                Width = 380,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var stack = new StackPanel { Margin = new Thickness(20) };
+            var box = UiTheme.CreateTextBox();
+            box.Text = initial ?? "";
+            box.MaxLength = AddressBookStore.MaxNameLength;
+            stack.Children.Add(UiTheme.WrapField(label, box));
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = UiTheme.CreateSecondaryButton("Cancel");
+            cancel.Padding = new Thickness(12, 6, 12, 6);
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            cancel.IsCancel = true;
+            var ok = UiTheme.CreatePrimaryButton("Save");
+            ok.Padding = new Thickness(12, 6, 12, 6);
+            ok.IsDefault = true;
+            string result = null;
+            ok.Click += (s, e) => { result = box.Text; w.Close(); };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(ok);
+            stack.Children.Add(buttons);
+            w.Content = stack;
+            w.Loaded += (s, e) => { box.Focus(); box.SelectAll(); };
+            w.ShowDialog();
+            return result;
         }
 
         // =========================================================================

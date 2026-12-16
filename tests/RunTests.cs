@@ -342,6 +342,7 @@ public static class TestRunner
 
         RunRemoteSecurityTests();
         RunUnattendedTests();
+        RunAddressBookTests();
 
         byte[] mBytes = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, 32768, 16384, -120);
         RemoteMouseAction mAct; ushort mx, my; int mw;
@@ -985,6 +986,45 @@ public static class TestRunner
         {
             host.Dispose();
         }
+    }
+
+    // 18. Address book: recents and favorites
+    private static void RunAddressBookTests()
+    {
+        var list = new List<AddressBookEntry>();
+        DateTime t0 = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+        AddressBookStore.RecordConnection(list, "482 915 307", "OFFICE-PC", t0);
+        AddressBookStore.RecordConnection(list, "111222333", "LAPTOP", t0.AddMinutes(5));
+        Assert(list.Count == 2 && list[0].PartnerId == "111222333" && list[1].Name == "OFFICE-PC",
+            "Address book: newest connection first, named after the remote computer");
+        AddressBookStore.RecordConnection(list, "482915307", "OFFICE-PC", t0.AddMinutes(10));
+        Assert(list.Count == 2 && list[0].PartnerId == "482915307", "Address book: reconnecting moves a PC to the top without duplicating it");
+
+        AddressBookStore.Rename(list[0], "  Mum's PC\n ");
+        AddressBookStore.RecordConnection(list, "482915307", "DESKTOP-XYZ", t0.AddMinutes(20));
+        Assert(list[0].Name == "Mum's PC" && list[0].NameSetByUser, "Address book: a user's name is kept and cleaned of control characters");
+
+        list[1].Favorite = true; // LAPTOP
+        for (int i = 0; i < AddressBookStore.MaxRecents + 5; i++)
+            AddressBookStore.RecordConnection(list, (500000000 + i).ToString(), "PC" + i, t0.AddHours(1 + i));
+        Assert(list[0].PartnerId == "111222333" && list[0].Favorite, "Address book: favorites stay on top");
+        Assert(list.Count == AddressBookStore.MaxRecents + 1 && AddressBookStore.Find(list, "111222333") != null &&
+               AddressBookStore.Find(list, "482915307") == null,
+            "Address book: only the newest recents are kept, favorites never drop off");
+
+        string path = Path.Combine(Path.GetTempPath(), "onelink-ab-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var store = new AddressBookStore(path);
+            store.Save(list);
+            var back = store.Load();
+            Assert(back.Count == list.Count && back[0].PartnerId == "111222333" && back[0].Favorite &&
+                   !File.ReadAllText(path).Contains("assword"),
+                "Address book: saves and loads, and the file holds no passwords");
+            File.WriteAllText(path, "garbage");
+            Assert(store.Load().Count == 0, "Address book: a corrupt file loads as empty");
+        }
+        finally { try { File.Delete(path); } catch { } }
     }
 
     // 17. Unattended access: permanent password next to the session PIN
