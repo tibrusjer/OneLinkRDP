@@ -505,6 +505,17 @@ namespace SecureRdpManager
         /// <summary>Game-mode encoder, set while video streaming runs (for status / tests).</summary>
         public string VideoEncoderName { get; private set; }
 
+        /// <summary>Counters from the last game-mode stream (for diagnostics and tests).</summary>
+        public string VideoDiagnostics
+        {
+            get
+            {
+                return "captures " + _vdFrame + " frame/" + _vdNoChange + " same/" + _vdLost + " lost/" + _vdFailed + " failed, recreated " + _vdRecreate +
+                    ", encoded " + _vdEncoded + " (" + _vdEmpty + " empty), bitrate changes " + _vdRate + ", skipped idle " + _vdIdle;
+            }
+        }
+        private int _vdFrame, _vdNoChange, _vdLost, _vdFailed, _vdRecreate, _vdEncoded, _vdEmpty, _vdRate, _vdIdle;
+
         public event Action<string> StatusChanged;
         public event Action<string> ViewerConnected;
         public event Action ViewerDisconnected;
@@ -1220,6 +1231,14 @@ namespace SecureRdpManager
             }, stToken);
         }
 
+        /// <summary>Sleeps until the token is cancelled or the time passes. A token whose source was already disposed counts as cancelled.</summary>
+        private static bool WaitCancelled(CancellationToken token, int ms)
+        {
+            if (token.IsCancellationRequested) return true;
+            try { return token.WaitHandle.WaitOne(ms); }
+            catch (ObjectDisposedException) { return true; }
+        }
+
         private void CaptureThreadMain(CancellationToken streamToken, CancellationToken sessionToken)
         {
             while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
@@ -1228,7 +1247,7 @@ namespace SecureRdpManager
                 if (video) VideoStreamLoop(streamToken, sessionToken);
                 else RegionStreamLoop(streamToken, sessionToken);
                 // A loop that ended without a mode switch hit an error: don't spin
-                if (video == _videoMode && streamToken.WaitHandle.WaitOne(250)) break;
+                if (video == _videoMode && WaitCancelled(streamToken, 250)) break;
             }
         }
 
@@ -1274,7 +1293,7 @@ namespace SecureRdpManager
                         if (capturer == null)
                         {
                             // Secure desktop (UAC / lock screen) or a mode change in progress: retry shortly
-                            if (streamToken.WaitHandle.WaitOne(500)) break;
+                            if (WaitCancelled(streamToken, 500)) break;
                             continue;
                         }
                         tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
@@ -1288,7 +1307,7 @@ namespace SecureRdpManager
 
                     // Pace before capturing so the frame we send is as fresh as possible
                     long waitMs = MinUpdateIntervalMs - sinceSend.ElapsedMilliseconds;
-                    if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
+                    if (waitMs > 0 && WaitCancelled(streamToken, (int)waitMs)) break;
 
                     CaptureStatus st = capturer.Capture(tracker, 100, ref cursor);
                     if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
@@ -1300,7 +1319,7 @@ namespace SecureRdpManager
                     }
                     if (st == CaptureStatus.Failed)
                     {
-                        if (streamToken.WaitHandle.WaitOne(100)) break;
+                        if (WaitCancelled(streamToken, 100)) break;
                         continue;
                     }
                     failures = 0;
@@ -1311,7 +1330,7 @@ namespace SecureRdpManager
                     bool cursorMoved = !cursor.SameAs(sentCursor);
                     if (!keyframe && dirty.Count == 0 && !cursorMoved)
                     {
-                        if (!capturer.BlocksUntilChange && streamToken.WaitHandle.WaitOne(40)) break;
+                        if (!capturer.BlocksUntilChange && WaitCancelled(streamToken, 40)) break;
                         continue;
                     }
 
@@ -1372,6 +1391,7 @@ namespace SecureRdpManager
             long lastPing = 0;
             var sinceSend = System.Diagnostics.Stopwatch.StartNew();
             bool timerRaised = false;
+            _vdFrame = _vdNoChange = _vdLost = _vdFailed = _vdRecreate = _vdEncoded = _vdEmpty = _vdRate = _vdIdle = 0;
 
             try
             {
@@ -1392,9 +1412,10 @@ namespace SecureRdpManager
                         if (tracker != null) { tracker.Dispose(); tracker = null; }
                         string err;
                         capturer = ScreenCapturerFactory.Create(wantMonitor, out err);
+                        _vdRecreate++;
                         if (capturer == null)
                         {
-                            if (streamToken.WaitHandle.WaitOne(500)) break;
+                            if (WaitCancelled(streamToken, 500)) break;
                             continue;
                         }
                         tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
@@ -1448,9 +1469,13 @@ namespace SecureRdpManager
 
                     int interval = abr.FrameIntervalMs;
                     long waitMs = interval - sinceSend.ElapsedMilliseconds;
-                    if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
+                    if (waitMs > 0 && WaitCancelled(streamToken, (int)waitMs)) break;
 
                     CaptureStatus st = capturer.Capture(tracker, settleFrames > 0 || keyframe ? interval : 100, ref cursor);
+                    if (st == CaptureStatus.Frame) _vdFrame++;
+                    else if (st == CaptureStatus.NoChange) _vdNoChange++;
+                    else if (st == CaptureStatus.AccessLost) _vdLost++;
+                    else _vdFailed++;
                     if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
                     {
                         capturer.Dispose();
@@ -1460,7 +1485,7 @@ namespace SecureRdpManager
                     }
                     if (st == CaptureStatus.Failed)
                     {
-                        if (streamToken.WaitHandle.WaitOne(100)) break;
+                        if (WaitCancelled(streamToken, 100)) break;
                         continue;
                     }
                     failures = 0;
@@ -1489,6 +1514,7 @@ namespace SecureRdpManager
 
                     if (!keyframe && !changed && settleFrames == 0)
                     {
+                        _vdIdle++;
                         if (cursorMoved)
                         {
                             SendEncryptedAsync(RemotePacketType.VideoFrame, PacketCodec.EncodeVideoFrame(header, null, 0, 0), sessionToken).GetAwaiter().GetResult();
@@ -1510,7 +1536,8 @@ namespace SecureRdpManager
 
                     byte[] h264 = encoder.Encode(nv12);
                     sinceSend.Restart();
-                    if (h264 == null || h264.Length == 0) continue;
+                    if (h264 == null || h264.Length == 0) { _vdEmpty++; continue; }
+                    _vdEncoded++;
                     if (h264.Length > PacketCodec.MaxVideoFrameBytes)
                     {
                         keyframe = true; // way over budget: drop it and resync
@@ -1523,6 +1550,7 @@ namespace SecureRdpManager
                     sentCursor = cursor;
                     if (abr.OnFrameSent(sendMs, Clock.ElapsedMilliseconds) && abr.Bitrate != encoder.Bitrate)
                     {
+                        _vdRate++;
                         if (!encoder.SetBitrate(abr.Bitrate))
                         {
                             encoder.Dispose(); // recreated at the new bitrate on the next pass
@@ -1622,7 +1650,7 @@ namespace SecureRdpManager
                         capture = LoopbackCapture.TryCreate(out err);
                         if (capture == null)
                         {
-                            if (token.WaitHandle.WaitOne(2000)) break; // no output device right now
+                            if (WaitCancelled(token, 2000)) break; // no output device right now
                             continue;
                         }
                         int rate = capture.SampleRate == 44100 || capture.SampleRate == 48000 ? capture.SampleRate : 48000;
@@ -1635,7 +1663,7 @@ namespace SecureRdpManager
                         }
                     }
 
-                    if (token.WaitHandle.WaitOne(10)) break;
+                    if (WaitCancelled(token, 10)) break;
                     pcm.Clear();
                     if (!capture.Read(pcm))
                     {

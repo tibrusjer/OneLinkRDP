@@ -1208,6 +1208,14 @@ namespace SecureRdpManager
             }
         }
 
+        /// <summary>Sleeps until the token is cancelled or the time passes. A token whose source was already disposed counts as cancelled.</summary>
+        private static bool WaitCancelled(CancellationToken token, int ms)
+        {
+            if (token.IsCancellationRequested) return true;
+            try { return token.WaitHandle.WaitOne(ms); }
+            catch (ObjectDisposedException) { return true; }
+        }
+
         /// <summary>Polls XInput ~125 times a second and sends each controller's state when it changes.</summary>
         private void GamepadLoop(CancellationToken token)
         {
@@ -1215,7 +1223,7 @@ namespace SecureRdpManager
             var known = new bool[GamepadCodec.MaxPads];
             var clock = Stopwatch.StartNew();
             long lastProbe = -10000;
-            while (!token.WaitHandle.WaitOne(8))
+            while (!WaitCancelled(token, 8))
             {
                 if (!_authenticated) continue;
                 bool probe = clock.ElapsedMilliseconds - lastProbe >= 2000;
@@ -1253,7 +1261,7 @@ namespace SecureRdpManager
                     last[i] = st;
                     known[i] = true;
                 }
-                if (!any && token.WaitHandle.WaitOne(100)) break; // nothing plugged in: poll gently
+                if (!any && WaitCancelled(token, 100)) break; // nothing plugged in: poll gently
             }
         }
 

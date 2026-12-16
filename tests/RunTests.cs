@@ -1304,6 +1304,7 @@ public static class TestRunner
                     Console.WriteLine("  Game mode live diag: handshake=" + r + ", exit=" + exitReason + ", packet types: " + (tl.Length > 300 ? tl.Substring(0, 300) + "..." : tl));
                     Console.WriteLine("  Game mode live: " + videoFrames + " video frames (" + keyframes + " keyframes, " + decodedFrames + " decoded) " + videoNote
                         + ", encoder: " + (host.VideoEncoderName ?? "-"));
+                    Console.WriteLine("  Game mode host: " + host.VideoDiagnostics);
                     Assert(r == "ok" && (capsSeen & HostCapability.RelativeMouse) != 0 && (capsSeen & HostCapability.VideoH264) != 0,
                         "Host announces relative mouse and H.264 game mode");
                     Assert((capsSeen & HostCapability.VideoActive) != 0, "Host confirms game mode is active");
