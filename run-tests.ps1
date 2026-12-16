@@ -15,6 +15,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     "/r:$netDir\System.Runtime.Serialization.dll" `
     "/r:$netDir\System.Web.Extensions.dll" `
     "/r:$netDir\System.Xml.dll" `
+    "/r:$netDir\System.Core.dll" `
     "/r:$netDir\System.Drawing.dll" `
     "/out:$outExe" `
     (Join-Path $srcDir "AppVersion.cs") `
@@ -31,6 +32,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "RemoteProtocol.cs") `
     (Join-Path $srcDir "ScreenCapture.cs") `
     (Join-Path $srcDir "ScreenHostEngine.cs") `
+    (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "RemoteTransfer.cs") `
     (Join-Path $PSScriptRoot "tests\RunTests.cs")
 

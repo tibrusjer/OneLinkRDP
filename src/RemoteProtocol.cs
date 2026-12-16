@@ -38,6 +38,8 @@ namespace SecureRdpManager
         public const byte EnableRegionUpdates = 0x10;
         /// <summary>[0x11, monitorIndex] switches the shared monitor.</summary>
         public const byte SelectMonitor = 0x11;
+        /// <summary>Ctrl+Alt+Del. Only hosts running the OneLink background helper can act on it; older hosts ignore it.</summary>
+        public const byte SecureAttention = 0x12;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>
