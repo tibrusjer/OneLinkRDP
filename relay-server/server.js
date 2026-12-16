@@ -67,6 +67,7 @@ class WsPeer {
     this.role = role;
     this.roomToken = roomToken;
     this.closed = false;
+    this.lastActivityAt = Date.now();
     this.buffer = Buffer.alloc(0);
     this.fragOpcode = 0;
     this.fragChunks = [];
@@ -141,6 +142,7 @@ class WsPeer {
 
   _handleData(chunk) {
     if (this.closed) return;
+    this.lastActivityAt = Date.now();
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
 
     while (this.buffer.length >= 2) {
@@ -185,7 +187,10 @@ class WsPeer {
         unmasked[i] = maskedData[i] ^ maskKey[i & 3];
       }
 
-      this.buffer = this.buffer.subarray(totalLen);
+      // Release reference to old slab when fully consumed to prevent memory creep on long RDP sessions
+      this.buffer = totalLen === this.buffer.length
+        ? Buffer.alloc(0)
+        : Buffer.from(this.buffer.subarray(totalLen));
 
       if (opcode === 0x8) {
         this.close(1000);
@@ -318,6 +323,12 @@ server.on('upgrade', (req, socket, head) => {
       peer.onMessage = (opcode, data) => {
         if (opcode === 0x2 && room.client && !room.client.closed) {
           room.client.sendBinary(data);
+        } else if (opcode === 0x1 && room.client && !room.client.closed) {
+          const txt = data.toString('utf8');
+          if (txt.includes('local_closed')) {
+            room.client.sendText({ type: 'peer_left' });
+            room.client.close(1000);
+          }
         }
       };
       peer.onClose = () => {
@@ -355,11 +366,25 @@ server.on('upgrade', (req, socket, head) => {
   }
 });
 
-// Keepalive pings every 25s so cloud proxies (Fly/Render/Railway) don't drop idle sockets
+// Keepalive pings every 25s + reap half-open dead sockets after 75s of silence
+const DEAD_TIMEOUT_MS = 75000;
 const keepalive = setInterval(() => {
+  const now = Date.now();
   for (const [, room] of rooms) {
-    if (room.host && !room.host.closed) room.host.ping();
-    if (room.client && !room.client.closed) room.client.ping();
+    if (room.host && !room.host.closed) {
+      if (now - room.host.lastActivityAt > DEAD_TIMEOUT_MS) {
+        room.host._cleanup();
+      } else {
+        room.host.ping();
+      }
+    }
+    if (room.client && !room.client.closed) {
+      if (now - room.client.lastActivityAt > DEAD_TIMEOUT_MS) {
+        room.client._cleanup();
+      } else {
+        room.client.ping();
+      }
+    }
   }
 }, 25000);
 keepalive.unref();

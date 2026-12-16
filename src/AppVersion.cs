@@ -3,15 +3,15 @@ using System.Reflection;
 [assembly: AssemblyTitle("OneLink RDP")]
 [assembly: AssemblyProduct("OneLink RDP")]
 [assembly: AssemblyDescription("1-Step Share Link & Secure Admin RDP Launcher (LAN + Internet)")]
-[assembly: AssemblyVersion("0.0.3.0")]
-[assembly: AssemblyFileVersion("0.0.3.0")]
+[assembly: AssemblyVersion("0.0.4.0")]
+[assembly: AssemblyFileVersion("0.0.4.0")]
 
 namespace SecureRdpManager
 {
     public static class AppVersion
     {
         public const string ProductName = "OneLink RDP";
-        public const string Current = "0.0.3";
+        public const string Current = "0.0.4";
 
         /// <summary>
         /// Built-in GitHub Releases API feed for automatic update checks.
@@ -24,6 +24,12 @@ namespace SecureRdpManager
         /// that work on both LAN and the internet on startup.
         /// </summary>
         public const string DefaultRelayUrl = "wss://relay.limadd.com";
+
+        /// <summary>
+        /// Automatic fallback relay URL pointing to the same Render deployment if a local
+        /// DNS resolver hasn't picked up the custom domain yet.
+        /// </summary>
+        public const string FallbackRelayUrl = "wss://onelink-rdp-relay.onrender.com";
 
         /// <summary>
         /// Optional shared secret matching RELAY_SECRET on your self-hosted relay server.

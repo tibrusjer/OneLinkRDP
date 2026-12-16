@@ -338,10 +338,56 @@ public static class TestRunner
 
             bool badSecretRejected = RunBadSecretTest(liveRelayUrl, "wrong-secret").GetAwaiter().GetResult();
             Assert(badSecretRejected, "Relay server rejected unauthorized X-Relay-Secret");
+
+            bool eofPropagated = RunLocalClosedEofTest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
+            Assert(eofPropagated, "Host local_closed cleanly propagates EOF to client TCP socket without hanging");
         }
 
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static async Task<bool> RunLocalClosedEofTest(string relayUrl, string relaySecret)
+    {
+        var mockRdp = new TcpListener(IPAddress.Loopback, 0);
+        mockRdp.Start();
+        int mockPort = ((IPEndPoint)mockRdp.LocalEndpoint).Port;
+
+        // Immediately accept and close to simulate RDP rejecting/closing connection
+        var closeTask = Task.Run(async () =>
+        {
+            using (TcpClient accepted = await mockRdp.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+        });
+
+        try
+        {
+            string room = RelayHelper.GenerateRoomToken();
+            using (var hostBridge = new RelayHostBridge(relayUrl, room, mockPort, relaySecret))
+            {
+                await hostBridge.StartAsync().ConfigureAwait(false);
+                using (var clientBridge = new RelayClientBridge(relayUrl, room, relaySecret))
+                {
+                    int localPort = await clientBridge.StartAsync().ConfigureAwait(false);
+                    using (var viewerTcp = new TcpClient())
+                    {
+                        await viewerTcp.ConnectAsync(IPAddress.Loopback, localPort).ConfigureAwait(false);
+                        NetworkStream ns = viewerTcp.GetStream();
+                        byte[] buf = new byte[64];
+                        Task<int> readTask = ns.ReadAsync(buf, 0, buf.Length);
+                        Task finished = await Task.WhenAny(readTask, Task.Delay(3000)).ConfigureAwait(false);
+                        await Task.WhenAny(closeTask, Task.Delay(1000)).ConfigureAwait(false);
+                        return finished == readTask && readTask.Result == 0;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            try { mockRdp.Stop(); } catch { }
+        }
     }
 
     private static async Task<bool> RunBadSecretTest(string relayUrl, string badSecret)

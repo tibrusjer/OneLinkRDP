@@ -363,10 +363,21 @@ while ((Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) -and ((Get-Dat
 }
 try {
     Copy-Item -LiteralPath $DestExe -Destination ($DestExe + '.bak') -Force -ErrorAction SilentlyContinue
-    Copy-Item -LiteralPath $NewExe -Destination $DestExe -Force
+    $copied = $false
+    for ($i = 0; $i -lt 5; $i++) {
+        try {
+            Copy-Item -LiteralPath $NewExe -Destination $DestExe -Force
+            $copied = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    if (-not $copied) { throw 'Could not overwrite executable after 5 attempts.' }
     Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
     Start-Process -FilePath $DestExe
 } catch {
+    Add-Type -AssemblyName System.Windows.Forms
     [System.Windows.Forms.MessageBox]::Show('Update failed: ' + $_.Exception.Message, 'OneLink RDP Update') | Out-Null
 }
 ";

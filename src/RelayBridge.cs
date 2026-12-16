@@ -151,7 +151,8 @@ namespace SecureRdpManager
             Uri endpoint = RelayHelper.BuildWsEndpoint(_relayWsUrl, "host", _roomToken);
             using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
             {
-                connectCts.CancelAfter(10000);
+                // 45s timeout allows Render Free tier containers to wake cleanly from cold start
+                connectCts.CancelAfter(45000);
                 await _ws.ConnectAsync(endpoint, connectCts.Token).ConfigureAwait(false);
             }
 
@@ -235,6 +236,7 @@ namespace SecureRdpManager
         private async Task AttachLocalRdpAsync(CancellationToken parentToken)
         {
             CloseActiveTcp();
+            bool connectFailed = false;
             try
             {
                 var tcp = new TcpClient();
@@ -254,12 +256,39 @@ namespace SecureRdpManager
             catch (Exception ex)
             {
                 RaiseStatus("Viewer joined, but local RDP (127.0.0.1:" + _localRdpPort + ") refused connection: " + ex.Message);
+                connectFailed = true;
             }
+
+            if (connectFailed)
+            {
+                await NotifyLocalClosedAsync(parentToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task NotifyLocalClosedAsync(CancellationToken token)
+        {
+            try
+            {
+                if (_ws == null || _ws.State != WebSocketState.Open || token.IsCancellationRequested) return;
+                byte[] msg = Encoding.UTF8.GetBytes("{\"type\":\"local_closed\"}");
+                await _wsSendLock.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (_ws != null && _ws.State == WebSocketState.Open)
+                        await _ws.SendAsync(new ArraySegment<byte>(msg), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _wsSendLock.Release();
+                }
+            }
+            catch { }
         }
 
         private async Task PumpLocalTcpToWsAsync(TcpClient tcp, CancellationToken token)
         {
             byte[] buf = new byte[32768];
+            bool cancelledExternally = false;
             try
             {
                 NetworkStream ns = tcp.GetStream();
@@ -285,8 +314,12 @@ namespace SecureRdpManager
             catch { }
             finally
             {
+                cancelledExternally = token.IsCancellationRequested;
                 CloseActiveTcp();
             }
+
+            if (!cancelledExternally)
+                await NotifyLocalClosedAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
         private NetworkStream GetActiveTcpStream()
@@ -419,7 +452,7 @@ namespace SecureRdpManager
             Uri endpoint = RelayHelper.BuildWsEndpoint(_relayWsUrl, "client", _roomToken);
             using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                timeoutCts.CancelAfter(10000);
+                timeoutCts.CancelAfter(45000);
                 try
                 {
                     await ws.ConnectAsync(endpoint, timeoutCts.Token).ConfigureAwait(false);

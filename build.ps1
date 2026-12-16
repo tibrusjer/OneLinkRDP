@@ -32,6 +32,7 @@ $sources = @(
     (Join-Path $srcDir "UpdateChecker.cs"),
     (Join-Path $srcDir "RelayBridge.cs"),
     (Join-Path $srcDir "SafeClipboard.cs"),
+    (Join-Path $srcDir "UiTheme.cs"),
     (Join-Path $srcDir "MainWindow.cs"),
     (Join-Path $srcDir "App.cs")
 )

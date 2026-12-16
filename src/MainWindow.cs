@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -10,23 +12,6 @@ namespace SecureRdpManager
 {
     public class MainWindow : Window
     {
-        // Palette
-        private static readonly Brush BgWindow = CreateBrush("#0F172A");
-        private static readonly Brush BgPanel = CreateBrush("#1E293B");
-        private static readonly Brush BgInput = CreateBrush("#0B1220");
-        private static readonly Brush BorderSubtle = CreateBrush("#334155");
-        private static readonly Brush TextPrimary = CreateBrush("#F8FAFC");
-        private static readonly Brush TextMuted = CreateBrush("#94A3B8");
-        private static readonly Brush AccentBlue = CreateBrush("#2563EB");
-        private static readonly Brush AccentBlueHover = CreateBrush("#1D4ED8");
-        private static readonly Brush AccentGreen = CreateBrush("#10B981");
-        private static readonly Brush BgGreenTint = CreateBrush("#064E3B");
-        private static readonly Brush AccentAmber = CreateBrush("#F59E0B");
-        private static readonly Brush BgAmberTint = CreateBrush("#451A03");
-        private static readonly Brush AccentRed = CreateBrush("#EF4444");
-        private static readonly Brush BgRedTint = CreateBrush("#450A0A");
-        private static readonly Brush BgNeutralTint = CreateBrush("#1E293B");
-
         private readonly ProfileStore _store;
         private readonly AppSettingsStore _settingsStore;
         private readonly AppSettings _settings;
@@ -34,7 +19,8 @@ namespace SecureRdpManager
         private readonly bool _smokeTestMode;
 
         private RelayHostBridge _relayHostBridge;
-        private System.Threading.CancellationTokenSource _relayAutoRetryCts;
+        private string _sessionRoomToken;
+        private CancellationTokenSource _relayAutoRetryCts;
         private readonly List<RelayClientBridge> _activeClientBridges = new List<RelayClientBridge>();
 
         private List<ConnectionProfile> _profiles;
@@ -46,41 +32,46 @@ namespace SecureRdpManager
         private int _cachedRdpPort = 3389;
         private string _cachedMachineName = Environment.MachineName;
 
-        // Top bar & Update banner
-        private Border _vpnPill;
-        private TextBlock _vpnStatusText;
+        // Top nav & views
+        private Button _navHomeBtn;
+        private Button _navSavedBtn;
+        private Button _navSettingsBtn;
+        private UIElement _homeView;
+        private UIElement _savedView;
+        private UIElement _settingsView;
+
+        // Top status & update banner
+        private Border _topNetPill;
+        private TextBlock _topNetText;
         private Border _updateBanner;
         private TextBlock _updateBannerText;
         private Button _updateNowBtn;
         private UpdateCheckResult _pendingUpdate;
 
-        // Update settings controls
-        private TextBox _updateFeedBox;
-        private CheckBox _autoUpdateCheck;
-        private TextBlock _updateStatusText;
-
-        // Tab 1: 1-Step Share & Connect (Landing Screen)
+        // Home — Share This PC card
+        private Border _shareStatusPill;
+        private TextBlock _shareStatusPillText;
+        private TextBox _shareNameBox;
         private TextBox _shareLinkBox;
         private TextBlock _shareScopeHint;
-        private TextBox _shareNameBox;
+        private Button _copyLinkBtn;
+        private Button _internetToggleBtn;
+        private Button _customizeToggleBtn;
+        private StackPanel _customizePanel;
         private TextBox _shareUserBox;
         private TextBox _shareHostOverrideBox;
-        private TextBox _shareRelayUrlBox;
-        private TextBox _relaySecretBox;
-        private TextBlock _shareReadinessText;
-        private TextBlock _shareTailscaleHint;
-        private Border _shareLiveBanner;
-        private TextBlock _shareLiveBannerText;
-        private Button _shareToggleBtn;
-        private Button _internetShareBtn;
+        private Button _lanBroadcastBtn;
 
+        // Home — Connect card
         private TextBox _quickInputBox;
         private TextBlock _quickMatchPreview;
         private CheckBox _quickAdminCheck;
-        private ListBox _peerListBox;
-        private TextBlock _peerSummaryText;
 
-        // Tab 2: Advanced Profiles & Vault
+        // Home — Nearby & Saved PCs list
+        private StackPanel _peerRowsPanel;
+        private TextBlock _peerEmptyText;
+
+        // Saved PCs view
         private ListBox _profileList;
         private TextBox _nameBox;
         private TextBox _hostBox;
@@ -103,6 +94,21 @@ namespace SecureRdpManager
         private Button _testBtn;
         private Button _connectBtn;
 
+        // Settings view
+        private TextBox _settingsRelayUrlBox;
+        private TextBox _settingsRelaySecretBox;
+        private CheckBox _autoStartShareCheck;
+        private TextBlock _relaySettingsStatusText;
+        private TextBox _updateFeedBox;
+        private CheckBox _autoUpdateCheck;
+        private TextBlock _updateStatusText;
+        private Border _rdpPill;
+        private TextBlock _rdpPillText;
+        private Border _nlaPill;
+        private TextBlock _nlaPillText;
+        private Border _portPill;
+        private TextBlock _portPillText;
+
         // Footer
         private TextBlock _statusBarText;
 
@@ -115,7 +121,6 @@ Write-Host ""RDP Enabled : $($rdpDisabled -eq 0)""
 Write-Host ""NLA Enforced: $($nlaRequired -eq 1)""
 Write-Host ""RDP Port    : $rdpPort""
 Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""
-Write-Host ""In Admins   : $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))""
 Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object InterfaceAlias, IPAddress | Format-Table -AutoSize";
 
         public MainWindow() : this(false)
@@ -135,23 +140,24 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 _profiles.Add(new ConnectionProfile());
             }
 
-            Title = "OneLink RDP v" + AppVersion.Current + " — 1-Step Share & Connect";
-            Width = 1060;
-            Height = 790;
-            MinWidth = 920;
-            MinHeight = 680;
+            Title = AppVersion.ProductName + "  v" + AppVersion.Current;
+            Width = 1040;
+            Height = 720;
+            MinWidth = 880;
+            MinHeight = 620;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = BgWindow;
-            Foreground = TextPrimary;
+            Background = UiTheme.BgCanvas;
+            Foreground = UiTheme.TextPrimary;
             FontFamily = new FontFamily("Segoe UI");
             FontSize = 13;
 
             RdpConfigBuilder.CleanupStaleTempFiles();
             BuildLayout();
-            RefreshVpnStatus();
-            BindProfileList(0);
+            SwitchView(0);
             RefreshLocalShareInfo();
+            BindProfileList(0);
             RebuildCombinedPeers();
+            UpdateConnectivityPills();
 
             Closed += (s, e) =>
             {
@@ -194,87 +200,134 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Header
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Update Banner
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Tabs
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Active View
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Footer
 
-            // Header bar
+            // ---- TOP BAR ----
             var header = new Border
             {
-                Background = BgPanel,
-                BorderBrush = BorderSubtle,
+                Background = UiTheme.BgHeader,
+                BorderBrush = UiTheme.BorderSubtle,
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(18, 12, 18, 12)
+                Padding = new Thickness(20, 12, 20, 12)
             };
             var headerGrid = new Grid();
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var titleStack = new StackPanel();
-            titleStack.Children.Add(new TextBlock
+            // Brand mark + Title
+            var brand = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var logoBadge = new Border
             {
-                Text = "OneLink RDP  v" + AppVersion.Current,
-                FontSize = 18,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = TextPrimary
+                Width = 30,
+                Height = 30,
+                CornerRadius = new CornerRadius(8),
+                Background = UiTheme.AccentBlue,
+                Margin = new Thickness(0, 0, 10, 0),
+                Child = new TextBlock
+                {
+                    Text = "1L",
+                    FontSize = 13,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = Brushes.White,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            brand.Children.Add(logoBadge);
+            brand.Children.Add(new TextBlock
+            {
+                Text = AppVersion.ProductName,
+                FontSize = 16,
+                FontWeight = FontWeights.Bold,
+                Foreground = UiTheme.TextPrimary,
+                VerticalAlignment = VerticalAlignment.Center
             });
-            titleStack.Children.Add(new TextBlock
+            brand.Children.Add(new Border
             {
-                Text = "1-Step Share Link • Connect by Name • Hardened Windows RDP (/admin) • Remember-Me Credential Reuse",
-                FontSize = 12,
-                Foreground = TextMuted,
-                Margin = new Thickness(0, 2, 0, 0)
-            });
-            Grid.SetColumn(titleStack, 0);
-            headerGrid.Children.Add(titleStack);
-
-            var vpnRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _vpnPill = new Border
-            {
-                CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(12, 5, 12, 5),
+                Background = UiTheme.BgCard,
+                BorderBrush = UiTheme.BorderSubtle,
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 8, 0)
-            };
-            _vpnStatusText = new TextBlock { FontSize = 12, FontWeight = FontWeights.Medium };
-            _vpnPill.Child = _vpnStatusText;
-            vpnRow.Children.Add(_vpnPill);
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "v" + AppVersion.Current,
+                    FontSize = 11,
+                    Foreground = UiTheme.TextMuted
+                }
+            });
+            Grid.SetColumn(brand, 0);
+            headerGrid.Children.Add(brand);
 
-            var refreshNetBtn = CreateButton("Refresh", false);
-            refreshNetBtn.Padding = new Thickness(10, 5, 10, 5);
-            refreshNetBtn.Click += (s, e) =>
+            // Center Segmented Nav Pills
+            var navContainer = new Border
             {
-                RefreshVpnStatus();
-                RefreshTailscalePeersAsync();
-                RefreshLocalShareInfo();
-                SetStatus("Refreshed network adapters, Tailscale peers, and share link.");
+                Background = UiTheme.BgInput,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(4),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            vpnRow.Children.Add(refreshNetBtn);
+            var navRow = new StackPanel { Orientation = Orientation.Horizontal };
+            _navHomeBtn = UiTheme.CreateNavPill("Home");
+            _navHomeBtn.Click += (s, e) => SwitchView(0);
+            _navSavedBtn = UiTheme.CreateNavPill("Saved PCs");
+            _navSavedBtn.Margin = new Thickness(4, 0, 4, 0);
+            _navSavedBtn.Click += (s, e) => SwitchView(1);
+            _navSettingsBtn = UiTheme.CreateNavPill("Settings");
+            _navSettingsBtn.Click += (s, e) => SwitchView(2);
+            navRow.Children.Add(_navHomeBtn);
+            navRow.Children.Add(_navSavedBtn);
+            navRow.Children.Add(_navSettingsBtn);
+            navContainer.Child = navRow;
+            Grid.SetColumn(navContainer, 1);
+            headerGrid.Children.Add(navContainer);
 
-            var checkUpdateBtn = CreateButton("Check Updates", false);
-            checkUpdateBtn.Padding = new Thickness(10, 5, 10, 5);
-            checkUpdateBtn.Margin = new Thickness(6, 0, 0, 0);
-            checkUpdateBtn.Click += (s, e) => CheckForUpdatesAsync(true);
-            vpnRow.Children.Add(checkUpdateBtn);
+            // Right Status Pill + Refresh
+            var rightTools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _topNetPill = UiTheme.CreateStatusPill(out _topNetText);
+            _topNetPill.Margin = new Thickness(0, 0, 8, 0);
+            rightTools.Children.Add(_topNetPill);
 
-            Grid.SetColumn(vpnRow, 1);
-            headerGrid.Children.Add(vpnRow);
+            var refreshBtn = UiTheme.CreateGhostButton("Refresh");
+            refreshBtn.Click += (s, e) =>
+            {
+                RefreshLocalShareInfo();
+                RefreshTailscalePeersAsync();
+                UpdateConnectivityPills();
+                SetStatus("Refreshed network status and available PCs.");
+            };
+            rightTools.Children.Add(refreshBtn);
+
+            var updBtn = UiTheme.CreateGhostButton("Updates");
+            updBtn.Margin = new Thickness(2, 0, 0, 0);
+            updBtn.Click += (s, e) => CheckForUpdatesAsync(true);
+            rightTools.Children.Add(updBtn);
+
+            Grid.SetColumn(rightTools, 2);
+            headerGrid.Children.Add(rightTools);
             header.Child = headerGrid;
             Grid.SetRow(header, 0);
             root.Children.Add(header);
 
-            // Collapsible Update Available Banner
+            // ---- COLLAPSIBLE UPDATE BANNER ----
             _updateBanner = new Border
             {
-                Background = CreateBrush("#1E3A8A"),
-                BorderBrush = AccentBlue,
+                Background = UiTheme.Brush("#1E3A8A"),
+                BorderBrush = UiTheme.AccentBlueHover,
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(18, 8, 18, 8),
+                Padding = new Thickness(20, 9, 20, 9),
                 Visibility = Visibility.Collapsed
             };
             var ubDock = new DockPanel();
-            _updateNowBtn = CreateButton("Update Now", true);
-            _updateNowBtn.Padding = new Thickness(14, 5, 14, 5);
-            _updateNowBtn.FontWeight = FontWeights.SemiBold;
+            _updateNowBtn = UiTheme.CreatePrimaryButton("Update Now");
+            _updateNowBtn.Padding = new Thickness(14, 6, 14, 6);
             _updateNowBtn.Click += (s, e) => TriggerPendingUpdateAsync();
             DockPanel.SetDock(_updateNowBtn, Dock.Right);
             ubDock.Children.Add(_updateNowBtn);
@@ -291,357 +344,342 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             Grid.SetRow(_updateBanner, 1);
             root.Children.Add(_updateBanner);
 
-            // Main Tabs — 1-Step Share & Connect is the very first thing you see!
-            var tabs = new TabControl
-            {
-                Background = BgWindow,
-                BorderThickness = new Thickness(0),
-                Margin = new Thickness(14, 10, 14, 10)
-            };
+            // ---- MAIN VIEWS CONTAINER ----
+            var viewHost = new Grid { Margin = new Thickness(20, 16, 20, 12) };
+            _homeView = BuildHomeView();
+            _savedView = BuildSavedPcsView();
+            _settingsView = BuildSettingsView();
+            viewHost.Children.Add(_homeView);
+            viewHost.Children.Add(_savedView);
+            viewHost.Children.Add(_settingsView);
+            Grid.SetRow(viewHost, 2);
+            root.Children.Add(viewHost);
 
-            tabs.Items.Add(CreateTab("  1-Step Share & Connect  ", BuildHomeShareAndConnectTab()));
-            tabs.Items.Add(CreateTab("  Advanced Profiles & Vault  ", BuildAdvancedProfilesTab()));
-            tabs.Items.Add(CreateTab("  Updates & Setup Guide  ", BuildGuideTab()));
-
-            Grid.SetRow(tabs, 2);
-            root.Children.Add(tabs);
-
-            // Footer
+            // ---- FOOTER ----
             var footer = new Border
             {
-                Background = BgPanel,
-                BorderBrush = BorderSubtle,
+                Background = UiTheme.BgHeader,
+                BorderBrush = UiTheme.BorderSubtle,
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(16, 8, 16, 8)
+                Padding = new Thickness(20, 8, 20, 8)
             };
+            var footDock = new DockPanel();
+            var secTag = new TextBlock
+            {
+                Text = "Encrypted RDP + NLA  •  Zero plaintext passwords",
+                FontSize = 11.5,
+                Foreground = UiTheme.TextMuted,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(secTag, Dock.Right);
+            footDock.Children.Add(secTag);
+
             _statusBarText = new TextBlock
             {
-                Text = "Ready. Copy your 1-step share link above, or paste a link / type a PC name below to connect.",
+                Text = "Ready — copy your share link or paste one to connect.",
                 FontSize = 12,
-                Foreground = TextMuted
+                Foreground = UiTheme.TextSecondary,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            footer.Child = _statusBarText;
+            footDock.Children.Add(_statusBarText);
+            footer.Child = footDock;
             Grid.SetRow(footer, 3);
             root.Children.Add(footer);
 
             Content = root;
         }
 
-        private static TabItem CreateTab(string header, UIElement content)
+        private void SwitchView(int index)
         {
-            return new TabItem
-            {
-                Header = header,
-                Foreground = Brushes.Black,
-                FontWeight = FontWeights.SemiBold,
-                Padding = new Thickness(8, 5, 8, 5),
-                Content = content
-            };
+            _homeView.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _savedView.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
+            _settingsView.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
+
+            UiTheme.SetNavPillActive(_navHomeBtn, index == 0);
+            UiTheme.SetNavPillActive(_navSavedBtn, index == 1);
+            UiTheme.SetNavPillActive(_navSettingsBtn, index == 2);
         }
 
         // =========================================================================
-        // TAB 1 (LANDING VIEW): 1-STEP SHARE WITH A LINK + QUICK CONNECT
+        // VIEW 1: SIMPLE, ZERO-CLUTTER HOME SCREEN
         // =========================================================================
-        private UIElement BuildHomeShareAndConnectTab()
+        private UIElement BuildHomeView()
         {
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Padding = new Thickness(6, 10, 10, 10)
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
-            var stack = new StackPanel();
+            var rootStack = new StackPanel();
 
-            // Live advertising banner (visible when broadcasting on LAN/VPN)
-            _shareLiveBanner = new Border
-            {
-                Background = BgGreenTint,
-                BorderBrush = AccentGreen,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(0, 0, 0, 10),
-                Visibility = Visibility.Collapsed
-            };
-            _shareLiveBannerText = new TextBlock
-            {
-                Foreground = CreateBrush("#6EE7B7"),
-                FontWeight = FontWeights.SemiBold,
-                TextWrapping = TextWrapping.Wrap
-            };
-            _shareLiveBanner.Child = _shareLiveBannerText;
-            stack.Children.Add(_shareLiveBanner);
+            // Two balanced side-by-side cards: Share This PC | Connect to a PC
+            var twoCol = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            twoCol.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            twoCol.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+            twoCol.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            // HERO CARD 1: 1-STEP SHARE THIS PC WITH A LINK (First thing you see!)
-            var shareCard = new Border
-            {
-                Background = CreateBrush("#16233B"),
-                BorderBrush = AccentBlue,
-                BorderThickness = new Thickness(1.5),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(16),
-                Margin = new Thickness(0, 0, 0, 14)
-            };
-            var shareStack = new StackPanel();
+            // --- LEFT CARD: SHARE THIS PC ---
+            var shareCard = UiTheme.CreateCard(null, null, true);
+            shareCard.Margin = new Thickness(0);
+            var shareStack = (StackPanel)shareCard.Child;
 
-            shareStack.Children.Add(new TextBlock
+            var shareHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            _shareStatusPill = UiTheme.CreateStatusPill(out _shareStatusPillText);
+            DockPanel.SetDock(_shareStatusPill, Dock.Right);
+            shareHeader.Children.Add(_shareStatusPill);
+            shareHeader.Children.Add(new TextBlock
             {
-                Text = "1-Step Share This PC with a Link",
-                FontSize = 16,
+                Text = "Share This PC",
+                FontSize = 17,
                 FontWeight = FontWeights.Bold,
-                Foreground = TextPrimary
+                Foreground = UiTheme.TextPrimary,
+                VerticalAlignment = VerticalAlignment.Center
             });
+            shareStack.Children.Add(shareHeader);
+
             shareStack.Children.Add(new TextBlock
             {
-                Text = "Your ready-to-share link is generated automatically below. Copy it and send it — no passwords are ever included in the link.",
-                FontSize = 12,
-                Foreground = TextMuted,
+                Text = "Send your 1-step link to connect to this PC. No passwords are ever included.",
+                FontSize = 12.5,
+                Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 3, 0, 12)
+                Margin = new Thickness(0, 0, 0, 14)
             });
 
-            // 1-Click Share Link Row
-            var linkRow = new Grid();
-            linkRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            linkRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _shareNameBox = UiTheme.CreateTextBox(14);
+            _shareNameBox.TextChanged += (s, e) => OnShareInputsChanged();
+            shareStack.Children.Add(UiTheme.WrapField("Your PC Name", _shareNameBox));
 
-            _shareLinkBox = CreateTextBox();
+            // Big 1-Click Copy Link button
+            _copyLinkBtn = UiTheme.CreatePrimaryButton("Copy Share Link");
+            _copyLinkBtn.FontSize = 14.5;
+            _copyLinkBtn.Padding = new Thickness(18, 12, 18, 12);
+            _copyLinkBtn.Margin = new Thickness(0, 14, 0, 10);
+            _copyLinkBtn.Click += CopyShareLink_Click;
+            shareStack.Children.Add(_copyLinkBtn);
+
+            // Compact link preview box
+            _shareLinkBox = UiTheme.CreateTextBox(11.5);
             _shareLinkBox.IsReadOnly = true;
             _shareLinkBox.FontFamily = new FontFamily("Consolas");
-            _shareLinkBox.FontSize = 13;
-            _shareLinkBox.Padding = new Thickness(10, 9, 10, 9);
-            _shareLinkBox.Foreground = CreateBrush("#93C5FD");
-            Grid.SetColumn(_shareLinkBox, 0);
-            linkRow.Children.Add(_shareLinkBox);
-
-            var copyLinkBtn = CreateButton("Copy Share Link", true);
-            copyLinkBtn.FontSize = 14;
-            copyLinkBtn.FontWeight = FontWeights.SemiBold;
-            copyLinkBtn.Padding = new Thickness(20, 9, 20, 9);
-            copyLinkBtn.Margin = new Thickness(10, 0, 0, 0);
-            copyLinkBtn.Click += CopyShareLink_Click;
-            Grid.SetColumn(copyLinkBtn, 1);
-            linkRow.Children.Add(copyLinkBtn);
-            shareStack.Children.Add(linkRow);
+            _shareLinkBox.Foreground = UiTheme.Brush("#93C5FD");
+            _shareLinkBox.Padding = new Thickness(9, 7, 9, 7);
+            shareStack.Children.Add(_shareLinkBox);
 
             _shareScopeHint = new TextBlock
             {
                 FontSize = 11.5,
-                Margin = new Thickness(2, 6, 0, 0),
-                TextWrapping = TextWrapping.Wrap
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 7, 0, 10)
             };
             shareStack.Children.Add(_shareScopeHint);
 
-            // Compact inline customization row (Name, Username, Address)
-            var miniGrid = new Grid { Margin = new Thickness(0, 10, 0, 0) };
-            miniGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            miniGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-            miniGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            miniGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-            miniGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // Compact wrapping controls row: Internet Toggle + LAN Broadcast + New Link + Customize
+            var shareToolsRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            _internetToggleBtn = UiTheme.CreateSecondaryButton("Internet Link");
+            _internetToggleBtn.Padding = new Thickness(10, 6, 10, 6);
+            _internetToggleBtn.Margin = new Thickness(0, 0, 6, 4);
+            _internetToggleBtn.FontSize = 12;
+            _internetToggleBtn.Click += ToggleInternetRelayShare_Click;
+            shareToolsRow.Children.Add(_internetToggleBtn);
 
-            _shareNameBox = CreateTextBox();
-            _shareNameBox.TextChanged += (s, e) => OnShareInputsChanged();
-            _shareUserBox = CreateTextBox();
+            _lanBroadcastBtn = UiTheme.CreateGhostButton("LAN Broadcast");
+            _lanBroadcastBtn.Padding = new Thickness(8, 6, 8, 6);
+            _lanBroadcastBtn.Margin = new Thickness(0, 0, 4, 4);
+            _lanBroadcastBtn.FontSize = 12;
+            _lanBroadcastBtn.Click += ToggleShareName_Click;
+            shareToolsRow.Children.Add(_lanBroadcastBtn);
+
+            var rotateBtn = UiTheme.CreateGhostButton("New Link");
+            rotateBtn.Padding = new Thickness(8, 6, 8, 6);
+            rotateBtn.Margin = new Thickness(0, 0, 4, 4);
+            rotateBtn.FontSize = 12;
+            rotateBtn.ToolTip = "Generate a brand-new private room token (invalidates previously shared links)";
+            rotateBtn.Click += RotateShareLink_Click;
+            shareToolsRow.Children.Add(rotateBtn);
+
+            _customizeToggleBtn = UiTheme.CreateGhostButton("Customize ▾");
+            _customizeToggleBtn.Padding = new Thickness(8, 6, 8, 6);
+            _customizeToggleBtn.Margin = new Thickness(0, 0, 0, 4);
+            _customizeToggleBtn.FontSize = 12;
+            _customizeToggleBtn.Click += (s, e) =>
+            {
+                bool open = _customizePanel.Visibility == Visibility.Visible;
+                _customizePanel.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
+                _customizeToggleBtn.Content = open ? "Customize ▾" : "Customize ▴";
+            };
+            shareToolsRow.Children.Add(_customizeToggleBtn);
+            shareStack.Children.Add(shareToolsRow);
+
+            // Collapsible optional details (hidden by default for maximum simplicity!)
+            _customizePanel = new StackPanel
+            {
+                Visibility = Visibility.Collapsed,
+                Margin = new Thickness(0, 12, 0, 0)
+            };
+            var custSep = new Border { Height = 1, Background = UiTheme.BorderSubtle, Margin = new Thickness(0, 0, 0, 10) };
+            _customizePanel.Children.Add(custSep);
+
+            var custGrid = new Grid();
+            custGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            custGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            custGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _shareUserBox = UiTheme.CreateTextBox(12.5);
             _shareUserBox.TextChanged += (s, e) => OnShareInputsChanged();
-            _shareHostOverrideBox = CreateTextBox();
+            _shareHostOverrideBox = UiTheme.CreateTextBox(12.5);
             _shareHostOverrideBox.TextChanged += (s, e) => OnShareInputsChanged();
 
-            var nWrap = WrapField("Your PC Name", _shareNameBox);
-            Grid.SetColumn(nWrap, 0);
-            miniGrid.Children.Add(nWrap);
+            var uWrap = UiTheme.WrapField("Windows Account", _shareUserBox);
+            Grid.SetColumn(uWrap, 0);
+            custGrid.Children.Add(uWrap);
 
-            var uWrap = WrapField("Admin Account", _shareUserBox);
-            Grid.SetColumn(uWrap, 2);
-            miniGrid.Children.Add(uWrap);
+            var hWrap = UiTheme.WrapField("Local / VPN IP", _shareHostOverrideBox);
+            Grid.SetColumn(hWrap, 2);
+            custGrid.Children.Add(hWrap);
+            _customizePanel.Children.Add(custGrid);
+            shareStack.Children.Add(_customizePanel);
 
-            var hWrap = WrapField("Detected LAN / VPN Address", _shareHostOverrideBox);
-            Grid.SetColumn(hWrap, 4);
-            miniGrid.Children.Add(hWrap);
-            shareStack.Children.Add(miniGrid);
+            Grid.SetColumn(shareCard, 0);
+            twoCol.Children.Add(shareCard);
 
-            // Internet Relay row (enables 1-link LAN + Internet with zero extra software on either PC!)
-            var relayRow = new Grid { Margin = new Thickness(0, 10, 0, 0) };
-            relayRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            relayRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _shareRelayUrlBox = CreateTextBox();
-            _shareRelayUrlBox.Text = GetEffectiveRelayUrl();
-            Grid.SetColumn(_shareRelayUrlBox, 0);
-            relayRow.Children.Add(_shareRelayUrlBox);
-
-            _internetShareBtn = CreateButton("Start Internet + LAN Sharing", true);
-            _internetShareBtn.Background = CreateBrush("#059669");
-            _internetShareBtn.BorderBrush = AccentGreen;
-            _internetShareBtn.FontWeight = FontWeights.SemiBold;
-            _internetShareBtn.Padding = new Thickness(14, 7, 14, 7);
-            _internetShareBtn.Margin = new Thickness(8, 0, 0, 0);
-            _internetShareBtn.Click += ToggleInternetRelayShare_Click;
-            Grid.SetColumn(_internetShareBtn, 1);
-            relayRow.Children.Add(_internetShareBtn);
-
-            var relayWrap = WrapField("Self-Hosted Internet Relay URL (e.g. wss://your-relay.fly.dev — deploy relay-server/ once)", relayRow);
-            relayWrap.Margin = new Thickness(0, 8, 0, 0);
-            shareStack.Children.Add(relayWrap);
-
-            // Readiness + Broadcast Toggle row
-            var shareFooter = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
-            var shareActions = new StackPanel { Orientation = Orientation.Horizontal };
-            _shareToggleBtn = CreateButton("LAN Name Broadcast", false);
-            _shareToggleBtn.Click += ToggleShareName_Click;
-            shareActions.Children.Add(_shareToggleBtn);
-
-            var rdpSettingsBtn = CreateButton("Windows RDP Settings", false);
-            rdpSettingsBtn.Margin = new Thickness(8, 0, 0, 0);
-            rdpSettingsBtn.Click += (s, e) =>
-            {
-                try { Process.Start(new ProcessStartInfo("ms-settings:remotedesktop") { UseShellExecute = true }); }
-                catch (Exception ex) { SetStatus("Could not open Windows Settings: " + ex.Message); }
-            };
-            shareActions.Children.Add(rdpSettingsBtn);
-
-            DockPanel.SetDock(shareActions, Dock.Right);
-            shareFooter.Children.Add(shareActions);
-
-            var statusMeta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            _shareReadinessText = new TextBlock { FontSize = 12, Foreground = TextPrimary, TextWrapping = TextWrapping.Wrap };
-            _shareTailscaleHint = new TextBlock { FontSize = 11.5, Foreground = CreateBrush("#93C5FD"), Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
-            statusMeta.Children.Add(_shareReadinessText);
-            statusMeta.Children.Add(_shareTailscaleHint);
-            shareFooter.Children.Add(statusMeta);
-            shareStack.Children.Add(shareFooter);
-
-            shareCard.Child = shareStack;
-            stack.Children.Add(shareCard);
-
-            // HERO CARD 2: CONNECT USING A SHARE LINK OR PC NAME
-            var connectCard = CreateCard("Connect Using a Share Link or PC Name");
+            // --- RIGHT CARD: CONNECT TO A PC ---
+            var connectCard = UiTheme.CreateCard(null, null, false);
+            connectCard.Margin = new Thickness(0);
             var connStack = (StackPanel)connectCard.Child;
+
             connStack.Children.Add(new TextBlock
             {
-                Text = "Paste an srdp:// share link or type a PC name below and click Connect. Check 'Remember me' once in Windows Security to sign in automatically on future connects without re-entering your password.",
-                Foreground = TextMuted,
+                Text = "Connect to a PC",
+                FontSize = 17,
+                FontWeight = FontWeights.Bold,
+                Foreground = UiTheme.TextPrimary,
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+            connStack.Children.Add(new TextBlock
+            {
+                Text = "Paste a share link or type a PC's name. Connects directly on LAN, or securely over the internet.",
+                FontSize = 12.5,
+                Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
+                Margin = new Thickness(0, 0, 0, 14)
             });
 
-            var connRow = new Grid();
-            connRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            connRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            connRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _quickInputBox = CreateTextBox();
-            _quickInputBox.FontSize = 14;
-            _quickInputBox.Padding = new Thickness(10, 8, 10, 8);
+            _quickInputBox = UiTheme.CreateTextBox(14);
+            _quickInputBox.Padding = new Thickness(11, 10, 11, 10);
             _quickInputBox.TextChanged += (s, e) => UpdateQuickMatchPreview();
             _quickInputBox.KeyDown += (s, e) =>
             {
                 if (e.Key == Key.Enter) ConnectFromQuickInput_Click(s, e);
             };
-            Grid.SetColumn(_quickInputBox, 0);
-            connRow.Children.Add(_quickInputBox);
-
-            var pasteAndGoBtn = CreateButton("Paste Link & Connect", false);
-            pasteAndGoBtn.Margin = new Thickness(8, 0, 0, 0);
-            pasteAndGoBtn.Padding = new Thickness(14, 8, 14, 8);
-            pasteAndGoBtn.Click += PasteAndConnect_Click;
-            Grid.SetColumn(pasteAndGoBtn, 1);
-            connRow.Children.Add(pasteAndGoBtn);
-
-            var quickGoBtn = CreateButton("Connect (Admin RDP)", true);
-            quickGoBtn.FontWeight = FontWeights.SemiBold;
-            quickGoBtn.Padding = new Thickness(18, 8, 18, 8);
-            quickGoBtn.Margin = new Thickness(8, 0, 0, 0);
-            quickGoBtn.Click += ConnectFromQuickInput_Click;
-            Grid.SetColumn(quickGoBtn, 2);
-            connRow.Children.Add(quickGoBtn);
-            connStack.Children.Add(connRow);
+            var inputWithHint = UiTheme.CreateInputWithPlaceholder(_quickInputBox, "Paste srdp:// link or type PC name...");
+            connStack.Children.Add(UiTheme.WrapField("Link or PC Name", inputWithHint));
 
             _quickMatchPreview = new TextBlock
             {
                 FontSize = 12,
-                Foreground = TextMuted,
-                Margin = new Thickness(2, 7, 0, 0),
-                Text = "Paste an srdp:// link or type a PC name above."
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 7, 0, 12),
+                Text = "Ready — paste a link or type a name."
             };
             connStack.Children.Add(_quickMatchPreview);
 
-            _quickAdminCheck = CreateCheckBox("Administrative / Console Session (/admin) + NLA + Strict Certificate Check");
-            _quickAdminCheck.IsChecked = true;
-            _quickAdminCheck.Margin = new Thickness(0, 8, 0, 0);
-            connStack.Children.Add(_quickAdminCheck);
-            stack.Children.Add(connectCard);
+            // Two crisp action buttons side-by-side
+            var btnGrid = new Grid();
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
 
-            // CARD 3: AVAILABLE PCS LIST (Tailscale + LAN/VPN + Saved)
-            var peersCard = CreateCard("Available PCs (Tailscale, LAN/VPN & Saved Links)");
+            var connectNowBtn = UiTheme.CreateSuccessButton("Connect Now");
+            connectNowBtn.FontSize = 14.5;
+            connectNowBtn.Padding = new Thickness(16, 12, 16, 12);
+            connectNowBtn.Click += ConnectFromQuickInput_Click;
+            Grid.SetColumn(connectNowBtn, 0);
+            btnGrid.Children.Add(connectNowBtn);
+
+            var pasteBtn = UiTheme.CreateSecondaryButton("Paste & Go");
+            pasteBtn.FontSize = 13.5;
+            pasteBtn.Padding = new Thickness(12, 12, 12, 12);
+            pasteBtn.Click += PasteAndConnect_Click;
+            Grid.SetColumn(pasteBtn, 2);
+            btnGrid.Children.Add(pasteBtn);
+            connStack.Children.Add(btnGrid);
+
+            _quickAdminCheck = UiTheme.CreateCheckBox("Connect with Admin access (/admin) + NLA");
+            _quickAdminCheck.IsChecked = true;
+            _quickAdminCheck.Margin = new Thickness(0, 14, 0, 6);
+            connStack.Children.Add(_quickAdminCheck);
+
+            connStack.Children.Add(new TextBlock
+            {
+                Text = "Tip: Check 'Remember me' once on Windows sign-in so future connects log in automatically.",
+                FontSize = 11.5,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            Grid.SetColumn(connectCard, 2);
+            twoCol.Children.Add(connectCard);
+            rootStack.Children.Add(twoCol);
+
+            // --- BOTTOM CARD: NEARBY & SAVED PCS ---
+            var peersCard = UiTheme.CreateCard(null, null, false);
             var peersStack = (StackPanel)peersCard.Child;
 
-            var peerTopRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            _peerSummaryText = new TextBlock
-            {
-                Text = "Scanning Tailscale, local network/VPN, and saved names...",
-                Foreground = TextMuted,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap
-            };
-            DockPanel.SetDock(_peerSummaryText, Dock.Left);
-
-            var peerBtns = new StackPanel { Orientation = Orientation.Horizontal };
-            var qaBtn = CreateButton("Windows Quick Assist", false);
+            var peerHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var qaBtn = UiTheme.CreateGhostButton("Open Windows Quick Assist");
+            qaBtn.FontSize = 12;
             qaBtn.Click += (s, e) => LaunchQuickAssist();
-            peerBtns.Children.Add(qaBtn);
+            DockPanel.SetDock(qaBtn, Dock.Right);
+            peerHeader.Children.Add(qaBtn);
 
-            var connectSelectedBtn = CreateButton("Connect Selected", true);
-            connectSelectedBtn.Margin = new Thickness(8, 0, 0, 0);
-            connectSelectedBtn.Click += ConnectSelectedPeer_Click;
-            peerBtns.Children.Add(connectSelectedBtn);
-
-            DockPanel.SetDock(peerBtns, Dock.Right);
-            peerTopRow.Children.Add(peerBtns);
-            peerTopRow.Children.Add(_peerSummaryText);
-            peersStack.Children.Add(peerTopRow);
-
-            _peerListBox = new ListBox
+            peerHeader.Children.Add(new TextBlock
             {
-                Background = BgInput,
-                BorderBrush = BorderSubtle,
-                BorderThickness = new Thickness(1),
-                Foreground = TextPrimary,
-                Height = 175,
-                Padding = new Thickness(4),
-                ItemContainerStyle = CreateDarkListBoxItemStyle()
-            };
-            _peerListBox.SelectionChanged += (s, e) =>
-            {
-                int idx = _peerListBox.SelectedIndex;
-                if (idx >= 0 && idx < _combinedPeers.Count)
-                    _quickInputBox.Text = _combinedPeers[idx].DisplayName;
-            };
-            _peerListBox.MouseDoubleClick += (s, e) => ConnectSelectedPeer_Click(s, e);
-            peersStack.Children.Add(_peerListBox);
-            stack.Children.Add(peersCard);
+                Text = "Nearby & Saved PCs",
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiTheme.TextPrimary,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            peersStack.Children.Add(peerHeader);
 
-            scroll.Content = stack;
+            _peerEmptyText = new TextBlock
+            {
+                Text = "No nearby or saved PCs yet — paste a share link above or broadcast a name on your LAN.",
+                FontSize = 12.5,
+                Foreground = UiTheme.TextMuted,
+                Margin = new Thickness(2, 4, 2, 4)
+            };
+            peersStack.Children.Add(_peerEmptyText);
+
+            _peerRowsPanel = new StackPanel();
+            peersStack.Children.Add(_peerRowsPanel);
+            rootStack.Children.Add(peersCard);
+
+            scroll.Content = rootStack;
             return scroll;
         }
 
         // =========================================================================
-        // TAB 2: ADVANCED PROFILES & CREDENTIAL VAULT
+        // VIEW 2: SAVED PCS & CREDENTIAL VAULT
         // =========================================================================
-        private UIElement BuildAdvancedProfilesTab()
+        private UIElement BuildSavedPcsView()
         {
-            var body = new Grid { Margin = new Thickness(0, 6, 0, 0) };
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240) });
+            var body = new Grid();
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            // Sidebar
+            // Left list
             var sidebar = new Border
             {
-                Background = CreateBrush("#111827"),
-                BorderBrush = BorderSubtle,
+                Background = UiTheme.BgCard,
+                BorderBrush = UiTheme.BorderSubtle,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(10),
-                Margin = new Thickness(0, 0, 12, 0)
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12)
             };
             var sideGrid = new Grid();
             sideGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -650,11 +688,11 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             var sideHeader = new TextBlock
             {
-                Text = "SAVED PROFILES",
+                Text = "SAVED PCS",
                 FontSize = 11,
                 FontWeight = FontWeights.Bold,
-                Foreground = TextMuted,
-                Margin = new Thickness(4, 2, 0, 8)
+                Foreground = UiTheme.TextMuted,
+                Margin = new Thickness(4, 2, 0, 10)
             };
             Grid.SetRow(sideHeader, 0);
             sideGrid.Children.Add(sideHeader);
@@ -663,24 +701,27 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             {
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = TextPrimary,
-                ItemContainerStyle = CreateDarkListBoxItemStyle()
+                Foreground = UiTheme.TextPrimary,
+                ItemContainerStyle = UiTheme.CreateDarkListBoxItemStyle()
             };
             _profileList.SelectionChanged += ProfileList_SelectionChanged;
             Grid.SetRow(_profileList, 1);
             sideGrid.Children.Add(_profileList);
 
-            var sideButtons = new UniformGridCompat();
-            var addBtn = CreateButton("+ New", false);
-            addBtn.Margin = new Thickness(0, 0, 4, 0);
+            var sideBtns = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+            sideBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            sideBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            sideBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var addBtn = UiTheme.CreateSecondaryButton("+ New");
             addBtn.Click += AddProfile_Click;
-            var delBtn = CreateButton("Delete", false);
-            delBtn.Margin = new Thickness(4, 0, 0, 0);
+            Grid.SetColumn(addBtn, 0);
+            sideBtns.Children.Add(addBtn);
+            var delBtn = UiTheme.CreateGhostButton("Delete");
             delBtn.Click += DeleteProfile_Click;
-            sideButtons.AddTwo(addBtn, delBtn);
-            sideButtons.Margin = new Thickness(0, 8, 0, 0);
-            Grid.SetRow(sideButtons, 2);
-            sideGrid.Children.Add(sideButtons);
+            Grid.SetColumn(delBtn, 2);
+            sideBtns.Children.Add(delBtn);
+            Grid.SetRow(sideBtns, 2);
+            sideGrid.Children.Add(sideBtns);
 
             sidebar.Child = sideGrid;
             Grid.SetColumn(sidebar, 0);
@@ -691,19 +732,15 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             outer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var scroll = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Padding = new Thickness(2, 0, 8, 6)
-            };
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 6, 4) };
             var stack = new StackPanel();
 
             _riskBanner = new Border
             {
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = new Thickness(0, 0, 0, 12)
+                Padding = new Thickness(14, 10, 14, 10),
+                Margin = new Thickness(0, 0, 0, 14)
             };
             var riskStack = new StackPanel();
             _riskTitle = new TextBlock { FontWeight = FontWeights.SemiBold, FontSize = 13 };
@@ -713,7 +750,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             _riskBanner.Child = riskStack;
             stack.Children.Add(_riskBanner);
 
-            var targetCard = CreateCard("Work PC Target");
+            var targetCard = UiTheme.CreateCard("Connection Target");
             var targetGrid = new Grid();
             targetGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
             targetGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
@@ -721,39 +758,55 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             targetGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             targetGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            _nameBox = CreateTextBox();
-            _hostBox = CreateTextBox();
+            _nameBox = UiTheme.CreateTextBox();
+            _hostBox = UiTheme.CreateTextBox();
             _hostBox.TextChanged += (s, e) => OnTargetFieldsChanged();
-            _portBox = CreateTextBox();
-            _usernameBox = CreateTextBox();
+            _portBox = UiTheme.CreateTextBox();
+            _usernameBox = UiTheme.CreateTextBox();
 
-            var nameField = WrapField("Friendly Profile Name", _nameBox);
-            Grid.SetRow(nameField, 0); Grid.SetColumn(nameField, 0);
-            targetGrid.Children.Add(nameField);
-
-            var portField = WrapField("RDP Port (default 3389)", _portBox);
-            Grid.SetRow(portField, 0); Grid.SetColumn(portField, 2);
-            targetGrid.Children.Add(portField);
-
-            var hostField = WrapField("Work PC Hostname or VPN/Tailscale IP", _hostBox);
-            hostField.Margin = new Thickness(0, 8, 0, 0);
-            Grid.SetRow(hostField, 1); Grid.SetColumn(hostField, 0);
-            targetGrid.Children.Add(hostField);
-
-            var userField = WrapField("Admin Username (CORP\\user or .\\Admin)", _usernameBox);
-            userField.Margin = new Thickness(0, 8, 0, 0);
-            Grid.SetRow(userField, 1); Grid.SetColumn(userField, 2);
-            targetGrid.Children.Add(userField);
-
+            var f1 = UiTheme.WrapField("Friendly Name", _nameBox);
+            Grid.SetRow(f1, 0); Grid.SetColumn(f1, 0); targetGrid.Children.Add(f1);
+            var f2 = UiTheme.WrapField("RDP Port", _portBox);
+            Grid.SetRow(f2, 0); Grid.SetColumn(f2, 2); targetGrid.Children.Add(f2);
+            var f3 = UiTheme.WrapField("Hostname or IP Address", _hostBox);
+            f3.Margin = new Thickness(0, 10, 0, 0);
+            Grid.SetRow(f3, 1); Grid.SetColumn(f3, 0); targetGrid.Children.Add(f3);
+            var f4 = UiTheme.WrapField("Admin Username", _usernameBox);
+            f4.Margin = new Thickness(0, 10, 0, 0);
+            Grid.SetRow(f4, 1); Grid.SetColumn(f4, 2); targetGrid.Children.Add(f4);
             ((StackPanel)targetCard.Child).Children.Add(targetGrid);
             stack.Children.Add(targetCard);
 
-            var secCard = CreateCard("Admin & Security Policy");
+            var vaultCard = UiTheme.CreateCard("Saved Windows Password (DPAPI Encrypted)", "Stored strictly in Windows Credential Manager — never in app files.");
+            var vaultStack = (StackPanel)vaultCard.Child;
+            _vaultStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, Margin = new Thickness(0, 0, 0, 10), TextWrapping = TextWrapping.Wrap };
+            vaultStack.Children.Add(_vaultStatusText);
+
+            var pwGrid = new Grid();
+            pwGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            pwGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            pwGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _passwordBox = UiTheme.CreatePasswordBox();
+            Grid.SetColumn(_passwordBox, 0); pwGrid.Children.Add(_passwordBox);
+
+            var saveVaultBtn = UiTheme.CreateSecondaryButton("Save to Vault");
+            saveVaultBtn.Margin = new Thickness(8, 0, 0, 0);
+            saveVaultBtn.Click += SaveToVault_Click;
+            Grid.SetColumn(saveVaultBtn, 1); pwGrid.Children.Add(saveVaultBtn);
+
+            var clearVaultBtn = UiTheme.CreateGhostButton("Remove");
+            clearVaultBtn.Margin = new Thickness(4, 0, 0, 0);
+            clearVaultBtn.Click += ClearFromVault_Click;
+            Grid.SetColumn(clearVaultBtn, 2); pwGrid.Children.Add(clearVaultBtn);
+            vaultStack.Children.Add(pwGrid);
+            stack.Children.Add(vaultCard);
+
+            var secCard = UiTheme.CreateCard("Security & Display Options");
             var secStack = (StackPanel)secCard.Child;
-            _adminCheck = CreateCheckBox("Connect to Administrative / Console Session (/admin)");
-            _nlaCheck = CreateCheckBox("Require Network Level Authentication (NLA / CredSSP)");
-            _clipboardCheck = CreateCheckBox("Allow Clipboard Sharing (off by default)");
-            _drivesCheck = CreateCheckBox("Allow Local Drive Access (off by default — least privilege)");
+            _adminCheck = UiTheme.CreateCheckBox("Administrative / Console session (/admin)");
+            _nlaCheck = UiTheme.CreateCheckBox("Require Network Level Authentication (NLA)");
+            _clipboardCheck = UiTheme.CreateCheckBox("Allow clipboard sharing");
+            _drivesCheck = UiTheme.CreateCheckBox("Allow local drive redirection");
             secStack.Children.Add(_adminCheck);
             secStack.Children.Add(_nlaCheck);
             secStack.Children.Add(_clipboardCheck);
@@ -764,302 +817,203 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             dropGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
             dropGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            _certCombo = CreateDarkComboBox(new[]
+            _certCombo = UiTheme.CreateComboBox(new[]
             {
-                "Strict — Refuse untrusted certificates (Recommended)",
-                "Warn — Prompt before connecting to self-signed cert"
+                "Strict — Refuse untrusted certificates",
+                "Warn — Prompt before connecting"
             });
-            _displayCombo = CreateDarkComboBox(new[]
+            _displayCombo = UiTheme.CreateComboBox(new[]
             {
                 "Fullscreen (Single Monitor)",
                 "Fullscreen (All Monitors)",
                 "Windowed 1920 x 1080",
                 "Windowed 1440 x 900"
             });
-
-            var certWrap = WrapField("Server Certificate Verification", _certCombo);
-            Grid.SetColumn(certWrap, 0);
-            dropGrid.Children.Add(certWrap);
-            var dispWrap = WrapField("Display Mode", _displayCombo);
-            Grid.SetColumn(dispWrap, 2);
-            dropGrid.Children.Add(dispWrap);
+            var cw = UiTheme.WrapField("Certificate Verification", _certCombo);
+            Grid.SetColumn(cw, 0); dropGrid.Children.Add(cw);
+            var dw = UiTheme.WrapField("Display Mode", _displayCombo);
+            Grid.SetColumn(dw, 2); dropGrid.Children.Add(dw);
             secStack.Children.Add(dropGrid);
-            stack.Children.Add(secCard);
 
-            var gwCard = CreateCard("Remote Desktop Gateway (Optional — Corporate HTTPS Tunnel)");
-            var gwStack = (StackPanel)gwCard.Child;
-            _gatewayCheck = CreateCheckBox("Tunnel RDP over HTTPS (Port 443) via company RD Gateway");
+            _gatewayCheck = UiTheme.CreateCheckBox("Use Corporate Remote Desktop Gateway (HTTPS / 443)");
+            _gatewayCheck.Margin = new Thickness(0, 12, 0, 6);
             _gatewayCheck.Checked += (s, e) => { _gatewayHostBox.IsEnabled = true; OnTargetFieldsChanged(); };
             _gatewayCheck.Unchecked += (s, e) => { _gatewayHostBox.IsEnabled = false; OnTargetFieldsChanged(); };
-            gwStack.Children.Add(_gatewayCheck);
-            _gatewayHostBox = CreateTextBox();
+            secStack.Children.Add(_gatewayCheck);
+
+            _gatewayHostBox = UiTheme.CreateTextBox();
             _gatewayHostBox.IsEnabled = false;
             _gatewayHostBox.TextChanged += (s, e) => OnTargetFieldsChanged();
-            var gwField = WrapField("RD Gateway Hostname (e.g. rdg.company.com)", _gatewayHostBox);
-            gwField.Margin = new Thickness(0, 6, 0, 0);
-            gwStack.Children.Add(gwField);
-            stack.Children.Add(gwCard);
+            secStack.Children.Add(UiTheme.WrapField("RD Gateway Hostname (optional)", _gatewayHostBox));
 
-            var vaultCard = CreateCard("Windows Credential Manager (DPAPI Encrypted Vault — Auto Sign-In)");
-            var vaultStack = (StackPanel)vaultCard.Child;
-            _vaultStatusText = new TextBlock { FontSize = 12, Foreground = TextMuted, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap };
-            vaultStack.Children.Add(_vaultStatusText);
-
-            var pwGrid = new Grid();
-            pwGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            pwGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            pwGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _passwordBox = new PasswordBox
-            {
-                Background = BgInput,
-                Foreground = TextPrimary,
-                BorderBrush = BorderSubtle,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 6, 8, 6),
-                CaretBrush = TextPrimary
-            };
-            Grid.SetColumn(_passwordBox, 0);
-            pwGrid.Children.Add(_passwordBox);
-
-            var saveVaultBtn = CreateButton("Save to Vault", false);
-            saveVaultBtn.Margin = new Thickness(8, 0, 0, 0);
-            saveVaultBtn.Click += SaveToVault_Click;
-            Grid.SetColumn(saveVaultBtn, 1);
-            pwGrid.Children.Add(saveVaultBtn);
-
-            var clearVaultBtn = CreateButton("Remove", false);
-            clearVaultBtn.Margin = new Thickness(6, 0, 0, 0);
-            clearVaultBtn.Click += ClearFromVault_Click;
-            Grid.SetColumn(clearVaultBtn, 2);
-            pwGrid.Children.Add(clearVaultBtn);
-            vaultStack.Children.Add(pwGrid);
-            stack.Children.Add(vaultCard);
-
-            var notesCard = CreateCard("Notes (Optional)");
-            _notesBox = CreateTextBox();
+            _notesBox = UiTheme.CreateTextBox();
             _notesBox.AcceptsReturn = true;
             _notesBox.Height = 46;
             _notesBox.TextWrapping = TextWrapping.Wrap;
-            ((StackPanel)notesCard.Child).Children.Add(_notesBox);
-            stack.Children.Add(notesCard);
+            var nw = UiTheme.WrapField("Notes (optional)", _notesBox);
+            nw.Margin = new Thickness(0, 10, 0, 0);
+            secStack.Children.Add(nw);
+            stack.Children.Add(secCard);
 
             scroll.Content = stack;
             Grid.SetRow(scroll, 0);
             outer.Children.Add(scroll);
 
-            var actions = new Border
-            {
-                BorderBrush = BorderSubtle,
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(2, 10, 2, 2)
-            };
-            var actionPanel = new DockPanel();
+            // Action Footer
+            var actions = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
             var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
-            var saveBtn = CreateButton("Save Profile", false);
+            var saveBtn = UiTheme.CreateSecondaryButton("Save Profile");
             saveBtn.Click += SaveProfile_Click;
             leftBtns.Children.Add(saveBtn);
 
-            _testBtn = CreateButton("Test Reachability", false);
+            _testBtn = UiTheme.CreateSecondaryButton("Test Reachability");
             _testBtn.Margin = new Thickness(8, 0, 0, 0);
             _testBtn.Click += TestConnection_Click;
             leftBtns.Children.Add(_testBtn);
             DockPanel.SetDock(leftBtns, Dock.Left);
-            actionPanel.Children.Add(leftBtns);
+            actions.Children.Add(leftBtns);
 
-            _connectBtn = CreateButton("Connect (Secure Admin RDP)", true);
-            _connectBtn.Padding = new Thickness(18, 9, 18, 9);
-            _connectBtn.FontWeight = FontWeights.SemiBold;
+            _connectBtn = UiTheme.CreateSuccessButton("Connect Now");
+            _connectBtn.Padding = new Thickness(22, 10, 22, 10);
             _connectBtn.Click += Connect_Click;
             DockPanel.SetDock(_connectBtn, Dock.Right);
-            actionPanel.Children.Add(_connectBtn);
+            actions.Children.Add(_connectBtn);
 
-            actions.Child = actionPanel;
             Grid.SetRow(actions, 1);
             outer.Children.Add(actions);
 
-            Grid.SetColumn(outer, 1);
+            Grid.SetColumn(outer, 2);
             body.Children.Add(outer);
             return body;
         }
 
         // =========================================================================
-        // TAB 3: UPDATES & SAFE INTERNET SETUP GUIDE
+        // VIEW 3: SETTINGS & DIAGNOSTICS
         // =========================================================================
-        private UIElement BuildGuideTab()
+        private UIElement BuildSettingsView()
         {
-            var scroll = new ScrollViewer
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var stack = new StackPanel { MaxWidth = 820, HorizontalAlignment = HorizontalAlignment.Left };
+
+            // Card 1: Internet Relay
+            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Enables 1-step share links to work over the internet with zero extra VPN software.");
+            var rStack = (StackPanel)relayCard.Child;
+
+            var rGrid = new Grid();
+            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+
+            _settingsRelayUrlBox = UiTheme.CreateTextBox();
+            _settingsRelayUrlBox.Text = GetEffectiveRelayUrl();
+            var ruWrap = UiTheme.WrapField("Relay URL (wss://...)", _settingsRelayUrlBox);
+            Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
+
+            _settingsRelaySecretBox = UiTheme.CreateTextBox();
+            _settingsRelaySecretBox.Text = GetEffectiveRelaySecret();
+            var rsWrap = UiTheme.WrapField("Optional Relay Secret", _settingsRelaySecretBox);
+            Grid.SetColumn(rsWrap, 2); rGrid.Children.Add(rsWrap);
+            rStack.Children.Add(rGrid);
+
+            _autoStartShareCheck = UiTheme.CreateCheckBox("Automatically connect to the internet relay when the app starts");
+            _autoStartShareCheck.IsChecked = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
+            _autoStartShareCheck.Margin = new Thickness(0, 12, 0, 10);
+            rStack.Children.Add(_autoStartShareCheck);
+
+            var rActions = new StackPanel { Orientation = Orientation.Horizontal };
+            var saveRelayBtn = UiTheme.CreatePrimaryButton("Save & Reconnect");
+            saveRelayBtn.Click += SaveRelaySettings_Click;
+            rActions.Children.Add(saveRelayBtn);
+
+            _relaySettingsStatusText = new TextBlock
             {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Padding = new Thickness(6, 12, 10, 10)
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0)
             };
-            var stack = new StackPanel();
+            rActions.Children.Add(_relaySettingsStatusText);
+            rStack.Children.Add(rActions);
+            stack.Children.Add(relayCard);
 
-            // App Updates Card
-            var updCard = CreateCard("Automatic App Updates (Current Version: v" + AppVersion.Current + ")");
-            var updStack = (StackPanel)updCard.Child;
-            updStack.Children.Add(new TextBlock
-            {
-                Text = "Point to an HTTPS latest.json manifest (generated by make-release.ps1) or a GitHub Releases API URL (https://api.github.com/repos/OWNER/REPO/releases/latest). When a newer version is published, the app prompts users to update automatically (HTTPS + optional SHA-256 verification).",
-                Foreground = TextMuted,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
-            });
+            // Card 2: Automatic App Updates
+            var updCard = UiTheme.CreateCard("App Updates (Current: v" + AppVersion.Current + ")", "Checks GitHub Releases over HTTPS + TLS 1.2 and verifies SHA-256 before updating.");
+            var uStack = (StackPanel)updCard.Child;
 
-            var updRow = new Grid();
-            updRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            updRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var uRow = new Grid();
+            uRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            uRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            _updateFeedBox = CreateTextBox();
+            _updateFeedBox = UiTheme.CreateTextBox();
             _updateFeedBox.Text = GetEffectiveUpdateFeedUrl();
-            Grid.SetColumn(_updateFeedBox, 0);
-            updRow.Children.Add(_updateFeedBox);
+            Grid.SetColumn(_updateFeedBox, 0); uRow.Children.Add(_updateFeedBox);
 
-            var saveCheckBtn = CreateButton("Save & Check Now", true);
-            saveCheckBtn.Margin = new Thickness(8, 0, 0, 0);
+            var saveCheckBtn = UiTheme.CreateSecondaryButton("Save & Check Now");
+            saveCheckBtn.Margin = new Thickness(10, 0, 0, 0);
             saveCheckBtn.Click += SaveAndCheckUpdates_Click;
-            Grid.SetColumn(saveCheckBtn, 1);
-            updRow.Children.Add(saveCheckBtn);
+            Grid.SetColumn(saveCheckBtn, 1); uRow.Children.Add(saveCheckBtn);
+            uStack.Children.Add(UiTheme.WrapField("HTTPS Update Feed URL", uRow));
 
-            updStack.Children.Add(WrapField("HTTPS Update Feed URL (latest.json or GitHub Releases API)", updRow));
-
-            _autoUpdateCheck = CreateCheckBox("Automatically check for updates when the app starts");
+            _autoUpdateCheck = UiTheme.CreateCheckBox("Check for updates automatically on startup");
             _autoUpdateCheck.IsChecked = _settings.AutoCheckUpdates;
-            _autoUpdateCheck.Margin = new Thickness(0, 8, 0, 4);
+            _autoUpdateCheck.Margin = new Thickness(0, 10, 0, 6);
             _autoUpdateCheck.Checked += (s, e) => { _settings.AutoCheckUpdates = true; _settingsStore.Save(_settings); };
             _autoUpdateCheck.Unchecked += (s, e) => { _settings.AutoCheckUpdates = false; _settingsStore.Save(_settings); };
-            updStack.Children.Add(_autoUpdateCheck);
+            uStack.Children.Add(_autoUpdateCheck);
 
             _updateStatusText = new TextBlock
             {
                 FontSize = 12,
-                Foreground = TextMuted,
+                Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
-                Text = string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl())
-                    ? "No update URL configured yet. Set an HTTPS feed URL above (or bake DefaultUpdateFeedUrl into src/AppVersion.cs before building)."
-                    : "Configured update feed: " + GetEffectiveUpdateFeedUrl()
+                Text = "Feed: " + GetEffectiveUpdateFeedUrl()
             };
-            updStack.Children.Add(_updateStatusText);
+            uStack.Children.Add(_updateStatusText);
             stack.Children.Add(updCard);
 
-            // Self-Hosted Internet Relay Settings Card
-            var relayCard = CreateCard("Self-Hosted Internet Relay (Zero Extra Software on PCs)");
-            var relStack = (StackPanel)relayCard.Child;
-            relStack.Children.Add(new TextBlock
+            // Card 3: This PC's Remote Desktop Status
+            var rdpCard = UiTheme.CreateCard("This PC's Remote Desktop Readiness", "Verify that Windows Remote Desktop and NLA are enabled on the PC you want to access.");
+            var dStack = (StackPanel)rdpCard.Child;
+
+            var pillsRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            _rdpPill = UiTheme.CreateStatusPill(out _rdpPillText);
+            _rdpPill.Margin = new Thickness(0, 0, 8, 0);
+            _nlaPill = UiTheme.CreateStatusPill(out _nlaPillText);
+            _nlaPill.Margin = new Thickness(0, 0, 8, 0);
+            _portPill = UiTheme.CreateStatusPill(out _portPillText);
+            pillsRow.Children.Add(_rdpPill);
+            pillsRow.Children.Add(_nlaPill);
+            pillsRow.Children.Add(_portPill);
+            dStack.Children.Add(pillsRow);
+
+            var rdpBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var openWinRdpBtn = UiTheme.CreateSecondaryButton("Open Windows Remote Desktop Settings");
+            openWinRdpBtn.Click += (s, e) =>
             {
-                Text = "Deploy the included zero-dependency relay-server/ folder once to Fly.io, Render, Railway, or a VPS. Then enter your wss:// URL (and optional RELAY_SECRET) so your 1-step srdp:// link works automatically on both LAN and the internet.",
-                Foreground = TextMuted,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 8)
-            });
-
-            var secRow = new Grid();
-            secRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            secRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _relaySecretBox = CreateTextBox();
-            _relaySecretBox.Text = GetEffectiveRelaySecret();
-            Grid.SetColumn(_relaySecretBox, 0);
-            secRow.Children.Add(_relaySecretBox);
-
-            var saveRelBtn = CreateButton("Save Relay Settings", false);
-            saveRelBtn.Margin = new Thickness(8, 0, 0, 0);
-            saveRelBtn.Click += (s, e) =>
-            {
-                string rUrl = (_shareRelayUrlBox.Text ?? "").Trim();
-                if (!string.IsNullOrEmpty(rUrl))
-                {
-                    string err;
-                    string norm = RelayHelper.NormalizeAndValidateRelayUrl(rUrl, out err);
-                    if (err != null) { MessageBox.Show(err, "Invalid Relay URL", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
-                    _shareRelayUrlBox.Text = norm;
-                    _settings.RelayServerUrl = norm;
-                }
-                else
-                {
-                    _settings.RelayServerUrl = "";
-                }
-                _settings.RelaySecret = (_relaySecretBox.Text ?? "").Trim();
-                _settingsStore.Save(_settings);
-                SetStatus("Saved internet relay settings.");
+                try { Process.Start(new ProcessStartInfo("ms-settings:remotedesktop") { UseShellExecute = true }); }
+                catch (Exception ex) { SetStatus("Could not open Windows Settings: " + ex.Message); }
             };
-            Grid.SetColumn(saveRelBtn, 1);
-            secRow.Children.Add(saveRelBtn);
+            rdpBtns.Children.Add(openWinRdpBtn);
 
-            relStack.Children.Add(WrapField("Optional Relay Secret (matches RELAY_SECRET env var on your relay server)", secRow));
-            stack.Children.Add(relayCard);
-
-            var howCard = CreateCard("Password-Free Reconnects & Safe Internet Access");
-            ((StackPanel)howCard.Child).Children.Add(new TextBlock
-            {
-                Text = "• Why share links don't contain passwords: If a link held your admin password, anyone who saw the chat message or clipboard could take over your PC. Instead, check 'Remember me' ONCE on the Windows sign-in dialog (or save it in Advanced > Windows Credential Manager). Windows encrypts it locally with DPAPI for your account only, and every future connect via link or name signs in automatically with no password prompt.\n\n" +
-                       "• Over the Internet (Recommended): Install Tailscale on both PCs (if IT permits) with MFA enabled. Your PCs appear automatically by name with zero open firewall ports.\n\n" +
-                       "• Same Office LAN or Corporate VPN: Copy the 1-step share link or click 'Broadcast Name on LAN / VPN' on the first tab.\n\n" +
-                       "• Zero-Setup Internet Help: Click 'Windows Quick Assist' (or press Ctrl + Win + Q) for Microsoft's built-in 6-digit-code remote help.",
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = TextPrimary,
-                LineHeight = 20
-            });
-            stack.Children.Add(howCard);
-
-            var warnCard = new Border
-            {
-                Background = BgRedTint,
-                BorderBrush = AccentRed,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(14),
-                Margin = new Thickness(0, 0, 0, 12)
-            };
-            var wStack = new StackPanel();
-            wStack.Children.Add(new TextBlock
-            {
-                Text = "CRITICAL: Never Port-Forward Port 3389 Directly to the Internet",
-                FontWeight = FontWeights.Bold,
-                Foreground = CreateBrush("#FCA5A5"),
-                FontSize = 14
-            });
-            wStack.Children.Add(new TextBlock
-            {
-                Text = "Direct internet-exposed RDP is scanned continuously by ransomware bots. Always use Tailscale, your Corporate VPN, an RD Gateway, or Windows Quick Assist.",
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = TextPrimary,
-                Margin = new Thickness(0, 6, 0, 0)
-            });
-            warnCard.Child = wStack;
-            stack.Children.Add(warnCard);
-
-            var checkCard = CreateCard("Work PC Admin Checklist (One-Time Setup)");
-            var cStack = (StackPanel)checkCard.Child;
-            var scriptBox = CreateTextBox();
-            scriptBox.Text = WorkPcCheckScript;
-            scriptBox.IsReadOnly = true;
-            scriptBox.AcceptsReturn = true;
-            scriptBox.FontFamily = new FontFamily("Consolas");
-            scriptBox.FontSize = 11.5;
-            scriptBox.Height = 140;
-            scriptBox.Margin = new Thickness(0, 4, 0, 8);
-            scriptBox.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            cStack.Children.Add(scriptBox);
-
-            var copyBtn = CreateButton("Copy Read-Only Work PC Diagnostic Script", false);
-            copyBtn.HorizontalAlignment = HorizontalAlignment.Left;
-            copyBtn.Click += (s, e) =>
+            var copyDiagBtn = UiTheme.CreateGhostButton("Copy Diagnostic PowerShell Script");
+            copyDiagBtn.Margin = new Thickness(8, 0, 0, 0);
+            copyDiagBtn.Click += (s, e) =>
             {
                 if (SafeClipboard.TrySetText(WorkPcCheckScript, this))
-                    SetStatus("Copied read-only Work PC diagnostic script to clipboard.");
+                    SetStatus("Copied read-only diagnostic script to clipboard.");
                 else
-                    SetStatus("Clipboard is busy — select the script box above and press Ctrl+C.");
+                    SetStatus("Clipboard busy — please try again.");
             };
-            cStack.Children.Add(copyBtn);
-            stack.Children.Add(checkCard);
+            rdpBtns.Children.Add(copyDiagBtn);
+            dStack.Children.Add(rdpBtns);
+            stack.Children.Add(rdpCard);
 
             scroll.Content = stack;
             return scroll;
         }
 
         // =========================================================================
-        // 1-STEP SHARE & CONNECT HANDLERS
+        // SHARE, RELAY & DISCOVERY LOGIC
         // =========================================================================
         private void RefreshLocalShareInfo()
         {
@@ -1079,15 +1033,24 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             if (string.IsNullOrWhiteSpace(_shareHostOverrideBox.Text))
                 _shareHostOverrideBox.Text = info.BestAddress;
 
-            _shareReadinessText.Text = string.Format(
-                "RDP: {0} (Port {1})  •  NLA: {2}  •  {3}",
-                info.RdpEnabled ? "ON" : "OFF (enable in Settings)",
-                info.RdpPort,
-                info.NlaRequired ? "ON" : "OFF",
-                info.AddressType);
+            // Update Settings readiness pills
+            SetPill(_rdpPill, _rdpPillText, info.RdpEnabled ? "● RDP Enabled" : "● RDP Off", info.RdpEnabled);
+            SetPill(_nlaPill, _nlaPillText, info.NlaRequired ? "● NLA Enforced" : "● NLA Off", info.NlaRequired);
+            _portPill.Background = UiTheme.BgInput;
+            _portPill.BorderBrush = UiTheme.BorderSubtle;
+            _portPillText.Foreground = UiTheme.TextSecondary;
+            _portPillText.Text = "Port " + info.RdpPort;
 
             _isUpdatingShareFields = false;
             UpdateLiveShareLink();
+        }
+
+        private static void SetPill(Border pill, TextBlock tb, string text, bool green)
+        {
+            pill.Background = green ? UiTheme.BgGreenTint : UiTheme.BgAmberTint;
+            pill.BorderBrush = green ? UiTheme.AccentGreen : UiTheme.AccentAmber;
+            tb.Foreground = green ? UiTheme.AccentGreenText : UiTheme.AccentAmberText;
+            tb.Text = text;
         }
 
         private void OnShareInputsChanged()
@@ -1105,12 +1068,10 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             if (string.IsNullOrWhiteSpace(host))
             {
-                _shareLinkBox.Text = "(Connect to LAN, VPN, or Tailscale to generate a share link)";
-                if (_shareScopeHint != null)
-                {
-                    _shareScopeHint.Text = "No network IP detected yet.";
-                    _shareScopeHint.Foreground = TextMuted;
-                }
+                _shareLinkBox.Text = "(No network address detected yet)";
+                _shareScopeHint.Text = "Connect to Wi-Fi, Ethernet, or VPN to generate a link.";
+                _shareScopeHint.Foreground = UiTheme.TextMuted;
+                UpdateConnectivityPills();
                 return;
             }
 
@@ -1129,46 +1090,67 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 });
                 _shareLinkBox.Text = link;
 
-                if (_shareScopeHint != null)
+                if (relayActive)
                 {
-                    if (relayActive)
+                    _shareScopeHint.Text = "Works anywhere — tries LAN (" + host + ") first, then encrypted internet relay.";
+                    _shareScopeHint.Foreground = UiTheme.AccentGreenText;
+                }
+                else
+                {
+                    var assessment = SecurityGuard.AssessTarget(host, false, "");
+                    if (assessment.Level == AddressRiskLevel.TailscaleCgnat)
                     {
-                        _shareScopeHint.Text = "LAN + INTERNET READY! Tries direct LAN (" + host + ") first, and automatically tunnels over your encrypted WSS relay when connecting over the internet.";
-                        _shareScopeHint.Foreground = CreateBrush("#6EE7B7");
+                        _shareScopeHint.Text = "Works over the internet via Tailscale (" + host + ").";
+                        _shareScopeHint.Foreground = UiTheme.AccentGreenText;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(GetEffectiveRelayUrl()))
+                    {
+                        _shareScopeHint.Text = "Ready on LAN (" + host + ") • Waiting for internet relay " + GetEffectiveRelayUrl() + "...";
+                        _shareScopeHint.Foreground = UiTheme.AccentAmberText;
                     }
                     else
                     {
-                        var assessment = SecurityGuard.AssessTarget(host, false, "");
-                        if (assessment.Level == AddressRiskLevel.TailscaleCgnat)
-                        {
-                            _shareScopeHint.Text = "Internet-ready via Tailscale (" + host + ") — works from anywhere over the internet.";
-                            _shareScopeHint.Foreground = CreateBrush("#6EE7B7");
-                        }
-                        else if (assessment.Level == AddressRiskLevel.PrivateOrVpn)
-                        {
-                            _shareScopeHint.Text = "Currently LAN-only (" + host + "). Enter your self-hosted wss:// Relay URL below and click 'Start Internet + LAN Sharing' to make this link work over the internet too.";
-                            _shareScopeHint.Foreground = CreateBrush("#FCD34D");
-                        }
-                        else
-                        {
-                            _shareScopeHint.Text = assessment.Detail;
-                            _shareScopeHint.Foreground = CreateBrush("#93C5FD");
-                        }
+                        _shareScopeHint.Text = "Ready on LAN (" + host + "). Set a Relay URL in Settings for internet access.";
+                        _shareScopeHint.Foreground = UiTheme.AccentAmberText;
                     }
                 }
             }
             catch (Exception ex)
             {
-                _shareLinkBox.Text = "(Fix input to generate link: " + ex.Message + ")";
+                _shareLinkBox.Text = "(Fix PC Name/Address: " + ex.Message + ")";
+            }
+
+            UpdateConnectivityPills();
+        }
+
+        private void UpdateConnectivityPills()
+        {
+            bool relayActive = (_relayHostBridge != null && _relayHostBridge.IsRunning);
+            List<string> tunnels = SecurityGuard.DetectActiveTunnels();
+
+            if (relayActive)
+            {
+                SetPill(_topNetPill, _topNetText, "● Internet + LAN Ready", true);
+                SetPill(_shareStatusPill, _shareStatusPillText, "● Internet + LAN", true);
+            }
+            else if (tunnels.Count > 0)
+            {
+                SetPill(_topNetPill, _topNetText, "● VPN Active", true);
+                SetPill(_shareStatusPill, _shareStatusPillText, "● VPN / LAN", true);
+            }
+            else
+            {
+                SetPill(_topNetPill, _topNetText, "● LAN Ready", false);
+                SetPill(_shareStatusPill, _shareStatusPillText, "● LAN Only", false);
             }
         }
 
-        private void CopyShareLink_Click(object sender, RoutedEventArgs e)
+        private async void CopyShareLink_Click(object sender, RoutedEventArgs e)
         {
             string link = (_shareLinkBox.Text ?? "").Trim();
             if (!InviteCodec.IsShareLink(link))
             {
-                MessageBox.Show("Enter a valid PC Name and Detected Address first.", "Cannot Copy Link", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("Enter a valid PC Name first.", "Cannot Copy Link", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -1181,13 +1163,18 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             if (SafeClipboard.TrySetText(link, this))
             {
-                SetStatus("Copied 1-step share link to clipboard!");
+                SetStatus("Share link copied to clipboard!");
+                _copyLinkBtn.Content = "✓  Link Copied!";
+                _copyLinkBtn.Style = UiTheme.CreateRoundedButtonStyle(UiTheme.AccentGreenDark, UiTheme.AccentGreen, UiTheme.AccentGreen, Brushes.White, 8);
+                await Task.Delay(1800);
+                _copyLinkBtn.Content = "Copy Share Link";
+                _copyLinkBtn.Style = UiTheme.CreateRoundedButtonStyle(UiTheme.AccentBlue, UiTheme.AccentBlueHover, UiTheme.AccentBlueHover, Brushes.White, 8);
             }
             else
             {
                 _shareLinkBox.Focus();
                 _shareLinkBox.SelectAll();
-                SetStatus("Clipboard busy (common during RDP sessions) — link is selected above, press Ctrl+C.");
+                SetStatus("Clipboard busy — link selected below, press Ctrl+C.");
             }
         }
 
@@ -1199,26 +1186,12 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 await Dispatcher.InvokeAsync(() =>
                 {
                     _tailscalePeers = ts.Peers ?? new List<DiscoveredPeer>();
-                    if (ts.Installed && ts.Connected && !string.IsNullOrEmpty(ts.SelfName))
+                    if (ts.Installed && ts.Connected && !string.IsNullOrWhiteSpace(ts.SelfIp))
                     {
-                        _shareTailscaleHint.Text = string.Format(
-                            "Tailscale active: internet name '{0}' ({1})",
-                            ts.SelfName, ts.SelfIp);
-                        if (!string.IsNullOrWhiteSpace(ts.SelfIp))
-                        {
-                            _isUpdatingShareFields = true;
-                            _shareHostOverrideBox.Text = ts.SelfIp;
-                            _isUpdatingShareFields = false;
-                            UpdateLiveShareLink();
-                        }
-                    }
-                    else if (ts.Installed)
-                    {
-                        _shareTailscaleHint.Text = "Tailscale installed (sign in for over-the-internet links).";
-                    }
-                    else
-                    {
-                        _shareTailscaleHint.Text = "LAN/VPN ready. Install Tailscale on both PCs for internet-wide links.";
+                        _isUpdatingShareFields = true;
+                        _shareHostOverrideBox.Text = ts.SelfIp;
+                        _isUpdatingShareFields = false;
+                        UpdateLiveShareLink();
                     }
                     RebuildCombinedPeers();
                 });
@@ -1263,22 +1236,88 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             }
 
             _combinedPeers = merged;
-            _peerListBox.Items.Clear();
+            _peerRowsPanel.Children.Clear();
+            _peerEmptyText.Visibility = _combinedPeers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
-            if (_combinedPeers.Count == 0)
+            foreach (var peer in _combinedPeers)
             {
-                _peerSummaryText.Text = "No PCs discovered yet — paste an srdp:// link above or click Broadcast Name on the other PC.";
-            }
-            else
-            {
-                _peerSummaryText.Text = string.Format("{0} PC(s) available — double-click any to connect:", _combinedPeers.Count);
-                foreach (var p in _combinedPeers)
+                var captured = peer;
+                var rowCard = new Border
                 {
-                    _peerListBox.Items.Add(new ListBoxItem { Content = p.ToString() });
-                }
+                    Background = UiTheme.BgInput,
+                    BorderBrush = UiTheme.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(12, 9, 12, 9),
+                    Margin = new Thickness(0, 0, 0, 8)
+                };
+                var dock = new DockPanel();
+
+                var goBtn = UiTheme.CreatePrimaryButton("Connect");
+                goBtn.Padding = new Thickness(14, 6, 14, 6);
+                goBtn.FontSize = 12.5;
+                goBtn.Click += (s, e) => ConnectToPeer(captured);
+                DockPanel.SetDock(goBtn, Dock.Right);
+                dock.Children.Add(goBtn);
+
+                var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                var topLine = new StackPanel { Orientation = Orientation.Horizontal };
+                topLine.Children.Add(new TextBlock
+                {
+                    Text = captured.DisplayName,
+                    FontSize = 13.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = UiTheme.TextPrimary,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                topLine.Children.Add(new Border
+                {
+                    Background = captured.Online ? UiTheme.BgGreenTint : UiTheme.BgCard,
+                    BorderBrush = captured.Online ? UiTheme.AccentGreen : UiTheme.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Margin = new Thickness(8, 0, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = captured.SourceLabel,
+                        FontSize = 10.5,
+                        Foreground = captured.Online ? UiTheme.AccentGreenText : UiTheme.TextMuted
+                    }
+                });
+                infoStack.Children.Add(topLine);
+
+                string sub = captured.Host + ":" + captured.Port +
+                             (string.IsNullOrWhiteSpace(captured.UsernameHint) ? "" : ("  •  " + captured.UsernameHint));
+                infoStack.Children.Add(new TextBlock
+                {
+                    Text = sub,
+                    FontSize = 11.5,
+                    Foreground = UiTheme.TextMuted,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+
+                dock.Children.Add(infoStack);
+                rowCard.Child = dock;
+                _peerRowsPanel.Children.Add(rowCard);
             }
 
             UpdateQuickMatchPreview();
+        }
+
+        private void ConnectToPeer(DiscoveredPeer p)
+        {
+            var prof = new ConnectionProfile
+            {
+                Name = p.DisplayName,
+                Host = p.Host,
+                Port = p.Port > 0 ? p.Port : 3389,
+                Username = p.UsernameHint ?? "",
+                AdminSession = _quickAdminCheck.IsChecked == true,
+                RequireNla = true,
+                CertVerification = CertVerificationMode.Strict
+            };
+            LaunchWithSecurityChecks(prof);
         }
 
         private DiscoveredPeer FindPeerByName(string query)
@@ -1310,8 +1349,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             string q = (_quickInputBox.Text ?? "").Trim();
             if (string.IsNullOrWhiteSpace(q))
             {
-                _quickMatchPreview.Text = "Paste an srdp:// link or type a PC name above.";
-                _quickMatchPreview.Foreground = TextMuted;
+                _quickMatchPreview.Text = "Ready — paste a link or type a name.";
+                _quickMatchPreview.Foreground = UiTheme.TextMuted;
                 return;
             }
 
@@ -1325,16 +1364,16 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                     bool remembered = CredentialVault.HasSavedCredential(payload.Host, out savedUser);
                     bool hasRelay = !string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken);
                     _quickMatchPreview.Text = string.Format(
-                        "Valid {0} Share Link: '{1}' -> {2}:{3}{4}",
-                        hasRelay ? "LAN + Internet" : "LAN/VPN",
-                        payload.Name, payload.Host, payload.Port,
-                        remembered ? "  •  Remembered credentials ready" : "");
-                    _quickMatchPreview.Foreground = CreateBrush("#6EE7B7");
+                        "✓ Ready: '{0}' ({1}){2}",
+                        payload.Name,
+                        hasRelay ? "LAN + Internet" : payload.Host,
+                        remembered ? " • Auto sign-in ready" : "");
+                    _quickMatchPreview.Foreground = UiTheme.AccentGreenText;
                 }
                 else
                 {
                     _quickMatchPreview.Text = err;
-                    _quickMatchPreview.Foreground = CreateBrush("#FCA5A5");
+                    _quickMatchPreview.Foreground = UiTheme.AccentRedText;
                 }
                 return;
             }
@@ -1342,23 +1381,18 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             DiscoveredPeer matched = FindPeerByName(q);
             if (matched != null)
             {
-                string savedUser;
-                bool remembered = CredentialVault.HasSavedCredential(matched.Host, out savedUser);
-                _quickMatchPreview.Text = string.Format(
-                    "Resolved: '{0}' -> {1}:{2} ({3}){4}",
-                    matched.DisplayName, matched.Host, matched.Port, matched.SourceLabel,
-                    remembered ? "  •  Auto sign-in ready" : "");
-                _quickMatchPreview.Foreground = matched.Online ? CreateBrush("#6EE7B7") : CreateBrush("#FCD34D");
+                _quickMatchPreview.Text = string.Format("✓ Found '{0}' ({1}:{2})", matched.DisplayName, matched.Host, matched.Port);
+                _quickMatchPreview.Foreground = UiTheme.AccentGreenText;
             }
             else if (SecurityGuard.ValidateHost(q, "Host") == null)
             {
-                _quickMatchPreview.Text = "Will connect directly to hostname / Tailscale MagicDNS '" + q + "'.";
-                _quickMatchPreview.Foreground = CreateBrush("#93C5FD");
+                _quickMatchPreview.Text = "Will connect directly to '" + q + "'.";
+                _quickMatchPreview.Foreground = UiTheme.Brush("#93C5FD");
             }
             else
             {
-                _quickMatchPreview.Text = "No discovered PC matches '" + q + "' yet.";
-                _quickMatchPreview.Foreground = CreateBrush("#FCA5A5");
+                _quickMatchPreview.Text = "No PC matches '" + q + "' yet.";
+                _quickMatchPreview.Foreground = UiTheme.AccentRedText;
             }
         }
 
@@ -1377,11 +1411,10 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             string query = (_quickInputBox.Text ?? "").Trim();
             if (string.IsNullOrWhiteSpace(query))
             {
-                MessageBox.Show("Paste an srdp:// share link or type a PC name first.", "Link or Name Required", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Paste a share link or type a PC name first.", "Link or Name Required", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-            // 1. Direct Share Link (srdp:// or SRDP1:) — supports Smart LAN-First + Internet-Fallback!
             if (InviteCodec.IsShareLink(query))
             {
                 string err;
@@ -1399,17 +1432,15 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 bool hasRelay = !string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken);
                 if (hasRelay)
                 {
-                    // Smart routing: try fast direct LAN connection first (1.2s), fall back to WSS Internet relay!
-                    SetStatus("Checking direct LAN reachability (" + imported.Host + ":" + imported.Port + ")...");
+                    SetStatus("Checking direct LAN (" + imported.Host + ")...");
                     ReachabilityResult lanProbe = await SecurityGuard.TestReachabilityAsync(imported, 1200);
                     if (lanProbe.Reachable)
                     {
-                        SetStatus("Direct LAN reachable (" + lanProbe.ElapsedMs + " ms) — connecting directly!");
+                        SetStatus("Connected directly over LAN (" + lanProbe.ElapsedMs + " ms).");
                         LaunchWithSecurityChecks(imported);
                         return;
                     }
 
-                    // Fall back to encrypted WSS Internet Relay
                     await ConnectViaRelayAsync(imported, payload.RelayUrl, payload.RoomToken);
                     return;
                 }
@@ -1418,66 +1449,29 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 return;
             }
 
-            // 2. Match discovered / Tailscale / saved peer by name
             DiscoveredPeer matched = FindPeerByName(query);
-            ConnectionProfile targetProfile;
             if (matched != null)
             {
-                targetProfile = new ConnectionProfile
-                {
-                    Name = matched.DisplayName,
-                    Host = matched.Host,
-                    Port = matched.Port > 0 ? matched.Port : 3389,
-                    Username = matched.UsernameHint ?? "",
-                    AdminSession = _quickAdminCheck.IsChecked == true,
-                    RequireNla = true,
-                    CertVerification = CertVerificationMode.Strict
-                };
-            }
-            else
-            {
-                string hostErr = SecurityGuard.ValidateHost(query, "PC Name / Host");
-                if (hostErr != null)
-                {
-                    MessageBox.Show("No PC matched '" + query + "', and it is not a valid srdp:// link or hostname.", "Not Found", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-
-                targetProfile = new ConnectionProfile
-                {
-                    Name = query,
-                    Host = query,
-                    Port = 3389,
-                    AdminSession = _quickAdminCheck.IsChecked == true,
-                    RequireNla = true,
-                    CertVerification = CertVerificationMode.Strict
-                };
-            }
-
-            LaunchWithSecurityChecks(targetProfile);
-        }
-
-        private void ConnectSelectedPeer_Click(object sender, RoutedEventArgs e)
-        {
-            int idx = _peerListBox.SelectedIndex;
-            if (idx < 0 || idx >= _combinedPeers.Count)
-            {
-                MessageBox.Show("Select a PC from the Available PCs list first.", "No Selection", MessageBoxButton.OK, MessageBoxImage.Information);
+                ConnectToPeer(matched);
                 return;
             }
 
-            var p = _combinedPeers[idx];
-            var prof = new ConnectionProfile
+            string hostErr = SecurityGuard.ValidateHost(query, "PC Name / Host");
+            if (hostErr != null)
             {
-                Name = p.DisplayName,
-                Host = p.Host,
-                Port = p.Port > 0 ? p.Port : 3389,
-                Username = p.UsernameHint ?? "",
+                MessageBox.Show("No PC matched '" + query + "', and it is not a valid srdp:// link or hostname.", "Not Found", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            LaunchWithSecurityChecks(new ConnectionProfile
+            {
+                Name = query,
+                Host = query,
+                Port = 3389,
                 AdminSession = _quickAdminCheck.IsChecked == true,
                 RequireNla = true,
                 CertVerification = CertVerificationMode.Strict
-            };
-            LaunchWithSecurityChecks(prof);
+            });
         }
 
         private void SaveOrUpdateProfile(ConnectionProfile imported)
@@ -1497,6 +1491,9 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             RebuildCombinedPeers();
         }
 
+        // =========================================================================
+        // INTERNET RELAY AUTO-LOOP & CONTROLS
+        // =========================================================================
         private string GetEffectiveRelayUrl()
         {
             if (_settings != null && !string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
@@ -1524,7 +1521,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
         private async void StartInternetRelayAutoLoop()
         {
             StopRelayAutoRetry();
-            _relayAutoRetryCts = new System.Threading.CancellationTokenSource();
+            _relayAutoRetryCts = new CancellationTokenSource();
             var token = _relayAutoRetryCts.Token;
 
             try
@@ -1536,22 +1533,40 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                         bool connected = await TryStartInternetRelayAsync(false);
                         if (connected)
                         {
-                            // Poll lightly while running; if relay later drops, loop automatically reconnects!
                             while (!token.IsCancellationRequested && _relayHostBridge != null && _relayHostBridge.IsRunning)
                             {
-                                await System.Threading.Tasks.Task.Delay(3000, token);
+                                await Task.Delay(3000, token);
                             }
                         }
                     }
 
                     if (!token.IsCancellationRequested)
                     {
-                        await System.Threading.Tasks.Task.Delay(15000, token);
+                        await Task.Delay(15000, token);
                     }
                 }
             }
-            catch (System.Threading.Tasks.TaskCanceledException) { }
+            catch (TaskCanceledException) { }
             catch { }
+        }
+
+        private async void RotateShareLink_Click(object sender, RoutedEventArgs e)
+        {
+            _sessionRoomToken = RelayHelper.GenerateRoomToken();
+            if (_relayHostBridge != null && _relayHostBridge.IsRunning)
+            {
+                StopRelayAutoRetry();
+                _relayHostBridge.Dispose();
+                _relayHostBridge = null;
+                bool ok = await TryStartInternetRelayAsync(true);
+                if (ok) StartInternetRelayAutoLoop();
+                SetStatus("Generated a fresh share link (previous internet link revoked).");
+            }
+            else
+            {
+                UpdateLiveShareLink();
+                SetStatus("Generated a fresh room token for your next internet session.");
+            }
         }
 
         private async void ToggleInternetRelayShare_Click(object sender, RoutedEventArgs e)
@@ -1561,10 +1576,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 StopRelayAutoRetry();
                 _relayHostBridge.Dispose();
                 _relayHostBridge = null;
-                _internetShareBtn.Content = "Start Internet + LAN Sharing";
-                _internetShareBtn.Background = CreateBrush("#059669");
-                if (!_discovery.IsAdvertising)
-                    _shareLiveBanner.Visibility = Visibility.Collapsed;
+                _internetToggleBtn.Content = "Start Internet Link";
                 UpdateLiveShareLink();
                 SetStatus("Stopped internet relay sharing.");
                 return;
@@ -1572,116 +1584,165 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             StopRelayAutoRetry();
             bool ok = await TryStartInternetRelayAsync(true);
-            if (ok)
+            if (ok) StartInternetRelayAutoLoop();
+        }
+
+        private async void SaveRelaySettings_Click(object sender, RoutedEventArgs e)
+        {
+            string rUrl = (_settingsRelayUrlBox.Text ?? "").Trim();
+            if (!string.IsNullOrEmpty(rUrl))
             {
-                StartInternetRelayAutoLoop();
+                string err;
+                string norm = RelayHelper.NormalizeAndValidateRelayUrl(rUrl, out err);
+                if (err != null) { MessageBox.Show(err, "Invalid Relay URL", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+                _settingsRelayUrlBox.Text = norm;
+                _settings.RelayServerUrl = norm;
+            }
+            else
+            {
+                _settings.RelayServerUrl = "";
+            }
+            _settings.RelaySecret = (_settingsRelaySecretBox.Text ?? "").Trim();
+            _settings.AutoStartInternetShare = _autoStartShareCheck.IsChecked == true;
+            _settingsStore.Save(_settings);
+
+            StopRelayAutoRetry();
+            if (_relayHostBridge != null) { _relayHostBridge.Dispose(); _relayHostBridge = null; }
+
+            if (!string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
+            {
+                bool ok = await TryStartInternetRelayAsync(true);
+                _relaySettingsStatusText.Text = ok ? "Connected to " + _settings.RelayServerUrl : "Saved (waiting for relay to come online)";
+                _relaySettingsStatusText.Foreground = ok ? UiTheme.AccentGreenText : UiTheme.AccentAmberText;
+                if (ok && _settings.AutoStartInternetShare == true) StartInternetRelayAutoLoop();
+            }
+            else
+            {
+                _relaySettingsStatusText.Text = "Relay URL cleared.";
+                _relaySettingsStatusText.Foreground = UiTheme.TextMuted;
+                UpdateLiveShareLink();
             }
         }
 
-        private async System.Threading.Tasks.Task<bool> TryStartInternetRelayAsync(bool userInitiated)
+        private async Task<bool> TryStartInternetRelayAsync(bool userInitiated)
         {
-            string rawUrl = (_shareRelayUrlBox.Text ?? GetEffectiveRelayUrl()).Trim();
+            string rawUrl = GetEffectiveRelayUrl();
             string err;
             string normUrl = RelayHelper.NormalizeAndValidateRelayUrl(rawUrl, out err);
             if (err != null)
             {
                 if (userInitiated)
                 {
-                    MessageBox.Show(
-                        err + "\n\nDeploy relay-server/ to your server (e.g. relay.limadd.com) and enter your wss:// URL here.",
-                        "Internet Relay URL Needed",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
+                    MessageBox.Show(err + "\n\nOpen Settings to configure your wss:// relay URL.", "Relay URL Needed", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 return false;
             }
 
-            if (userInitiated)
-            {
-                _shareRelayUrlBox.Text = normUrl;
-                _settings.RelayServerUrl = normUrl;
-                _settingsStore.Save(_settings);
-            }
-
-            _internetShareBtn.IsEnabled = false;
-            _internetShareBtn.Content = "Connecting to Relay...";
-            SetStatus("Connecting to internet relay " + normUrl + "...");
+            _internetToggleBtn.IsEnabled = false;
+            _internetToggleBtn.Content = "Connecting...";
 
             try
             {
-                string roomToken = RelayHelper.GenerateRoomToken();
-                var bridge = new RelayHostBridge(normUrl, roomToken, _cachedRdpPort, GetEffectiveRelaySecret());
-                bridge.StatusChanged += msg =>
+                // Keep a stable room token across automatic reconnects so an already-shared link keeps working
+                if (string.IsNullOrWhiteSpace(_sessionRoomToken))
+                    _sessionRoomToken = RelayHelper.GenerateRoomToken();
+
+                RelayHostBridge bridge = null;
+                Exception primaryEx = null;
+                try
+                {
+                    bridge = new RelayHostBridge(normUrl, _sessionRoomToken, _cachedRdpPort, GetEffectiveRelaySecret());
+                    await bridge.StartAsync();
+                }
+                catch (Exception ex)
+                {
+                    primaryEx = ex;
+                    if (bridge != null) { try { bridge.Dispose(); } catch { } bridge = null; }
+                }
+
+                // If using default custom domain and local DNS hasn't propagated yet, fall back to Render host
+                if (primaryEx != null)
+                {
+                    string defErr;
+                    string defNorm = RelayHelper.NormalizeAndValidateRelayUrl(AppVersion.DefaultRelayUrl, out defErr);
+                    string fbErr;
+                    string fbNorm = RelayHelper.NormalizeAndValidateRelayUrl(AppVersion.FallbackRelayUrl, out fbErr);
+                    if (defErr == null && fbErr == null &&
+                        string.Equals(normUrl, defNorm, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(normUrl, fbNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            bridge = new RelayHostBridge(fbNorm, _sessionRoomToken, _cachedRdpPort, GetEffectiveRelaySecret());
+                            await bridge.StartAsync();
+                            primaryEx = null;
+                        }
+                        catch
+                        {
+                            if (bridge != null) { try { bridge.Dispose(); } catch { } bridge = null; }
+                        }
+                    }
+                }
+
+                if (primaryEx != null || bridge == null)
+                    throw (primaryEx ?? new Exception("Could not connect to relay server."));
+
+                var activeBridge = bridge;
+                activeBridge.StatusChanged += msg =>
                 {
                     var op = Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        _shareLiveBannerText.Text = "LIVE (LAN + INTERNET): " + msg;
                         SetStatus(msg);
-                        if (!bridge.IsRunning)
+                        if (!activeBridge.IsRunning)
                         {
-                            _internetShareBtn.Content = "Reconnecting...";
-                            _internetShareBtn.Background = CreateBrush("#D97706");
+                            _internetToggleBtn.Content = "Reconnecting...";
                             UpdateLiveShareLink();
                         }
                     }));
                     if (op == null) return;
                 };
 
-                await bridge.StartAsync();
-                _relayHostBridge = bridge;
+                _relayHostBridge = activeBridge;
 
-                // Also advertise on LAN so both LAN discovery and the dual link work simultaneously
+                // Also broadcast on LAN simultaneously
                 string name = (_shareNameBox.Text ?? _cachedMachineName).Trim();
                 string user = (_shareUserBox.Text ?? "").Trim();
                 if (!_discovery.IsAdvertising && PeerDiscoveryService.ValidateFriendlyName(name) == null)
                 {
                     LocalHostReadiness info = HostDiscoveryHelper.InspectLocalHost();
                     _discovery.StartAdvertising(name, info.RdpPort, user, info.RdpEnabled, info.NlaRequired);
-                    _shareToggleBtn.Content = "Stop LAN Broadcast";
+                    _lanBroadcastBtn.Content = "Stop LAN Broadcast";
                 }
 
-                _internetShareBtn.Content = "Stop Internet Sharing";
-                _internetShareBtn.Background = CreateBrush("#B91C1C");
-                _shareLiveBanner.Visibility = Visibility.Visible;
-                _shareLiveBannerText.Text = "LIVE (LAN + INTERNET): Link works on both LAN and over the internet! Click 'Copy Share Link'.";
+                _internetToggleBtn.Content = "Stop Internet Link";
                 UpdateLiveShareLink();
-                SetStatus("Internet + LAN link ready! Click 'Copy Share Link'.");
+                SetStatus("Internet + LAN share link is live!");
                 return true;
             }
             catch (Exception ex)
             {
-                _internetShareBtn.Content = "Start Internet + LAN Sharing";
-                _internetShareBtn.Background = CreateBrush("#059669");
-
+                _internetToggleBtn.Content = "Start Internet Link";
                 if (userInitiated)
                 {
-                    MessageBox.Show(
-                        "Could not connect to relay server:\n\n" + ex.Message + "\n\nMake sure relay-server/ is running at " + normUrl + ".",
-                        "Relay Connection Failed",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Warning);
-                    SetStatus("Relay connection failed: " + ex.Message);
+                    MessageBox.Show("Could not reach relay server at " + normUrl + ":\n\n" + ex.Message, "Relay Offline", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    SetStatus("Relay offline: " + ex.Message);
                 }
                 else
                 {
-                    if (_shareScopeHint != null)
-                    {
-                        _shareScopeHint.Text = "LAN link ready now. Waiting for internet relay (" + normUrl + ") — retrying automatically in the background...";
-                        _shareScopeHint.Foreground = CreateBrush("#FCD34D");
-                    }
-                    SetStatus("LAN link ready; waiting for internet relay " + normUrl + " (auto-retrying).");
+                    UpdateLiveShareLink();
+                    SetStatus("LAN link ready — waiting for " + normUrl + " in the background.");
                 }
                 return false;
             }
             finally
             {
-                _internetShareBtn.IsEnabled = true;
+                _internetToggleBtn.IsEnabled = true;
             }
         }
 
-        private async System.Threading.Tasks.Task ConnectViaRelayAsync(ConnectionProfile baseProfile, string relayUrl, string roomToken)
+        private async Task ConnectViaRelayAsync(ConnectionProfile baseProfile, string relayUrl, string roomToken)
         {
-            SetStatus("Not on LAN — connecting via encrypted internet relay...");
+            SetStatus("Connecting via encrypted internet relay...");
             RelayClientBridge bridge = null;
             try
             {
@@ -1689,8 +1750,6 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 int localPort = await bridge.StartAsync();
                 _activeClientBridges.Add(bridge);
 
-                // Tunneled loopback session: keep NLA + CredSSP strictly enabled, use Warn cert level
-                // so Windows shows the remote PC's actual certificate (since target host is 127.0.0.1).
                 var tunnelProfile = baseProfile.Clone();
                 tunnelProfile.Host = "127.0.0.1";
                 tunnelProfile.Port = localPort;
@@ -1699,18 +1758,18 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 tunnelProfile.CertVerification = CertVerificationMode.Warn;
 
                 Process proc = RdpConfigBuilder.LaunchMstsc(tunnelProfile, false);
-                SetStatus(string.Format("Connected via internet relay to '{0}' (local encrypted tunnel 127.0.0.1:{1}).", baseProfile.Name, localPort));
+                SetStatus(string.Format("Connected over internet relay to '{0}'.", baseProfile.Name));
 
-                // Clean up loopback bridge once mstsc.exe exits
                 var activeBridge = bridge;
-                var unused = System.Threading.Tasks.Task.Run(() =>
+                var unused = Task.Run(() =>
                 {
                     try { if (proc != null) proc.WaitForExit(); }
                     catch { }
                     finally
                     {
                         try { activeBridge.Dispose(); } catch { }
-                        Dispatcher.BeginInvoke(new Action(() => _activeClientBridges.Remove(activeBridge)));
+                        var op = Dispatcher.BeginInvoke(new Action(() => _activeClientBridges.Remove(activeBridge)));
+                        if (op == null) { }
                     }
                 });
             }
@@ -1718,11 +1777,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             {
                 if (bridge != null) { try { bridge.Dispose(); } catch { } }
                 SetStatus("Internet relay connection failed.");
-                MessageBox.Show(
-                    "Could not connect via internet relay:\n\n" + ex.Message + "\n\nMake sure the host PC clicked 'Start Internet + LAN Sharing' and the relay URL/secret match.",
-                    "Internet Relay Failed",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
+                MessageBox.Show("Could not connect via internet relay:\n\n" + ex.Message, "Internet Relay Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -1731,9 +1786,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             if (_discovery.IsAdvertising)
             {
                 _discovery.StopAdvertising();
-                _shareToggleBtn.Content = "Broadcast Name on LAN / VPN";
-                _shareLiveBanner.Visibility = Visibility.Collapsed;
-                SetStatus("Stopped broadcasting this PC's name on the network.");
+                _lanBroadcastBtn.Content = "Broadcast on LAN";
+                SetStatus("Stopped LAN name broadcast.");
                 return;
             }
 
@@ -1750,12 +1804,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             LocalHostReadiness info = HostDiscoveryHelper.InspectLocalHost();
             _discovery.StartAdvertising(name, info.RdpPort, user, info.RdpEnabled, info.NlaRequired);
-            _shareToggleBtn.Content = "Stop Broadcasting";
-            _shareLiveBannerText.Text = string.Format(
-                "LIVE: This PC is discoverable on your LAN / VPN as '{0}' (RDP Port {1}). Close window or click Stop anytime.",
-                name, info.RdpPort);
-            _shareLiveBanner.Visibility = Visibility.Visible;
-            SetStatus("Broadcasting this PC's name as '" + name + "' on your LAN / VPN.");
+            _lanBroadcastBtn.Content = "Stop LAN Broadcast";
+            SetStatus("Broadcasting '" + name + "' on your local network.");
         }
 
         private void LaunchQuickAssist()
@@ -1763,16 +1813,16 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             try
             {
                 Process.Start(new ProcessStartInfo("ms-quick-assist:") { UseShellExecute = true });
-                SetStatus("Launched built-in Windows Quick Assist.");
+                SetStatus("Opened built-in Windows Quick Assist.");
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Could not open Windows Quick Assist directly (" + ex.Message + "). Press Ctrl + Win + Q anytime.", "Windows Quick Assist", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Could not open Windows Quick Assist (" + ex.Message + "). Press Ctrl + Win + Q anytime.", "Windows Quick Assist", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
 
         // =========================================================================
-        // ADVANCED PROFILE & LAUNCH HANDLERS
+        // SAVED PCS & CREDENTIAL VAULT HANDLERS
         // =========================================================================
         private void BindProfileList(int selectIndex)
         {
@@ -1865,51 +1915,32 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 case AddressRiskLevel.TailscaleCgnat:
                 case AddressRiskLevel.PrivateOrVpn:
                 case AddressRiskLevel.PublicIpWithGateway:
-                    _riskBanner.Background = BgGreenTint;
-                    _riskBanner.BorderBrush = AccentGreen;
-                    _riskTitle.Foreground = CreateBrush("#6EE7B7");
-                    _riskDetail.Foreground = TextPrimary;
+                    _riskBanner.Background = UiTheme.BgGreenTint;
+                    _riskBanner.BorderBrush = UiTheme.AccentGreen;
+                    _riskTitle.Foreground = UiTheme.AccentGreenText;
+                    _riskDetail.Foreground = UiTheme.TextPrimary;
                     break;
                 case AddressRiskLevel.PublicIpDirect:
                 case AddressRiskLevel.Invalid:
-                    _riskBanner.Background = BgRedTint;
-                    _riskBanner.BorderBrush = AccentRed;
-                    _riskTitle.Foreground = CreateBrush("#FCA5A5");
-                    _riskDetail.Foreground = TextPrimary;
+                    _riskBanner.Background = UiTheme.BgRedTint;
+                    _riskBanner.BorderBrush = UiTheme.AccentRed;
+                    _riskTitle.Foreground = UiTheme.AccentRedText;
+                    _riskDetail.Foreground = UiTheme.TextPrimary;
                     break;
                 case AddressRiskLevel.Hostname:
-                    _riskBanner.Background = BgAmberTint;
-                    _riskBanner.BorderBrush = AccentAmber;
-                    _riskTitle.Foreground = CreateBrush("#FCD34D");
-                    _riskDetail.Foreground = TextPrimary;
+                    _riskBanner.Background = UiTheme.BgAmberTint;
+                    _riskBanner.BorderBrush = UiTheme.AccentAmber;
+                    _riskTitle.Foreground = UiTheme.AccentAmberText;
+                    _riskDetail.Foreground = UiTheme.TextPrimary;
                     break;
                 default:
-                    _riskBanner.Background = BgNeutralTint;
-                    _riskBanner.BorderBrush = BorderSubtle;
-                    _riskTitle.Foreground = TextPrimary;
-                    _riskDetail.Foreground = TextMuted;
+                    _riskBanner.Background = UiTheme.BgCard;
+                    _riskBanner.BorderBrush = UiTheme.BorderSubtle;
+                    _riskTitle.Foreground = UiTheme.TextPrimary;
+                    _riskDetail.Foreground = UiTheme.TextMuted;
                     break;
             }
             RefreshVaultStatus();
-        }
-
-        private void RefreshVpnStatus()
-        {
-            List<string> tunnels = SecurityGuard.DetectActiveTunnels();
-            if (tunnels.Count > 0)
-            {
-                _vpnPill.Background = BgGreenTint;
-                _vpnPill.BorderBrush = AccentGreen;
-                _vpnStatusText.Foreground = CreateBrush("#6EE7B7");
-                _vpnStatusText.Text = "Tunnel Active: " + string.Join(", ", tunnels.ToArray());
-            }
-            else
-            {
-                _vpnPill.Background = BgAmberTint;
-                _vpnPill.BorderBrush = AccentAmber;
-                _vpnStatusText.Foreground = CreateBrush("#FCD34D");
-                _vpnStatusText.Text = "LAN Only (No VPN / Tailscale Detected)";
-            }
         }
 
         private void RefreshVaultStatus()
@@ -1917,21 +1948,21 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             string host = _hostBox.Text.Trim();
             if (string.IsNullOrWhiteSpace(host))
             {
-                _vaultStatusText.Text = "Enter a Host/IP above to check Windows Credential Manager status.";
-                _vaultStatusText.Foreground = TextMuted;
+                _vaultStatusText.Text = "Enter a host above to check Windows Credential Manager status.";
+                _vaultStatusText.Foreground = UiTheme.TextMuted;
                 return;
             }
 
             string savedUser;
             if (CredentialVault.HasSavedCredential(host, out savedUser))
             {
-                _vaultStatusText.Text = string.Format("Auto sign-in ready! Credential stored in Windows Vault (TERMSRV/{0}) for '{1}'.", host, savedUser);
-                _vaultStatusText.Foreground = CreateBrush("#6EE7B7");
+                _vaultStatusText.Text = string.Format("✓ Remembered in Windows Vault (TERMSRV/{0}) for '{1}' — auto sign-in ready.", host, savedUser);
+                _vaultStatusText.Foreground = UiTheme.AccentGreenText;
             }
             else
             {
-                _vaultStatusText.Text = string.Format("No saved password yet for TERMSRV/{0} — save below or check 'Remember me' once on Windows sign-in.", host);
-                _vaultStatusText.Foreground = TextMuted;
+                _vaultStatusText.Text = string.Format("Not saved yet for TERMSRV/{0} — save below or check 'Remember me' on sign-in.", host);
+                _vaultStatusText.Foreground = UiTheme.TextMuted;
             }
         }
 
@@ -1941,13 +1972,13 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             _store.Save(_profiles);
             BindProfileList(_profiles.Count - 1);
             RebuildCombinedPeers();
-            SetStatus("Created new profile.");
+            SetStatus("Created new saved PC.");
         }
 
         private void DeleteProfile_Click(object sender, RoutedEventArgs e)
         {
             if (_current == null || _profiles.Count <= 1) return;
-            var res = MessageBox.Show("Delete profile '" + _current.Name + "'?", "Delete Profile", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            var res = MessageBox.Show("Delete '" + _current.Name + "'?", "Delete Saved PC", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (res == MessageBoxResult.Yes)
             {
                 int idx = _profileList.SelectedIndex;
@@ -1955,24 +1986,19 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 _store.Save(_profiles);
                 BindProfileList(Math.Max(0, idx - 1));
                 RebuildCombinedPeers();
-                SetStatus("Profile deleted.");
+                SetStatus("Deleted saved PC.");
             }
         }
 
         private void SaveProfile_Click(object sender, RoutedEventArgs e)
         {
             string err;
-            if (!ApplyFormToCurrentProfile(out err))
-            {
-                MessageBox.Show(err, "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
+            if (!ApplyFormToCurrentProfile(out err)) { MessageBox.Show(err, "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
             int idx = _profileList.SelectedIndex;
             _store.Save(_profiles);
             BindProfileList(idx);
             RebuildCombinedPeers();
-            SetStatus("Saved profile '" + _current.Name + "'.");
+            SetStatus("Saved '" + _current.Name + "'.");
         }
 
         private void SaveToVault_Click(object sender, RoutedEventArgs e)
@@ -1981,7 +2007,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             string user = _usernameBox.Text.Trim();
             string pw = _passwordBox.Password;
 
-            string hostErr = SecurityGuard.ValidateHost(host, "Work PC Host / IP");
+            string hostErr = SecurityGuard.ValidateHost(host, "Host");
             if (hostErr != null) { MessageBox.Show(hostErr, "Host Required", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
             if (string.IsNullOrWhiteSpace(user)) { MessageBox.Show("Enter your Username first.", "Username Required", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
             if (string.IsNullOrEmpty(pw)) { MessageBox.Show("Enter a password to store.", "Password Required", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
@@ -1992,7 +2018,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 _passwordBox.Clear();
                 RefreshVaultStatus();
                 UpdateQuickMatchPreview();
-                SetStatus("Credential encrypted in Windows Credential Manager (TERMSRV/" + host + "). Future connects will auto sign-in!");
+                SetStatus("Password encrypted in Windows Credential Manager.");
             }
             catch (Exception ex)
             {
@@ -2007,32 +2033,28 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             bool removed = CredentialVault.DeleteCredential(host);
             RefreshVaultStatus();
             UpdateQuickMatchPreview();
-            SetStatus(removed ? "Removed saved credential from Windows Credential Manager." : "No saved credential found.");
+            SetStatus(removed ? "Removed saved credential from Windows Vault." : "No saved credential found.");
         }
 
         private async void TestConnection_Click(object sender, RoutedEventArgs e)
         {
             string err;
-            if (!ApplyFormToCurrentProfile(out err))
-            {
-                MessageBox.Show(err, "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+            if (!ApplyFormToCurrentProfile(out err)) { MessageBox.Show(err, "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
 
             _testBtn.IsEnabled = false;
-            SetStatus("Testing TCP reachability...");
+            SetStatus("Testing connection...");
             try
             {
                 ReachabilityResult res = await SecurityGuard.TestReachabilityAsync(_current, 4000);
                 if (res.Reachable)
                 {
-                    SetStatus(string.Format("Reachable: {0} responded in {1} ms.", res.TargetDescription, res.ElapsedMs));
-                    MessageBox.Show(string.Format("Success! {0} is reachable ({1} ms).", res.TargetDescription, res.ElapsedMs), "Connection Test Passed", MessageBoxButton.OK, MessageBoxImage.Information);
+                    SetStatus(string.Format("Reachable: {0} ({1} ms).", res.TargetDescription, res.ElapsedMs));
+                    MessageBox.Show(string.Format("Reachable! {0} responded in {1} ms.", res.TargetDescription, res.ElapsedMs), "Connection Test Passed", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 else
                 {
                     SetStatus("Unreachable: " + res.TargetDescription);
-                    MessageBox.Show(string.Format("Could not reach {0}.\n\nDetails: {1}", res.TargetDescription, res.ErrorMessage), "Connection Test Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show(string.Format("Could not reach {0}.\n\n{1}", res.TargetDescription, res.ErrorMessage), "Connection Test Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
             }
             finally
@@ -2044,12 +2066,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
         private void Connect_Click(object sender, RoutedEventArgs e)
         {
             string err;
-            if (!ApplyFormToCurrentProfile(out err))
-            {
-                MessageBox.Show(err, "Cannot Connect", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
+            if (!ApplyFormToCurrentProfile(out err)) { MessageBox.Show(err, "Cannot Connect", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
             _current.LastConnectedUtc = DateTime.UtcNow.ToString("o");
             _store.Save(_profiles);
             LaunchWithSecurityChecks(_current);
@@ -2061,8 +2078,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             if (risk.Level == AddressRiskLevel.PublicIpDirect)
             {
                 var confirm = MessageBox.Show(
-                    "SECURITY WARNING\n\nYou are connecting directly to a PUBLIC IP without an RD Gateway or private VPN/Tailscale address.\n\nExposing port 3389 directly to the internet is unsafe. Continue anyway?",
-                    "Public RDP Security Warning",
+                    "SECURITY WARNING\n\nYou are connecting directly to a PUBLIC IP without a relay or VPN. Exposing port 3389 directly to the internet is unsafe. Continue anyway?",
+                    "Public RDP Warning",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning);
                 if (confirm != MessageBoxResult.Yes) return;
@@ -2070,21 +2087,14 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             if (!profile.RequireNla)
             {
-                var confirmNla = MessageBox.Show(
-                    "Network Level Authentication (NLA) is turned OFF. Continue anyway?",
-                    "NLA Disabled Warning",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
+                var confirmNla = MessageBox.Show("NLA is turned OFF for this profile. Continue anyway?", "NLA Warning", MessageBoxButton.YesNo, MessageBoxImage.Warning);
                 if (confirmNla != MessageBoxResult.Yes) return;
             }
 
             try
             {
-                // forceCredentialPrompt = false => Windows automatically uses saved "Remember me" / Credential Manager credentials!
                 RdpConfigBuilder.LaunchMstsc(profile, false);
-                SetStatus(string.Format("Launched secure Remote Desktop ({0}) for '{1}' ({2}:{3}).",
-                    profile.AdminSession ? "/admin" : "standard",
-                    profile.Name, profile.Host, profile.Port));
+                SetStatus(string.Format("Launched Remote Desktop ({0}) for '{1}'.", profile.AdminSession ? "/admin" : "standard", profile.Name));
             }
             catch (Exception ex)
             {
@@ -2092,13 +2102,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             }
         }
 
-        private void SetStatus(string text)
-        {
-            _statusBarText.Text = text;
-        }
-
         // =========================================================================
-        // UPDATE CHECK & INSTALL HANDLERS
+        // UPDATE CHECK & INSTALL
         // =========================================================================
         private string GetEffectiveUpdateFeedUrl()
         {
@@ -2112,7 +2117,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             string url = (_updateFeedBox.Text ?? "").Trim();
             if (!string.IsNullOrEmpty(url) && !UpdateChecker.IsValidHttpsUrl(url))
             {
-                MessageBox.Show("Update Feed URL must be a valid https:// URL.", "Invalid Update URL", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("Update Feed URL must be a valid https:// URL.", "Invalid URL", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -2123,7 +2128,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             if (string.IsNullOrEmpty(url))
             {
                 _updateStatusText.Text = "Update feed URL cleared.";
-                _updateStatusText.Foreground = TextMuted;
+                _updateStatusText.Foreground = UiTheme.TextMuted;
                 return;
             }
 
@@ -2138,24 +2143,15 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 if (string.IsNullOrWhiteSpace(feedUrl))
                 {
                     if (userInitiated)
-                    {
-                        MessageBox.Show(
-                            "No update feed URL is configured yet.\n\nOpen the 'Updates & Setup Guide' tab to set your HTTPS latest.json or GitHub Releases API URL (or bake AppVersion.DefaultUpdateFeedUrl into src/AppVersion.cs).",
-                            "Update Feed Not Configured",
-                            MessageBoxButton.OK,
-                            MessageBoxImage.Information);
-                    }
+                        MessageBox.Show("No update feed URL is configured. Open Settings to add one.", "Update Feed Not Set", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
 
                 if (userInitiated)
                 {
                     SetStatus("Checking for updates...");
-                    if (_updateStatusText != null)
-                    {
-                        _updateStatusText.Text = "Checking " + feedUrl + "...";
-                        _updateStatusText.Foreground = TextMuted;
-                    }
+                    _updateStatusText.Text = "Checking " + feedUrl + "...";
+                    _updateStatusText.Foreground = UiTheme.TextMuted;
                 }
 
                 UpdateCheckResult res = await UpdateChecker.CheckForUpdateAsync(feedUrl, AppVersion.Current);
@@ -2180,11 +2176,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             if (res == null || !res.Success)
             {
                 string errMsg = res != null ? res.ErrorMessage : "Unknown error.";
-                if (_updateStatusText != null)
-                {
-                    _updateStatusText.Text = "Update check failed: " + errMsg;
-                    _updateStatusText.Foreground = CreateBrush("#FCA5A5");
-                }
+                _updateStatusText.Text = "Update check failed: " + errMsg;
+                _updateStatusText.Foreground = UiTheme.AccentRedText;
                 if (userInitiated)
                 {
                     SetStatus("Update check failed.");
@@ -2195,37 +2188,21 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             if (!res.UpdateAvailable)
             {
-                if (_updateStatusText != null)
-                {
-                    _updateStatusText.Text = string.Format("Up to date! Running v{0} (latest: v{1}).", AppVersion.Current, res.LatestVersion);
-                    _updateStatusText.Foreground = CreateBrush("#6EE7B7");
-                }
+                _updateStatusText.Text = string.Format("✓ Up to date (v{0}).", AppVersion.Current);
+                _updateStatusText.Foreground = UiTheme.AccentGreenText;
                 if (userInitiated)
                 {
-                    SetStatus("You are running the latest version (v" + AppVersion.Current + ").");
-                    MessageBox.Show(
-                        string.Format("You are already on the latest version (v{0}).", AppVersion.Current),
-                        "Up to Date",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
+                    SetStatus("You're on the latest version (v" + AppVersion.Current + ").");
+                    MessageBox.Show("You are already on the latest version (v" + AppVersion.Current + ").", "Up to Date", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 return;
             }
 
-            // Newer version found! Show banner and prompt the user.
             _pendingUpdate = res;
-            _updateBannerText.Text = string.Format(
-                "New version available: v{0} (you have v{1}).{2}",
-                res.LatestVersion,
-                AppVersion.Current,
-                string.IsNullOrWhiteSpace(res.ExpectedSha256) ? "" : "  SHA-256 verified.");
+            _updateBannerText.Text = string.Format("New version v{0} is available (you have v{1}).", res.LatestVersion, AppVersion.Current);
             _updateBanner.Visibility = Visibility.Visible;
-
-            if (_updateStatusText != null)
-            {
-                _updateStatusText.Text = string.Format("Update available: v{0} (current: v{1}).", res.LatestVersion, AppVersion.Current);
-                _updateStatusText.Foreground = CreateBrush("#93C5FD");
-            }
+            _updateStatusText.Text = string.Format("Update available: v{0} (current: v{1}).", res.LatestVersion, AppVersion.Current);
+            _updateStatusText.Foreground = UiTheme.Brush("#93C5FD");
             SetStatus("Update available: v" + res.LatestVersion);
 
             string notesPreview = string.IsNullOrWhiteSpace(res.ReleaseNotes)
@@ -2233,16 +2210,14 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 : ("\n\nWhat's new:\n" + (res.ReleaseNotes.Length > 400 ? res.ReleaseNotes.Substring(0, 400) + "..." : res.ReleaseNotes));
 
             var answer = MessageBox.Show(
-                string.Format("A new version of OneLink RDP is available!\n\nCurrent version: v{0}\nLatest version : v{1}{2}\n\nWould you like to update now?",
+                string.Format("A new version of OneLink RDP is available!\n\nCurrent: v{0}\nLatest : v{1}{2}\n\nUpdate now?",
                     AppVersion.Current, res.LatestVersion, notesPreview),
                 "Update Available",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Information);
 
             if (answer == MessageBoxResult.Yes)
-            {
                 TriggerPendingUpdateAsync();
-            }
         }
 
         private async void TriggerPendingUpdateAsync()
@@ -2253,11 +2228,11 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             {
                 _updateNowBtn.IsEnabled = false;
                 _updateNowBtn.Content = "Downloading...";
-                SetStatus("Downloading v" + _pendingUpdate.LatestVersion + " over HTTPS...");
+                SetStatus("Downloading v" + _pendingUpdate.LatestVersion + "...");
                 try
                 {
                     string downloadedPath = await UpdateChecker.DownloadAndVerifyAsync(_pendingUpdate);
-                    SetStatus("Download verified. Installing v" + _pendingUpdate.LatestVersion + " and restarting...");
+                    SetStatus("Verified! Restarting into v" + _pendingUpdate.LatestVersion + "...");
                     UpdateChecker.ApplyUpdateAndRestart(downloadedPath);
                     Application.Current.Shutdown();
                     return;
@@ -2266,19 +2241,14 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 {
                     _updateNowBtn.IsEnabled = true;
                     _updateNowBtn.Content = "Update Now";
-                    SetStatus("Automatic update failed: " + ex.Message);
+                    SetStatus("Update failed: " + ex.Message);
 
                     if (!string.IsNullOrWhiteSpace(_pendingUpdate.ReleaseUrl))
                     {
-                        var fallback = MessageBox.Show(
-                            "Automatic in-place update could not complete:\n" + ex.Message + "\n\nOpen the release page in your browser instead?",
-                            "Update Fallback",
-                            MessageBoxButton.YesNo,
-                            MessageBoxImage.Warning);
-                        if (fallback == MessageBoxResult.Yes)
+                        var fb = MessageBox.Show("Automatic update failed:\n" + ex.Message + "\n\nOpen release page in browser?", "Update Error", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                        if (fb == MessageBoxResult.Yes)
                         {
-                            try { Process.Start(new ProcessStartInfo(_pendingUpdate.ReleaseUrl) { UseShellExecute = true }); }
-                            catch { }
+                            try { Process.Start(new ProcessStartInfo(_pendingUpdate.ReleaseUrl) { UseShellExecute = true }); } catch { }
                         }
                     }
                     else
@@ -2289,128 +2259,13 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             }
             else if (!string.IsNullOrWhiteSpace(_pendingUpdate.ReleaseUrl))
             {
-                try
-                {
-                    Process.Start(new ProcessStartInfo(_pendingUpdate.ReleaseUrl) { UseShellExecute = true });
-                    SetStatus("Opened release page for v" + _pendingUpdate.LatestVersion + ".");
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show("Could not open release page: " + ex.Message, "Update Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
+                try { Process.Start(new ProcessStartInfo(_pendingUpdate.ReleaseUrl) { UseShellExecute = true }); } catch { }
             }
         }
 
-        // UI Helpers
-        private static Border CreateCard(string title)
+        private void SetStatus(string text)
         {
-            var stack = new StackPanel();
-            stack.Children.Add(new TextBlock
-            {
-                Text = title,
-                FontSize = 13.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = TextPrimary,
-                Margin = new Thickness(0, 0, 0, 10)
-            });
-
-            return new Border
-            {
-                Background = BgPanel,
-                BorderBrush = BorderSubtle,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(14),
-                Margin = new Thickness(0, 0, 0, 12),
-                Child = stack
-            };
-        }
-
-        private static StackPanel WrapField(string label, UIElement input)
-        {
-            var sp = new StackPanel();
-            sp.Children.Add(new TextBlock { Text = label, FontSize = 11.5, Foreground = TextMuted, Margin = new Thickness(0, 0, 0, 4) });
-            sp.Children.Add(input);
-            return sp;
-        }
-
-        private static TextBox CreateTextBox()
-        {
-            return new TextBox
-            {
-                Background = BgInput,
-                Foreground = TextPrimary,
-                BorderBrush = BorderSubtle,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 6, 8, 6),
-                CaretBrush = TextPrimary
-            };
-        }
-
-        private static CheckBox CreateCheckBox(string text)
-        {
-            return new CheckBox { Content = text, Foreground = TextPrimary, Margin = new Thickness(0, 0, 0, 6) };
-        }
-
-        private static ComboBox CreateDarkComboBox(string[] items)
-        {
-            var cb = new ComboBox { Padding = new Thickness(8, 5, 8, 5), Foreground = Brushes.Black, Background = CreateBrush("#E2E8F0") };
-            foreach (string s in items) cb.Items.Add(s);
-            cb.SelectedIndex = 0;
-            return cb;
-        }
-
-        private static Button CreateButton(string text, bool primary)
-        {
-            return new Button
-            {
-                Content = text,
-                Padding = new Thickness(12, 7, 12, 7),
-                Foreground = TextPrimary,
-                Background = primary ? AccentBlue : CreateBrush("#334155"),
-                BorderBrush = primary ? AccentBlueHover : CreateBrush("#475569"),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand
-            };
-        }
-
-        private static Style CreateDarkListBoxItemStyle()
-        {
-            var style = new Style(typeof(ListBoxItem));
-            style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(10, 8, 10, 8)));
-            style.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 0, 0, 4)));
-            style.Setters.Add(new Setter(Control.BackgroundProperty, BgPanel));
-            style.Setters.Add(new Setter(Control.ForegroundProperty, TextPrimary));
-            style.Setters.Add(new Setter(Control.BorderBrushProperty, BorderSubtle));
-            style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-
-            var selectedTrigger = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            selectedTrigger.Setters.Add(new Setter(Control.BackgroundProperty, CreateBrush("#1E3A8A")));
-            selectedTrigger.Setters.Add(new Setter(Control.BorderBrushProperty, AccentBlue));
-            selectedTrigger.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
-            style.Triggers.Add(selectedTrigger);
-
-            return style;
-        }
-
-        private static SolidColorBrush CreateBrush(string hex)
-        {
-            var brush = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
-            brush.Freeze();
-            return brush;
-        }
-
-        private class UniformGridCompat : Grid
-        {
-            public void AddTwo(UIElement left, UIElement right)
-            {
-                ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                SetColumn(left, 0);
-                SetColumn(right, 1);
-                Children.Add(left);
-                Children.Add(right);
-            }
+            _statusBarText.Text = text;
         }
     }
 }
