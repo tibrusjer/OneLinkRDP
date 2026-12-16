@@ -643,7 +643,7 @@ namespace SecureRdpManager
             while (sw.ElapsedMilliseconds < waitOutputMs)
             {
                 got += PumpEvents(onOutput);
-                if (got > 0 && _needInput > 0) break;
+                if (got > 0) break; // the next call waits for its own input slot
                 Thread.Sleep(1);
             }
             return true;
@@ -719,8 +719,24 @@ namespace SecureRdpManager
             return 1;
         }
 
+        private bool _timerRaised;
+
+        [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+        private static extern uint TimeBeginPeriod(uint ms);
+
+        [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+        private static extern uint TimeEndPeriod(uint ms);
+
+        /// <summary>Async MFTs are polled with 1 ms sleeps; the default 15.6 ms timer would cap them near 30 fps.</summary>
+        protected void RaiseTimerResolution()
+        {
+            if (_timerRaised) return;
+            try { _timerRaised = TimeBeginPeriod(1) == 0; } catch { _timerRaised = false; }
+        }
+
         public virtual void Dispose()
         {
+            if (_timerRaised) { try { TimeEndPeriod(1); } catch { } _timerRaised = false; }
             if (Mft != IntPtr.Zero)
             {
                 try { MfInterop.ProcessMessage(Mft, MfInterop.MFT_MESSAGE_NOTIFY_END_STREAMING); } catch { }
@@ -889,6 +905,7 @@ namespace SecureRdpManager
             }
             if (IsAsync)
             {
+                RaiseTimerResolution();
                 Events = MfInterop.QueryInterface(Mft, MfInterop.IID_IMFMediaEventGenerator);
                 if (Events == IntPtr.Zero) throw new InvalidOperationException("Async encoder has no event generator.");
             }

@@ -746,12 +746,15 @@ public static class TestRunner
                 double lastPsnr = 0;
                 byte[] lastSrc = null;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
+                long encodeTicks = 0;
                 for (int f = 0; f < frames; f++)
                 {
                     byte[] src = MakeTestPattern(w, h, f * 8);
                     YuvConverter.BgraToNv12(src, w, h, w * 4, nv12, w, h);
                     if (f == 40) enc.ForceKeyframe();
+                    long t0 = sw.ElapsedTicks;
                     byte[] es = enc.Encode(nv12);
+                    encodeTicks += sw.ElapsedTicks - t0;
                     if (es == null || es.Length == 0) continue;
                     bytes += es.Length;
                     bool idr = H264Bitstream.ContainsIdr(es, 0, es.Length);
@@ -768,8 +771,10 @@ public static class TestRunner
                 }
                 double ms = sw.Elapsed.TotalMilliseconds / frames;
                 string tag = enc.IsHardware ? "hardware" : "software";
-                Console.WriteLine(string.Format("  {0}: {1} frames in, first output at frame {2}, {3} decoded, {4:0} KB total, {5:0.0} ms/frame, last PSNR {6:0.0} dB",
-                    tag, frames, firstOutput, decoded, bytes / 1024.0, ms, lastPsnr));
+                double encMs = encodeTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / frames;
+                Console.WriteLine(string.Format("  {0}: {1} frames in, first output at frame {2}, {3} decoded, {4:0} KB total, {5:0.0} ms/frame loop, {7:0.0} ms/frame encode, last PSNR {6:0.0} dB",
+                    tag, frames, firstOutput, decoded, bytes / 1024.0, ms, lastPsnr, encMs));
+                Assert(encMs < 16, "H.264 " + tag + " encoder keeps up with 60 fps at 720p (" + encMs.ToString("0.0") + " ms/frame)");
                 Assert(firstOutput >= 0 && firstOutput <= 2, "H.264 " + tag + " encoder outputs with low latency");
                 Assert(firstWasIdr, "H.264 " + tag + " stream starts with an IDR frame");
                 Assert(decoded >= frames - 5, "H.264 " + tag + " frames decode one-for-one");
@@ -1042,6 +1047,67 @@ public static class TestRunner
                 Assert(r == "ok", "Live SPAKE2 handshake with host engine over relay succeeds with correct PIN (" + r + ")");
                 Assert(authResult == "accepted", "Host accepts encrypted AuthHello after PIN-authenticated key exchange");
                 Assert(replayEndedSession, "Host ends the session when a captured packet is replayed");
+            }
+
+            // Game mode end to end (Windows: real Desktop Duplication capture + Media Foundation encoder)
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT && H264Encoder.IsAvailable())
+            {
+                uint capsSeen = 0;
+                int videoFrames = 0, decodedFrames = 0, keyframes = 0;
+                string videoNote = "";
+                using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+                {
+                    string r = RunViewerHandshakeAsync(v, partnerId, pin, async cipher =>
+                    {
+                        RemotePacketType type; byte[] payload;
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, System.Text.Encoding.UTF8.GetBytes("GameViewer"))).ConfigureAwait(false);
+                        await v.ReceiveBinaryAsync(15000).ConfigureAwait(false); // AuthResult
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates })).ConfigureAwait(false);
+                        bool videoRequested = false;
+                        string decErr;
+                        H264Decoder dec = H264Decoder.TryCreate(out decErr);
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        long firstVideoMs = -1;
+                        try
+                        {
+                            while (sw.ElapsedMilliseconds < 8000)
+                            {
+                                byte[] m = await v.ReceiveBinaryAsync(5000).ConfigureAwait(false);
+                                if (m == null || !cipher.TryDecryptPacket(m, out type, out payload)) break;
+                                if (type == RemotePacketType.HostCapabilities)
+                                {
+                                    uint c;
+                                    PacketCodec.TryDecodeHostCapabilities(payload, out c);
+                                    capsSeen |= c;
+                                    if ((c & HostCapability.VideoH264) != 0 && !videoRequested)
+                                    {
+                                        videoRequested = true;
+                                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableVideo })).ConfigureAwait(false);
+                                    }
+                                }
+                                else if (type == RemotePacketType.VideoFrame)
+                                {
+                                    VideoFrameHeader vh; int off, len;
+                                    if (!PacketCodec.TryDecodeVideoFrame(payload, out vh, out off, out len) || len == 0) continue;
+                                    if (firstVideoMs < 0) firstVideoMs = sw.ElapsedMilliseconds;
+                                    videoFrames++;
+                                    if (vh.IsKeyframe) keyframes++;
+                                    if (dec != null && dec.Decode(payload, off, len) != null) decodedFrames++;
+                                    videoNote = vh.VideoWidth + "x" + vh.VideoHeight + " from " + vh.SourceWidth + "x" + vh.SourceHeight;
+                                    if (videoFrames >= 15 && sw.ElapsedMilliseconds - firstVideoMs > 1000) break;
+                                }
+                            }
+                        }
+                        finally { if (dec != null) dec.Dispose(); }
+                    }).GetAwaiter().GetResult();
+                    Console.WriteLine("  Game mode live: " + videoFrames + " video frames (" + keyframes + " keyframes, " + decodedFrames + " decoded) " + videoNote
+                        + ", encoder: " + (host.VideoEncoderName ?? "-"));
+                    Assert(r == "ok" && (capsSeen & HostCapability.RelativeMouse) != 0 && (capsSeen & HostCapability.VideoH264) != 0,
+                        "Host announces relative mouse and H.264 game mode");
+                    Assert((capsSeen & HostCapability.VideoActive) != 0, "Host confirms game mode is active");
+                    Assert(keyframes >= 1 && videoFrames >= 2, "Host streams H.264 game-mode frames starting with a keyframe");
+                    Assert(decodedFrames >= 1, "Viewer-side decoder decodes the host's game-mode stream");
+                }
             }
 
             // Wrong PIN: host answers WrongPin and the relay drops the viewer
