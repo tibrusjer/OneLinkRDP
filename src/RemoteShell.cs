@@ -152,7 +152,12 @@ namespace SecureRdpManager
             Interlocked.Increment(ref _openReaders);
             var t = new Thread(() =>
             {
-                var decoder = Encoding.UTF8.GetDecoder();
+                // cmd prints UTF-8 after chcp 65001, but some programs still print in the OEM code page: decode strictly
+                // as UTF-8 and fall back to the OEM code page for chunks that aren't valid UTF-8.
+                var utf8 = (Encoding)new UTF8Encoding(false, true);
+                var decoder = utf8.GetDecoder();
+                Encoding oem = null;
+                try { oem = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage); } catch { }
                 byte[] buf = new byte[4096];
                 char[] chars = new char[4097];
                 try
@@ -160,9 +165,19 @@ namespace SecureRdpManager
                     int n;
                     while ((n = s.Read(buf, 0, buf.Length)) > 0)
                     {
-                        int c = decoder.GetChars(buf, 0, n, chars, 0);
+                        string text;
+                        try
+                        {
+                            int c = decoder.GetChars(buf, 0, n, chars, 0);
+                            text = new string(chars, 0, c);
+                        }
+                        catch (DecoderFallbackException)
+                        {
+                            decoder.Reset();
+                            text = oem != null ? oem.GetString(buf, 0, n) : Encoding.UTF8.GetString(buf, 0, n);
+                        }
                         var h = Output;
-                        if (c > 0 && h != null) { try { h(new string(chars, 0, c)); } catch { } }
+                        if (text.Length > 0 && h != null) { try { h(text); } catch { } }
                     }
                 }
                 catch { }
