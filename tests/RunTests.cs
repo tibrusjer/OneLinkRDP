@@ -313,6 +313,22 @@ public static class TestRunner
         string genToken = RelayHelper.GenerateRoomToken();
         Assert(RelayHelper.IsValidRoomToken(genToken) && genToken.Length >= 40, "Generated 256-bit room token valid");
 
+        string internetOnlyLink = InviteCodec.EncodeLink(new InvitePayload
+        {
+            Name = "Alex",
+            Host = null,
+            Port = 3389,
+            Username = "GENERALSEKRET\u00C6R\\post",
+            AdminSession = true,
+            RelayUrl = "wss://relay.limadd.com",
+            RoomToken = genToken
+        });
+        string inetErr;
+        var decodedInet = InviteCodec.Decode(internetOnlyLink, out inetErr);
+        Assert(!internetOnlyLink.Contains("192.168") && !internetOnlyLink.Contains("host=") &&
+               decodedInet != null && inetErr == null && decodedInet.RelayUrl == "wss://relay.limadd.com/ws" && decodedInet.RoomToken == genToken,
+            "Pure internet srdp:// link omits local IP and round-trips cleanly");
+
         string dualLink = InviteCodec.EncodeLink(new InvitePayload
         {
             Name = "Alex (\u00D8st)",
@@ -377,7 +393,7 @@ public static class TestRunner
                     int localPort = await clientBridge.StartAsync().ConfigureAwait(false);
                     using (var viewerTcp = new TcpClient())
                     {
-                        await viewerTcp.ConnectAsync(IPAddress.Loopback, localPort).ConfigureAwait(false);
+                        await viewerTcp.ConnectAsync(RelayClientBridge.TunnelBindAddress, localPort).ConfigureAwait(false);
                         NetworkStream ns = viewerTcp.GetStream();
                         byte[] buf = new byte[64];
                         Task<int> readTask = ns.ReadAsync(buf, 0, buf.Length);
@@ -450,7 +466,7 @@ public static class TestRunner
                     byte[] received = new byte[payload.Length];
                     using (var viewerTcp = new TcpClient())
                     {
-                        await viewerTcp.ConnectAsync(IPAddress.Loopback, localPort).ConfigureAwait(false);
+                        await viewerTcp.ConnectAsync(RelayClientBridge.TunnelBindAddress, localPort).ConfigureAwait(false);
                         NetworkStream ns = viewerTcp.GetStream();
                         await ns.WriteAsync(payload, 0, payload.Length).ConfigureAwait(false);
 

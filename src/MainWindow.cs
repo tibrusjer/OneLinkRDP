@@ -1081,7 +1081,8 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 string link = InviteCodec.EncodeLink(new InvitePayload
                 {
                     Name = string.IsNullOrWhiteSpace(name) ? _cachedMachineName : name,
-                    Host = host,
+                    // Omit 192.168/private LAN IP when internet relay is active so links connect purely over the internet
+                    Host = relayActive ? null : host,
                     Port = _cachedRdpPort,
                     Username = user,
                     AdminSession = true,
@@ -1092,7 +1093,9 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
                 if (relayActive)
                 {
-                    _shareScopeHint.Text = "Works anywhere — tries LAN (" + host + ") first, then encrypted internet relay.";
+                    string relayDomain = "";
+                    try { relayDomain = new Uri(_relayHostBridge.RelayWsUrl).Host; } catch { relayDomain = _relayHostBridge.RelayWsUrl; }
+                    _shareScopeHint.Text = "Internet link ready via " + relayDomain + " (no local IP included).";
                     _shareScopeHint.Foreground = UiTheme.AccentGreenText;
                 }
                 else
@@ -1364,14 +1367,23 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 InvitePayload payload = InviteCodec.Decode(q, out err);
                 if (payload != null)
                 {
-                    string savedUser;
-                    bool remembered = CredentialVault.HasSavedCredential(payload.Host, out savedUser);
                     bool hasRelay = !string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken);
-                    _quickMatchPreview.Text = string.Format(
-                        "✓ Ready: '{0}' ({1}){2}",
-                        payload.Name,
-                        hasRelay ? "LAN + Internet" : payload.Host,
-                        remembered ? " • Auto sign-in ready" : "");
+                    if (hasRelay)
+                    {
+                        string rHost = "";
+                        try { rHost = new Uri(payload.RelayUrl).Host; } catch { rHost = payload.RelayUrl; }
+                        _quickMatchPreview.Text = string.Format("✓ Internet Share Link: '{0}' via {1}", payload.Name, rHost);
+                    }
+                    else
+                    {
+                        string savedUser;
+                        bool remembered = CredentialVault.HasSavedCredential(payload.Host, out savedUser);
+                        _quickMatchPreview.Text = string.Format(
+                            "✓ Ready: '{0}' ({1}){2}",
+                            payload.Name,
+                            payload.Host,
+                            remembered ? " • Auto sign-in ready" : "");
+                    }
                     _quickMatchPreview.Foreground = UiTheme.AccentGreenText;
                 }
                 else
@@ -1431,24 +1443,16 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
                 ConnectionProfile imported = InviteCodec.ToProfile(payload);
                 imported.AdminSession = _quickAdminCheck.IsChecked == true;
-                SaveOrUpdateProfile(imported);
-
                 bool hasRelay = !string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken);
+
                 if (hasRelay)
                 {
-                    SetStatus("Checking direct LAN (" + imported.Host + ")...");
-                    ReachabilityResult lanProbe = await SecurityGuard.TestReachabilityAsync(imported, 1200);
-                    if (lanProbe.Reachable)
-                    {
-                        SetStatus("Connected directly over LAN (" + lanProbe.ElapsedMs + " ms).");
-                        LaunchWithSecurityChecks(imported);
-                        return;
-                    }
-
+                    // Pure internet relay connection — never attempts a 192.168 local LAN connection
                     await ConnectViaRelayAsync(imported, payload.RelayUrl, payload.RoomToken);
                     return;
                 }
 
+                SaveOrUpdateProfile(imported);
                 LaunchWithSecurityChecks(imported);
                 return;
             }
@@ -1755,25 +1759,44 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 _activeClientBridges.Add(bridge);
 
                 var tunnelProfile = baseProfile.Clone();
-                tunnelProfile.Host = "127.0.0.1";
+                tunnelProfile.Host = RelayClientBridge.TunnelBindAddress.ToString();
                 tunnelProfile.Port = localPort;
                 tunnelProfile.UseRdGateway = false;
                 tunnelProfile.GatewayHost = "";
                 tunnelProfile.CertVerification = CertVerificationMode.Warn;
 
                 Process proc = RdpConfigBuilder.LaunchMstsc(tunnelProfile, false);
-                SetStatus(string.Format("Connected over internet relay to '{0}'.", baseProfile.Name));
+                string relayHost = "";
+                try { relayHost = new Uri(bridge.RelayWsUrl).Host; } catch { relayHost = relayUrl; }
+                SetStatus(string.Format("Internet tunnel active -> '{0}' via {1} (0 KB)", baseProfile.Name, relayHost));
 
                 var activeBridge = bridge;
-                var unused = Task.Run(() =>
+                string targetName = baseProfile.Name;
+                var unused = Task.Run(async () =>
                 {
-                    try { if (proc != null) proc.WaitForExit(); }
+                    try
+                    {
+                        while (proc != null && !proc.HasExited)
+                        {
+                            await Task.Delay(1500).ConfigureAwait(false);
+                            long upKb = activeBridge.BytesSent / 1024;
+                            long downKb = activeBridge.BytesReceived / 1024;
+                            var op = Dispatcher.BeginInvoke(new Action(() =>
+                                SetStatus(string.Format("Internet tunnel active -> '{0}' via {1} (↑ {2} KB  ↓ {3} KB)",
+                                    targetName, relayHost, upKb, downKb))));
+                            if (op == null) break;
+                        }
+                    }
                     catch { }
                     finally
                     {
                         try { activeBridge.Dispose(); } catch { }
-                        var op = Dispatcher.BeginInvoke(new Action(() => _activeClientBridges.Remove(activeBridge)));
-                        if (op == null) { }
+                        var op2 = Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            _activeClientBridges.Remove(activeBridge);
+                            SetStatus("Internet session ended ('" + targetName + "').");
+                        }));
+                        if (op2 == null) { }
                     }
                 });
             }

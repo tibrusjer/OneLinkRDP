@@ -298,8 +298,13 @@ server.on('upgrade', (req, socket, head) => {
       if (!existing || !existing.host || existing.host.closed) {
         return rejectUpgrade(socket, 404, 'Host not online for this room');
       }
+      // If mstsc.exe opens a fresh stream during NLA/session handoff before the previous socket finishes closing,
+      // gracefully replace the old client socket instead of rejecting with 409.
       if (existing.client && !existing.client.closed) {
-        return rejectUpgrade(socket, 409, 'Room already has an active viewer');
+        const oldClient = existing.client;
+        existing.client = null;
+        oldClient.onClose = null;
+        oldClient.close(1000);
       }
     }
 

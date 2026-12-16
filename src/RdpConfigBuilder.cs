@@ -90,10 +90,16 @@ namespace SecureRdpManager
                     break;
             }
 
-            // Reliability
+            // Reliability (disable UDP auto-detect on local tunnel ports so mstsc doesn't stall)
             sb.AppendLine("session bpp:i:32");
             sb.AppendLine("compression:i:1");
             sb.AppendLine("autoreconnection enabled:i:1");
+            if (cleanHost.StartsWith("127.", StringComparison.Ordinal))
+            {
+                sb.AppendLine("networkautodetect:i:0");
+                sb.AppendLine("bandwidthautodetect:i:1");
+                sb.AppendLine("connection type:i:6");
+            }
 
             // Optional RD Gateway (HTTPS tunnel over TCP 443)
             if (profile.UseRdGateway && !string.IsNullOrWhiteSpace(profile.GatewayHost))

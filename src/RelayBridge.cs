@@ -406,11 +406,18 @@ namespace SecureRdpManager
         private readonly string _roomToken;
         private readonly string _relaySecret;
 
+        public static readonly IPAddress TunnelBindAddress = IPAddress.Parse("127.0.0.2");
+
         private TcpListener _listener;
         private CancellationTokenSource _cts;
         private ClientWebSocket _preconnectedWs;
+        private long _bytesSent;
+        private long _bytesReceived;
 
         public int LocalPort { get; private set; }
+        public long BytesSent { get { return Interlocked.Read(ref _bytesSent); } }
+        public long BytesReceived { get { return Interlocked.Read(ref _bytesReceived); } }
+        public string RelayWsUrl { get { return _relayWsUrl; } }
 
         public RelayClientBridge(string relayUrl, string roomToken, string relaySecret)
         {
@@ -432,8 +439,8 @@ namespace SecureRdpManager
             // Pre-connect first WebSocket so we verify the host is actually online before launching mstsc.exe
             _preconnectedWs = await ConnectClientWsAsync(_cts.Token).ConfigureAwait(false);
 
-            // Bind strictly to loopback (127.0.0.1) on an ephemeral port
-            _listener = new TcpListener(IPAddress.Loopback, 0);
+            // Bind strictly to 127.0.0.2 (avoids mstsc.exe's 127.0.0.1 self-session restriction while staying local-only)
+            _listener = new TcpListener(TunnelBindAddress, 0);
             _listener.Start();
             LocalPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
 
@@ -521,7 +528,7 @@ namespace SecureRdpManager
             }
         }
 
-        private static async Task PumpTcpToWsAsync(NetworkStream ns, ClientWebSocket ws, CancellationToken token)
+        private async Task PumpTcpToWsAsync(NetworkStream ns, ClientWebSocket ws, CancellationToken token)
         {
             byte[] buf = new byte[32768];
             try
@@ -531,12 +538,13 @@ namespace SecureRdpManager
                     int read = await ns.ReadAsync(buf, 0, buf.Length, token).ConfigureAwait(false);
                     if (read <= 0) break;
                     await ws.SendAsync(new ArraySegment<byte>(buf, 0, read), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    Interlocked.Add(ref _bytesSent, read);
                 }
             }
             catch { }
         }
 
-        private static async Task PumpWsToTcpAsync(ClientWebSocket ws, NetworkStream ns, CancellationToken token)
+        private async Task PumpWsToTcpAsync(ClientWebSocket ws, NetworkStream ns, CancellationToken token)
         {
             byte[] buf = new byte[65536];
             try
@@ -558,6 +566,7 @@ namespace SecureRdpManager
                         {
                             byte[] data = ms.ToArray();
                             await ns.WriteAsync(data, 0, data.Length, token).ConfigureAwait(false);
+                            Interlocked.Add(ref _bytesReceived, data.Length);
                         }
                         else if (res.MessageType == WebSocketMessageType.Text)
                         {

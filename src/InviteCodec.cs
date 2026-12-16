@@ -57,14 +57,32 @@ namespace SecureRdpManager
             if (payload == null)
                 throw new ArgumentNullException("payload");
 
-            var profileCheck = ToProfile(payload);
-            string err = SecurityGuard.ValidateProfile(profileCheck);
-            if (err != null)
-                throw new InvalidOperationException(err);
+            bool hasRelay = !string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken);
+            if (!hasRelay)
+            {
+                var profileCheck = ToProfile(payload);
+                string err = SecurityGuard.ValidateProfile(profileCheck);
+                if (err != null)
+                    throw new InvalidOperationException(err);
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(payload.Name))
+                    throw new InvalidOperationException("PC Name is required.");
+                string userErr = SecurityGuard.ValidateUsername(payload.Username);
+                if (userErr != null)
+                    throw new InvalidOperationException(userErr);
+                if (!string.IsNullOrWhiteSpace(payload.Host))
+                {
+                    string hostErr = SecurityGuard.ValidateHost(payload.Host, "Host");
+                    if (hostErr != null) throw new InvalidOperationException(hostErr);
+                }
+            }
 
             var parts = new List<string>();
             parts.Add("name=" + Uri.EscapeDataString((payload.Name ?? "Remote PC").Trim()));
-            parts.Add("host=" + Uri.EscapeDataString(payload.Host.Trim()));
+            if (!string.IsNullOrWhiteSpace(payload.Host))
+                parts.Add("host=" + Uri.EscapeDataString(payload.Host.Trim()));
 
             int port = payload.Port > 0 ? payload.Port : 3389;
             if (port != 3389)
@@ -78,7 +96,7 @@ namespace SecureRdpManager
             if (!string.IsNullOrWhiteSpace(payload.GatewayHost))
                 parts.Add("gw=" + Uri.EscapeDataString(payload.GatewayHost.Trim()));
 
-            if (!string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken))
+            if (hasRelay)
             {
                 string relayErr;
                 string normRelay = RelayHelper.NormalizeAndValidateRelayUrl(payload.RelayUrl, out relayErr);
@@ -235,15 +253,29 @@ namespace SecureRdpManager
                     payload.RelayUrl = normRelay;
                 }
 
+                bool hasRelay = !string.IsNullOrWhiteSpace(payload.RelayUrl) && !string.IsNullOrWhiteSpace(payload.RoomToken);
                 if (string.IsNullOrWhiteSpace(payload.Name))
-                    payload.Name = payload.Host;
+                    payload.Name = string.IsNullOrWhiteSpace(payload.Host) ? "Remote PC" : payload.Host;
 
-                var profile = ToProfile(payload);
-                string valErr = SecurityGuard.ValidateProfile(profile);
-                if (valErr != null)
+                if (hasRelay)
                 {
-                    error = "Share link rejected by security validation: " + valErr;
-                    return null;
+                    string userErr = SecurityGuard.ValidateUsername(payload.Username);
+                    if (userErr != null) { error = "Share link rejected: " + userErr; return null; }
+                    if (!string.IsNullOrWhiteSpace(payload.Host))
+                    {
+                        string hErr = SecurityGuard.ValidateHost(payload.Host, "Host");
+                        if (hErr != null) { error = "Share link rejected: " + hErr; return null; }
+                    }
+                }
+                else
+                {
+                    var profile = ToProfile(payload);
+                    string valErr = SecurityGuard.ValidateProfile(profile);
+                    if (valErr != null)
+                    {
+                        error = "Share link rejected by security validation: " + valErr;
+                        return null;
+                    }
                 }
 
                 return payload;
