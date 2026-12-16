@@ -91,9 +91,6 @@ jobs:
           $portableSha = (Get-FileHash -LiteralPath (Join-Path .\dist $portableName) -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "portable_name=$portableName" >> $env:GITHUB_OUTPUT
           Write-Output "portable_sha256=$portableSha" >> $env:GITHUB_OUTPUT
-          "$portableSha  $portableName" | Set-Content -LiteralPath (Join-Path .\dist "$portableName.sha256.txt") -Encoding ASCII
-          "$sha  OneLinkRDP.exe" | Set-Content -LiteralPath .\dist\OneLinkRDP.exe.sha256.txt -Encoding ASCII
-          "$setupSha  $setupName" | Set-Content -LiteralPath (Join-Path .\dist "$setupName.sha256.txt") -Encoding ASCII
 
       - name: Publish GitHub Release
         env:
@@ -128,7 +125,8 @@ jobs:
           "@
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
-          $assets = @('.\dist\OneLinkRDP.exe', '.\dist\OneLinkRDP.exe.sha256.txt', ".\dist\$env:SETUP_NAME", ".\dist\$env:SETUP_NAME.sha256.txt", ".\dist\$env:PORTABLE_NAME", ".\dist\$env:PORTABLE_NAME.sha256.txt")
+          # Checksums live in the release notes (and GitHub's per-asset digest), not in separate files.
+          $assets = @('.\dist\OneLinkRDP.exe', ".\dist\$env:SETUP_NAME", ".\dist\$env:PORTABLE_NAME")
 
           gh release view $env:TAG_NAME *> $null
           if ($LASTEXITCODE -eq 0) {
