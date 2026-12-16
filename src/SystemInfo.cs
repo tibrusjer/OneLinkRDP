@@ -56,7 +56,8 @@ namespace SecureRdpManager
             string[] units = { "B", "KB", "MB", "GB", "TB" };
             int u = 0;
             while (bytes >= 1024 && u < units.Length - 1) { bytes /= 1024; u++; }
-            return bytes.ToString(u == 0 ? "0" : "0.0") + " " + units[u];
+            // Invariant: the UI is English, so "1.5 KB" also on a Norwegian or German Windows (not "1,5 KB").
+            return bytes.ToString(u == 0 ? "0" : "0.0", System.Globalization.CultureInfo.InvariantCulture) + " " + units[u];
         }
 
         public static string FormatUptime(TimeSpan t)
