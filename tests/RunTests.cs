@@ -527,14 +527,14 @@ public static class TestRunner
                 "Unknown transfer ids ignored; non-transfer packets passed through");
 
             // Receiver rejection stops the sender.
-            var rejectingSender = new FileTransferManager(Path.Combine(root, "unused"), (t, p, ct) => Task.FromResult(0));
+            var rejectingSender = new FileTransferManager(Path.Combine(root, "unused"), (t, p, ct) => Task.Delay(Timeout.Infinite, ct));
             FileTransferProgress rejected = null;
             rejectingSender.Progress += pr => { if (pr.Failed) rejected = pr; };
             byte[] big = new byte[2 * 1024 * 1024];
             string bigFile = Path.Combine(srcDir, "big.bin");
             File.WriteAllBytes(bigFile, big);
             var cts = new CancellationTokenSource();
-            cts.CancelAfter(1);
+            cts.CancelAfter(50);
             rejectingSender.SendFileAsync(bigFile, cts.Token).GetAwaiter().GetResult();
             Assert(rejected != null && rejectingSender.ActiveOutgoingCount == 0, "Cancelled outgoing transfer reports failure and cleans up");
 

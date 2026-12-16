@@ -464,10 +464,11 @@ namespace SecureRdpManager
                             string clipText;
                             if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
                             {
-                                Dispatcher.BeginInvoke(new Action(() =>
+                                var clipOp = Dispatcher.BeginInvoke(new Action(() =>
                                 {
                                     if (_clipboard != null) _clipboard.SetFromRemote(clipText);
                                 }));
+                                if (clipOp == null) continue;
                             }
                         }
                         else if (FileTransferManager.IsTransferPacket(type))
