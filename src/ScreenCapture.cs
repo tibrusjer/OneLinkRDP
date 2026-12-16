@@ -252,8 +252,8 @@ namespace SecureRdpManager
     public static class ScreenCapturerFactory
     {
         /// <summary>
-        /// Prefers Desktop Duplication (GPU, change-driven, any monitor) and falls back to GDI
-        /// (primary monitor) on systems where duplication is unavailable (e.g. RDP sessions, old drivers).
+        /// Prefers Desktop Duplication (GPU, change-driven) and falls back to GDI on systems where
+        /// duplication is unavailable (e.g. RDP sessions, old drivers). Both paths can capture any monitor.
         /// </summary>
         public static IScreenCapturer Create(int monitorIndex, out string error)
         {
@@ -264,7 +264,7 @@ namespace SecureRdpManager
 
             try
             {
-                return new GdiScreenCapturer();
+                return new GdiScreenCapturer(monitorIndex);
             }
             catch (Exception ex)
             {
@@ -273,11 +273,21 @@ namespace SecureRdpManager
             }
         }
 
+        /// <summary>
+        /// Monitors in physical desktop pixels. Uses the DXGI output order (the same order Desktop
+        /// Duplication uses), falling back to EnumDisplayMonitors and finally to the primary screen.
+        /// </summary>
         public static List<MonitorDescriptor> ListMonitors()
         {
             List<MonitorDescriptor> list = null;
             try { list = DxgiInterop.EnumerateMonitors(); }
             catch { list = null; }
+
+            if (list == null || list.Count == 0)
+            {
+                try { list = GdiMonitors.Enumerate(); }
+                catch { list = null; }
+            }
 
             if (list == null || list.Count == 0)
             {
@@ -290,65 +300,215 @@ namespace SecureRdpManager
         }
     }
 
-    /// <summary>Legacy path: BitBlt of the primary monitor, diffed in software.</summary>
+    /// <summary>
+    /// Switches the calling thread to per-monitor DPI awareness for the lifetime of the scope, so GDI
+    /// coordinates (BitBlt, GetCursorPos, monitor rectangles) are physical pixels on every monitor and
+    /// line up with DXGI desktop coordinates. No-op before Windows 10 1607.
+    /// </summary>
+    internal struct PhysicalPixelScope : IDisposable
+    {
+        private static readonly IntPtr PerMonitorAwareV2 = new IntPtr(-4);
+        private static readonly IntPtr PerMonitorAware = new IntPtr(-3);
+        private static bool _unsupported;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        private IntPtr _previous;
+
+        public static PhysicalPixelScope Enter()
+        {
+            var scope = new PhysicalPixelScope();
+            if (_unsupported) return scope;
+            try
+            {
+                scope._previous = SetThreadDpiAwarenessContext(PerMonitorAwareV2);
+                if (scope._previous == IntPtr.Zero) scope._previous = SetThreadDpiAwarenessContext(PerMonitorAware);
+            }
+            catch (EntryPointNotFoundException) { _unsupported = true; }
+            return scope;
+        }
+
+        public void Dispose()
+        {
+            if (_previous != IntPtr.Zero)
+            {
+                try { SetThreadDpiAwarenessContext(_previous); } catch { }
+                _previous = IntPtr.Zero;
+            }
+        }
+    }
+
+    /// <summary>EnumDisplayMonitors fallback for when DXGI cannot list outputs.</summary>
+    internal static class GdiMonitors
+    {
+        private const uint MONITORINFOF_PRIMARY = 1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct MONITORINFOEX
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string szDevice;
+        }
+
+        private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr rect, IntPtr data);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX info);
+
+        public static List<MonitorDescriptor> Enumerate()
+        {
+            var list = new List<MonitorDescriptor>();
+            using (PhysicalPixelScope.Enter())
+            {
+                MonitorEnumProc proc = (hMon, hdc, rect, data) =>
+                {
+                    var mi = new MONITORINFOEX();
+                    mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+                    if (GetMonitorInfo(hMon, ref mi))
+                    {
+                        list.Add(new MonitorDescriptor
+                        {
+                            Index = list.Count,
+                            Left = mi.rcMonitor.Left,
+                            Top = mi.rcMonitor.Top,
+                            Width = mi.rcMonitor.Right - mi.rcMonitor.Left,
+                            Height = mi.rcMonitor.Bottom - mi.rcMonitor.Top,
+                            IsPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                            Name = (mi.szDevice ?? "").Replace("\\\\.\\", "")
+                        });
+                    }
+                    return true;
+                };
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
+                GC.KeepAlive(proc);
+            }
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Fallback path: BitBlt of one monitor (any of them, by the same index the monitor list uses), diffed
+    /// in software. Runs per-monitor DPI aware so scaled and mixed-DPI setups capture at full resolution.
+    /// </summary>
     public sealed class GdiScreenCapturer : IScreenCapturer
     {
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out NativePoint lpPoint);
+        private const int SRCCOPY = 0x00CC0020;
+        private const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
+
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out NativePoint lpPoint);
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+        [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct NativePoint { public int X; public int Y; }
 
+        private readonly int _left;
+        private readonly int _top;
         private readonly int _width;
         private readonly int _height;
+        private readonly int _virtualSignature;
         private Bitmap _bmp;
 
-        public GdiScreenCapturer()
+        public GdiScreenCapturer() : this(-1) { }
+
+        /// <param name="monitorIndex">Index into ScreenCapturerFactory.ListMonitors(); out of range = primary.</param>
+        public GdiScreenCapturer(int monitorIndex)
         {
-            NativeInputAndScreen.GetPhysicalPrimaryScreenSize(out _width, out _height);
+            List<MonitorDescriptor> mons = ScreenCapturerFactory.ListMonitors();
+            MonitorDescriptor target = null;
+            if (monitorIndex >= 0 && monitorIndex < mons.Count) target = mons[monitorIndex];
+            if (target == null)
+            {
+                for (int i = 0; i < mons.Count; i++) if (mons[i].IsPrimary) { target = mons[i]; break; }
+            }
+            if (target == null) target = mons[0];
+            if (target.Width <= 0 || target.Height <= 0) throw new InvalidOperationException("Monitor has no size.");
+
+            _left = target.Left;
+            _top = target.Top;
+            _width = target.Width;
+            _height = target.Height;
+            _virtualSignature = VirtualScreenSignature();
             _bmp = new Bitmap(_width, _height, PixelFormat.Format32bppRgb);
         }
 
+        public int Left { get { return _left; } }
+        public int Top { get { return _top; } }
         public int Width { get { return _width; } }
         public int Height { get { return _height; } }
         public string Kind { get { return "GDI"; } }
         public bool BlocksUntilChange { get { return false; } }
 
-        public CaptureStatus Capture(DirtyTileTracker tracker, int timeoutMs, ref CursorState cursor)
+        private static int VirtualScreenSignature()
         {
-            int w, h;
-            NativeInputAndScreen.GetPhysicalPrimaryScreenSize(out w, out h);
-            if (w != _width || h != _height) return CaptureStatus.AccessLost;
-
-            try
+            using (PhysicalPixelScope.Enter())
             {
-                using (var g = Graphics.FromImage(_bmp))
+                unchecked
                 {
-                    g.CopyFromScreen(0, 0, 0, 0, new Size(_width, _height), CopyPixelOperation.SourceCopy);
+                    int h = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    h = h * 31 + GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    h = h * 31 + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    h = h * 31 + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    return h;
                 }
             }
-            catch
+        }
+
+        public CaptureStatus Capture(DirtyTileTracker tracker, int timeoutMs, ref CursorState cursor)
+        {
+            // Any resolution, scaling or arrangement change moves the virtual screen: rebuild the capturer
+            if (VirtualScreenSignature() != _virtualSignature) return CaptureStatus.AccessLost;
+
+            using (PhysicalPixelScope.Enter())
             {
+                bool ok;
+                IntPtr screen = GetDC(IntPtr.Zero);
+                if (screen == IntPtr.Zero) return CaptureStatus.Failed;
+                try
+                {
+                    using (var g = Graphics.FromImage(_bmp))
+                    {
+                        IntPtr dst = g.GetHdc();
+                        try { ok = BitBlt(dst, 0, 0, _width, _height, screen, _left, _top, SRCCOPY); }
+                        finally { g.ReleaseHdc(dst); }
+                    }
+                }
+                catch { ok = false; }
+                finally { ReleaseDC(IntPtr.Zero, screen); }
+
                 // Typically the secure desktop (UAC / lock screen) is active
-                return CaptureStatus.Failed;
-            }
+                if (!ok) return CaptureStatus.Failed;
 
-            BitmapData data = _bmp.LockBits(new Rectangle(0, 0, _width, _height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
-            try
-            {
-                tracker.UpdateFromSurface(data.Scan0, data.Stride, 0, 0, _width, _height);
-            }
-            finally
-            {
-                _bmp.UnlockBits(data);
-            }
+                BitmapData data = _bmp.LockBits(new Rectangle(0, 0, _width, _height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                try
+                {
+                    tracker.UpdateFromSurface(data.Scan0, data.Stride, 0, 0, _width, _height);
+                }
+                finally
+                {
+                    _bmp.UnlockBits(data);
+                }
 
-            NativePoint pt;
-            if (GetCursorPos(out pt))
-            {
-                cursor.X = pt.X;
-                cursor.Y = pt.Y;
-                cursor.Visible = pt.X >= 0 && pt.Y >= 0 && pt.X < _width && pt.Y < _height;
+                NativePoint pt;
+                if (GetCursorPos(out pt))
+                {
+                    cursor.X = pt.X - _left;
+                    cursor.Y = pt.Y - _top;
+                    cursor.Visible = cursor.X >= 0 && cursor.Y >= 0 && cursor.X < _width && cursor.Y < _height;
+                }
             }
             return CaptureStatus.Frame;
         }

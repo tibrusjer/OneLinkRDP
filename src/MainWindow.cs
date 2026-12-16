@@ -19,7 +19,10 @@ namespace SecureRdpManager
         private readonly bool _smokeTestMode;
 
         // TeamViewer-style Host Engine & Session Bar
-        private ScreenHostEngine _screenHost;
+        private IRemoteHost _screenHost;
+        private TextBlock _elevatedStatusText;
+        private Button _elevatedToggleBtn;
+        private string _elevatedNote;
         private HostSessionBar _sessionBar;
         private ClipboardWatcher _hostClipboard;
         private CancellationTokenSource _hostAutoRetryCts;
@@ -473,6 +476,26 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _consentCheck.Unchecked += (s, e) => { _settings.RequireConsentPrompt = false; _settingsStore.Save(_settings); };
             hStack.Children.Add(_consentCheck);
 
+            // Opt-in helper service: lets the partner see and use admin (UAC) prompts and the lock screen.
+            var elevRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            _elevatedToggleBtn = UiTheme.CreateSecondaryButton("Turn on");
+            _elevatedToggleBtn.Padding = new Thickness(10, 4, 10, 4);
+            _elevatedToggleBtn.FontSize = 12;
+            _elevatedToggleBtn.Click += ToggleElevatedHelper_Click;
+            DockPanel.SetDock(_elevatedToggleBtn, Dock.Right);
+            elevRow.Children.Add(_elevatedToggleBtn);
+            _elevatedStatusText = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            elevRow.Children.Add(_elevatedStatusText);
+            hStack.Children.Add(elevRow);
+            RefreshElevatedHelperUi();
+
             var hostFoot = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
             _hostToggleBtn = UiTheme.CreateSecondaryButton("Stop Sharing");
             _hostToggleBtn.Padding = new Thickness(12, 6, 12, 6);
@@ -653,6 +676,14 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _hostToggleBtn.IsEnabled = false;
             UpdateHostPills(false, "Connecting...");
 
+            // A stopped host may still hold the helper's pipe; release it before connecting again.
+            if (_screenHost != null && !_screenHost.IsRunning)
+            {
+                CloseSessionBar();
+                try { _screenHost.Dispose(); } catch { }
+                _screenHost = null;
+            }
+
             Func<string, Task<bool>> consentCb = viewerName =>
             {
                 var tcs = new TaskCompletionSource<bool>();
@@ -676,11 +707,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 return tcs.Task;
             };
 
-            ScreenHostEngine engine = null;
+            IRemoteHost engine = null;
             Exception primaryEx = null;
             try
             {
-                engine = new ScreenHostEngine(primaryNorm, _myPartnerId, _mySessionPin, GetEffectiveRelaySecret(), consentCb);
+                engine = await CreateHostAsync(primaryNorm, consentCb);
                 await engine.StartAsync();
             }
             catch (Exception ex)
@@ -701,7 +732,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 {
                     try
                     {
-                        engine = new ScreenHostEngine(fbNorm, _myPartnerId, _mySessionPin, GetEffectiveRelaySecret(), consentCb);
+                        engine = await CreateHostAsync(fbNorm, consentCb);
                         await engine.StartAsync();
                         primaryEx = null;
                     }
@@ -773,8 +804,89 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             UpdateHostPills(true, "Ready (" + hostDomain + ")");
             _hostToggleBtn.Content = "Stop Sharing";
             _hostStatusHint.Text = "Ready — waiting for partner on " + hostDomain;
+            RefreshElevatedHelperUi();
             SetStatus("Ready to receive remote control (ID: " + _myPartnerId + ")");
             return true;
+        }
+
+        /// <summary>
+        /// Hosts through the SYSTEM desktop agent when the helper service is installed (so UAC prompts and the
+        /// lock screen work), otherwise in this process as before.
+        /// </summary>
+        private async Task<IRemoteHost> CreateHostAsync(string relayUrl, Func<string, Task<bool>> consentCb)
+        {
+            string secret = GetEffectiveRelaySecret();
+            string partnerId = _myPartnerId, pin = _mySessionPin;
+            string note = null;
+            bool expectAgent = HostServiceManager.IsRunning();
+            IRemoteHost agent = await Task.Run(() =>
+                (IRemoteHost)AgentHostClient.TryConnect(relayUrl, partnerId, pin, secret, consentCb, expectAgent, out note));
+            _elevatedNote = note;
+            if (agent != null) return agent;
+            return new ScreenHostEngine(relayUrl, partnerId, pin, secret, consentCb);
+        }
+
+        private void RefreshElevatedHelperUi()
+        {
+            if (_elevatedStatusText == null) return;
+            bool installed = !_smokeTestMode && HostServiceManager.IsInstalled();
+            bool viaAgent = _screenHost is AgentHostClient && _screenHost.IsRunning;
+            if (!installed)
+                _elevatedStatusText.Text = "Admin prompts & lock screen: off. Turn on so your partner can click through UAC prompts and unlock this PC.";
+            else if (viaAgent)
+                _elevatedStatusText.Text = "Admin prompts & lock screen: on. Your partner can use UAC prompts, admin apps and the lock screen.";
+            else if (!string.IsNullOrEmpty(_elevatedNote))
+                _elevatedStatusText.Text = "Admin prompts & lock screen: " + _elevatedNote;
+            else if (!HostServiceManager.IsRunning())
+                _elevatedStatusText.Text = "Admin prompts & lock screen: helper is installed but not running.";
+            else
+                _elevatedStatusText.Text = "Admin prompts & lock screen: on (starts with the next sharing session).";
+            _elevatedToggleBtn.Content = installed ? "Turn off" : "Turn on";
+        }
+
+        private async void ToggleElevatedHelper_Click(object sender, RoutedEventArgs e)
+        {
+            bool installed = HostServiceManager.IsInstalled();
+            if (!installed)
+            {
+                var answer = MessageBox.Show(
+                    "This installs a small background helper (\"" + HostServiceManager.DisplayName + "\") in " +
+                    HostServiceManager.InstallDir + ".\n\n" +
+                    "While OneLink is open and sharing, a partner you let in with your PIN can then also:\n" +
+                    "  • click Yes/No on admin (UAC) prompts,\n" +
+                    "  • use programs running as administrator,\n" +
+                    "  • see the lock screen, unlock this PC and press Ctrl+Alt+Del.\n\n" +
+                    "It does nothing when OneLink is closed or sharing is stopped. Windows will ask for administrator rights.\n\nTurn it on?",
+                    "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return;
+            }
+
+            _elevatedToggleBtn.IsEnabled = false;
+            _elevatedStatusText.Text = installed ? "Turning off..." : "Installing helper...";
+            bool wasSharing = _screenHost != null && _screenHost.IsRunning;
+
+            // Stop current hosting first so the switch (agent <-> in-process) happens cleanly.
+            StopHostAutoLoop();
+            CloseSessionBar();
+            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+
+            string error = installed ? await HostServiceManager.RequestUninstallAsync() : await HostServiceManager.RequestInstallAsync();
+            if (error == null && !installed) await Task.Delay(1500); // give the service a moment to start the agent
+            _elevatedNote = null;
+            _elevatedToggleBtn.IsEnabled = true;
+
+            if (error != null && error != "Cancelled.")
+                MessageBox.Show(error, "Admin prompts & lock screen", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetStatus(error == null
+                ? (installed ? "Turned off admin prompt & lock screen control." : "Turned on admin prompt & lock screen control.")
+                : "Admin prompt & lock screen helper: " + error);
+
+            if (wasSharing)
+            {
+                await TryStartScreenHostAsync(false);
+                StartHostAutoLoop();
+            }
+            RefreshElevatedHelperUi();
         }
 
         private void ShowSessionBar(string viewerName)

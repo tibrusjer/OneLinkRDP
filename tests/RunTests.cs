@@ -452,11 +452,62 @@ public static class TestRunner
         // 17. Shared clipboard + file transfer over the E2E channel
         RunTransferTests();
 
-        // 18. Game streaming: input, capability and video packets, colour conversion, H.264 loopback
+        // 18. Admin prompt & lock screen helper: window <-> desktop agent pipe protocol
+        RunHostAgentTests();
+
+        // 19. Game streaming: input, capability and video packets, colour conversion, H.264 loopback
         RunGameStreamingTests();
 
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunHostAgentTests()
+    {
+        var ms = new MemoryStream();
+        var wl = new object();
+        var m = AgentProtocol.Msg("start");
+        m["pin"] = "739412";
+        m["relayUrl"] = "wss://relay.example";
+        m["n"] = 42L;
+        m["ok"] = true;
+        AgentProtocol.Write(ms, wl, m);
+        var clip = AgentProtocol.Msg("clipboard");
+        clip["text"] = "Hei \u00C6\u00D8\u00C5 \"quoted\"\n";
+        AgentProtocol.Write(ms, wl, clip);
+        ms.Position = 0;
+        var r1 = AgentProtocol.Read(ms);
+        var r2 = AgentProtocol.Read(ms);
+        var r3 = AgentProtocol.Read(ms);
+        Assert(r1 != null && AgentProtocol.Str(r1, "t") == "start" && AgentProtocol.Str(r1, "pin") == "739412" &&
+               AgentProtocol.Long(r1, "n") == 42 && AgentProtocol.Bool(r1, "ok") && !AgentProtocol.Bool(r1, "missing"),
+            "Agent pipe messages round-trip strings, numbers and flags");
+        Assert(r2 != null && AgentProtocol.Str(r2, "text") == "Hei \u00C6\u00D8\u00C5 \"quoted\"\n", "Agent pipe keeps Unicode clipboard text intact");
+        Assert(r3 == null, "Agent pipe read returns null at end of stream (window closed)");
+
+        bool rejected = false;
+        try { AgentProtocol.Read(new MemoryStream(new byte[] { 0xFF, 0xFF, 0xFF, 0x7F, 1, 2 })); }
+        catch (InvalidDataException) { rejected = true; }
+        Assert(rejected, "Agent pipe rejects an oversized length prefix");
+
+        rejected = false;
+        byte[] junk = Encoding.UTF8.GetBytes("[1,2]");
+        var jm = new MemoryStream();
+        jm.Write(new byte[] { (byte)junk.Length, 0, 0, 0 }, 0, 4);
+        jm.Write(junk, 0, junk.Length);
+        jm.Position = 0;
+        try { AgentProtocol.Read(jm); }
+        catch (InvalidDataException) { rejected = true; }
+        Assert(rejected, "Agent pipe rejects messages without a type");
+
+        var p = new FileTransferProgress { Id = 4000000000, Incoming = true, FileName = "a.txt", TotalBytes = 5000000000L, TransferredBytes = 7, Completed = true, SavedPath = "C:\\x\\a.txt" };
+        var back = AgentProtocol.ToProgress(AgentProtocol.FromProgress(p));
+        Assert(back.Id == p.Id && back.Incoming && back.FileName == "a.txt" && back.TotalBytes == p.TotalBytes &&
+               back.TransferredBytes == 7 && back.Completed && !back.Failed && back.SavedPath == p.SavedPath,
+            "File transfer progress survives the agent pipe (uint id, >4 GB sizes)");
+
+        Assert(!InputDesktop.Sync(), "Desktop following is off outside the SYSTEM desktop agent");
+        Assert(AgentProtocol.PipeName(1) == "OneLinkHostAgent-1", "Agent pipe name is per Windows session");
     }
 
     private static void RunTransferTests()
@@ -502,6 +553,9 @@ public static class TestRunner
             receiver = new FileTransferManager(recvDir, (t, p, ct) => Deliver(hostSide, viewerSide, t, p, getSender(), pipeLock));
             var results = new List<FileTransferProgress>();
             receiver.Progress += pr => { lock (results) results.Add(pr); };
+            int senderScopes = 0, receiverScopes = 0;
+            sender.FileAccessScope = () => { Interlocked.Increment(ref senderScopes); return null; };
+            receiver.FileAccessScope = () => { Interlocked.Increment(ref receiverScopes); return null; };
 
             byte[] data = new byte[300 * 1024 + 123];
             new Random(42).NextBytes(data);
@@ -516,6 +570,8 @@ public static class TestRunner
                    BytesEqual(File.ReadAllBytes(done.SavedPath), data),
                 "300 KB file transferred through E2E cipher byte-for-byte with Unicode name");
             Assert(Directory.GetFiles(recvDir, "*.onelink-part").Length == 0, "No .part files left after a completed transfer");
+            Assert(senderScopes >= 2 && receiverScopes >= 2,
+                "File opens, creates and renames run inside FileAccessScope (agent impersonates the signed-in user)");
 
             sender.SendFileAsync(srcFile, CancellationToken.None).GetAwaiter().GetResult();
             Assert(File.Exists(Path.Combine(recvDir, "Budsjett \u00C6\u00D8\u00C5 (1).bin")),

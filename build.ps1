@@ -36,6 +36,8 @@ $sources = @(
     (Join-Path $srcDir "ScreenCapture.cs"),
     (Join-Path $srcDir "VideoCodec.cs"),
     (Join-Path $srcDir "ScreenHostEngine.cs"),
+    (Join-Path $srcDir "HostAgent.cs"),
+    (Join-Path $srcDir "HostService.cs"),
     (Join-Path $srcDir "HostSessionBar.cs"),
     (Join-Path $srcDir "RemoteViewerWindow.cs"),
     (Join-Path $srcDir "SafeClipboard.cs"),
@@ -53,7 +55,9 @@ $refs = @(
     "/r:$netDir\System.Numerics.dll",
     "/r:$netDir\System.Runtime.Serialization.dll",
     "/r:$netDir\System.Web.Extensions.dll",
-    "/r:$netDir\System.Xml.dll"
+    "/r:$netDir\System.Xml.dll",
+    "/r:$netDir\System.Core.dll",
+    "/r:$netDir\System.ServiceProcess.dll"
 )
 
 $argsList = @(

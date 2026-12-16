@@ -216,6 +216,19 @@ namespace SecureRdpManager
 
         public string ReceiveFolder { get { return _receiveFolder; } }
 
+        /// <summary>
+        /// Optional: wraps every file-system call (open, create, rename, delete). The SYSTEM desktop agent
+        /// sets this to impersonate the signed-in user, so files are only ever read and written with that
+        /// user's rights, never as SYSTEM. Each call is synchronous inside the scope.
+        /// </summary>
+        public Func<IDisposable> FileAccessScope { get; set; }
+
+        private IDisposable BeginFileAccess()
+        {
+            var f = FileAccessScope;
+            return f != null ? f() : null;
+        }
+
         public static string DefaultReceiveFolder()
         {
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -258,7 +271,13 @@ namespace SecureRdpManager
             string name = info.Name;
             var progress = new FileTransferProgress { Incoming = false, FileName = name };
 
-            if (!info.Exists)
+            bool exists;
+            using (BeginFileAccess())
+            {
+                info.Refresh();
+                exists = info.Exists;
+            }
+            if (!exists)
             {
                 Fail(progress, "File not found.");
                 return;
@@ -281,7 +300,10 @@ namespace SecureRdpManager
                 await _send(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(id, info.Length, name), cts.Token).ConfigureAwait(false);
                 Raise(progress);
 
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, true))
+                FileStream opened;
+                using (BeginFileAccess())
+                    opened = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, true);
+                using (var fs = opened)
                 using (var sha = SHA256.Create())
                 {
                     byte[] buf = new byte[TransferCodec.FileChunkSize];
@@ -386,9 +408,12 @@ namespace SecureRdpManager
             var inc = new Incoming { Id = id, FileName = name, Size = size };
             try
             {
-                Directory.CreateDirectory(_receiveFolder);
-                inc.PartPath = Path.Combine(_receiveFolder, "." + id.ToString("x8") + ".onelink-part");
-                inc.Stream = new FileStream(inc.PartPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                using (BeginFileAccess())
+                {
+                    Directory.CreateDirectory(_receiveFolder);
+                    inc.PartPath = Path.Combine(_receiveFolder, "." + id.ToString("x8") + ".onelink-part");
+                    inc.Stream = new FileStream(inc.PartPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                }
                 inc.Hash = SHA256.Create();
             }
             catch (Exception ex)
@@ -472,9 +497,12 @@ namespace SecureRdpManager
                 inc.Stream.Flush();
                 inc.Stream.Dispose();
                 inc.Stream = null;
-                finalPath = GetUniquePath(_receiveFolder, inc.FileName);
-                File.Move(inc.PartPath, finalPath);
-                MarkOfTheWeb.TryApply(finalPath);
+                using (BeginFileAccess())
+                {
+                    finalPath = GetUniquePath(_receiveFolder, inc.FileName);
+                    File.Move(inc.PartPath, finalPath);
+                    MarkOfTheWeb.TryApply(finalPath);
+                }
             }
             catch (Exception ex)
             {
@@ -555,13 +583,20 @@ namespace SecureRdpManager
             Fail(progress, reason);
         }
 
-        private static void DisposeIncoming(Incoming inc, bool deletePart)
+        private void DisposeIncoming(Incoming inc, bool deletePart)
         {
             if (inc.Stream != null) { try { inc.Stream.Dispose(); } catch { } inc.Stream = null; }
             if (inc.Hash != null) { try { inc.Hash.Dispose(); } catch { } inc.Hash = null; }
             if (deletePart && inc.PartPath != null)
             {
-                try { if (File.Exists(inc.PartPath)) File.Delete(inc.PartPath); } catch { }
+                try
+                {
+                    using (BeginFileAccess())
+                    {
+                        if (File.Exists(inc.PartPath)) File.Delete(inc.PartPath);
+                    }
+                }
+                catch { }
             }
         }
 

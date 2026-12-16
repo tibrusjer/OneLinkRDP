@@ -23,6 +23,7 @@ Both PCs connect outbound to a small relay server, so it works on Windows Home a
 
 ## Other features
 
+- **Admin prompts and the lock screen (optional):** click **Turn on** under *Allow Remote Control* to install a small background helper (needs administrator rights once). While OneLink is open and sharing, your partner can then click through UAC prompts, use programs running as administrator, unlock the PC and press **Ctrl+Alt+Del**. **Turn off** removes it again. See [`docs/uac-and-lock-screen.md`](docs/uac-and-lock-screen.md).
 - **Windows RDP tab:** saved Microsoft Remote Desktop profiles (with `/admin`, NLA, RD Gateway and Windows Credential Manager "Remember me") for PCs you can already reach on your network or VPN.
 - **Settings tab:** relay URL and optional relay secret, update feed and update checks.
 

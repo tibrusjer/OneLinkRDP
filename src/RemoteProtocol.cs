@@ -40,10 +40,12 @@ namespace SecureRdpManager
         public const byte EnableRegionUpdates = 0x10;
         /// <summary>[0x11, monitorIndex] switches the shared monitor.</summary>
         public const byte SelectMonitor = 0x11;
+        /// <summary>Ctrl+Alt+Del. Only hosts running the OneLink background helper can act on it; older hosts ignore it.</summary>
+        public const byte SecureAttention = 0x12;
         /// <summary>Game mode on: host switches to 60 fps H.264 video (only sent when HostCapability.VideoH264 is set).</summary>
-        public const byte EnableVideo = 0x12;
+        public const byte EnableVideo = 0x13;
         /// <summary>Game mode off: host goes back to change-only JPEG regions.</summary>
-        public const byte DisableVideo = 0x13;
+        public const byte DisableVideo = 0x14;
     }
 
     /// <summary>Flags in a HostCapabilities packet. Viewers only use features the host announced.</summary>
