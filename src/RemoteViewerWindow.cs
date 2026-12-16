@@ -41,6 +41,13 @@ namespace SecureRdpManager
         private Border _overlayPanel;
         private TextBlock _overlayTitle;
         private TextBlock _overlaySub;
+        private Button _clipboardBtn;
+        private Border _transferBar;
+        private TextBlock _transferText;
+
+        private volatile bool _authenticated;
+        private readonly FileTransferManager _transfers;
+        private ClipboardWatcher _clipboard;
 
         private bool _isFullscreen;
         private WindowState _prevWindowState;
@@ -59,6 +66,8 @@ namespace SecureRdpManager
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _viewerName = string.IsNullOrWhiteSpace(viewerName) ? Environment.MachineName : viewerName.Trim();
             _cipher = new E2ESessionCipher(partnerId, sessionPin);
+            _transfers = new FileTransferManager(FileTransferManager.DefaultReceiveFolder(), SendEncryptedOrThrowAsync);
+            _transfers.Progress += OnTransferProgress;
 
             Title = AppVersion.ProductName + " — Connecting to " + _partnerId;
             Width = 1180;
@@ -72,6 +81,20 @@ namespace SecureRdpManager
 
             BuildUi();
 
+            // Shared clipboard (viewer side): text copied on this PC goes to the partner PC and back.
+            _clipboard = new ClipboardWatcher(this);
+            _clipboard.TextCopied += text =>
+            {
+                if (!_authenticated) return;
+                byte[] payload = TransferCodec.EncodeClipboardText(text);
+                if (payload.Length <= TransferCodec.MaxClipboardBytes)
+                    SendPacketFireAndForget(RemotePacketType.ClipboardText, payload);
+            };
+
+            AllowDrop = true;
+            DragOver += OnViewerDragOver;
+            Drop += OnViewerDrop;
+
             Loaded += (s, e) => StartSessionAsync();
             Closed += (s, e) => CleanupSession();
             PreviewKeyDown += OnViewerKeyDown;
@@ -83,6 +106,7 @@ namespace SecureRdpManager
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Toolbar
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Screen canvas
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // File transfer status
 
             // Slim Dark Toolbar
             var bar = new Border
@@ -106,6 +130,27 @@ namespace SecureRdpManager
                 SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { cmd });
             };
             rightBtns.Children.Add(_qualityCombo);
+
+            _clipboardBtn = UiTheme.CreateSecondaryButton("Clipboard: On");
+            _clipboardBtn.Padding = new Thickness(10, 5, 10, 5);
+            _clipboardBtn.FontSize = 12;
+            _clipboardBtn.Margin = new Thickness(0, 0, 6, 0);
+            _clipboardBtn.ToolTip = "Share copied text between this PC and the partner PC";
+            _clipboardBtn.Click += (s, e) =>
+            {
+                if (_clipboard == null) return;
+                _clipboard.Enabled = !_clipboard.Enabled;
+                _clipboardBtn.Content = _clipboard.Enabled ? "Clipboard: On" : "Clipboard: Off";
+            };
+            rightBtns.Children.Add(_clipboardBtn);
+
+            var sendFilesBtn = UiTheme.CreateSecondaryButton("Send Files");
+            sendFilesBtn.Padding = new Thickness(10, 5, 10, 5);
+            sendFilesBtn.FontSize = 12;
+            sendFilesBtn.Margin = new Thickness(0, 0, 6, 0);
+            sendFilesBtn.ToolTip = "Send files to the partner PC (or drag files onto this window)";
+            sendFilesBtn.Click += (s, e) => PickAndSendFiles();
+            rightBtns.Children.Add(sendFilesBtn);
 
             var winKeyBtn = UiTheme.CreateSecondaryButton("Win Key");
             winKeyBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -205,6 +250,23 @@ namespace SecureRdpManager
 
             Grid.SetRow(canvasGrid, 1);
             root.Children.Add(canvasGrid);
+
+            _transferBar = new Border
+            {
+                Background = UiTheme.BgHeader,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(14, 5, 14, 5),
+                Visibility = Visibility.Collapsed,
+                Cursor = Cursors.Hand,
+                ToolTip = "Open the folder with received files"
+            };
+            _transferText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted };
+            _transferBar.Child = _transferText;
+            _transferBar.MouseLeftButtonUp += (s, e) => MainWindow.OpenFolder(_transfers.ReceiveFolder);
+            Grid.SetRow(_transferBar, 2);
+            root.Children.Add(_transferBar);
+
             Content = root;
         }
 
@@ -238,6 +300,11 @@ namespace SecureRdpManager
                     UpdateOverlay("Connection Closed", ex.Message);
                 }));
                 if (op == null) return;
+            }
+            finally
+            {
+                _authenticated = false;
+                _transfers.CancelAll("Session ended.");
             }
         }
 
@@ -339,6 +406,7 @@ namespace SecureRdpManager
                             string msg = payload.Length > 1 ? Encoding.UTF8.GetString(payload, 1, payload.Length - 1) : "";
                             if (!ok)
                                 throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
+                            _authenticated = true;
 
                             await Dispatcher.InvokeAsync(() =>
                             {
@@ -386,6 +454,25 @@ namespace SecureRdpManager
                         else if (type == RemotePacketType.Disconnect)
                         {
                             throw new IOException("Partner PC stopped the remote control session.");
+                        }
+                        else if (!_authenticated)
+                        {
+                            // Clipboard and files are only accepted once the host has approved the session.
+                        }
+                        else if (type == RemotePacketType.ClipboardText)
+                        {
+                            string clipText;
+                            if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
+                            {
+                                Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (_clipboard != null) _clipboard.SetFromRemote(clipText);
+                                }));
+                            }
+                        }
+                        else if (FileTransferManager.IsTransferPacket(type))
+                        {
+                            _transfers.HandlePacket(type, payload);
                         }
                     }
                 }
@@ -554,6 +641,87 @@ namespace SecureRdpManager
             var unused = Task.Run(() => SendEncryptedAsync(type, payload, token), token);
         }
 
+        // ---- FILE TRANSFER ----
+        private void PickAndSendFiles()
+        {
+            if (!_authenticated)
+            {
+                MessageBox.Show(this, "Wait until the session is live before sending files.", "Send Files", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Send files to " + _partnerId,
+                Multiselect = true,
+                CheckFileExists = true
+            };
+            if (dlg.ShowDialog(this) == true)
+                SendFiles(dlg.FileNames);
+        }
+
+        private void OnViewerDragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = _authenticated && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        }
+
+        private void OnViewerDrop(object sender, DragEventArgs e)
+        {
+            if (!_authenticated || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (paths != null) SendFiles(paths);
+            e.Handled = true;
+        }
+
+        private async void SendFiles(string[] paths)
+        {
+            if (_cts == null) return;
+            var token = _cts.Token;
+            bool skippedFolder = false;
+            foreach (string path in paths)
+            {
+                if (Directory.Exists(path)) { skippedFolder = true; continue; }
+                if (token.IsCancellationRequested || !_authenticated) break;
+                try { await _transfers.SendFileAsync(path, token); }
+                catch { break; }
+            }
+            if (skippedFolder)
+                ShowTransferStatus("Folders can't be sent yet — zip the folder and send the .zip file.");
+        }
+
+        private void OnTransferProgress(FileTransferProgress p)
+        {
+            string line = FileTransferManager.Describe(p);
+            if (p.Completed && p.Incoming)
+                line += " — click to open folder";
+            var op = Dispatcher.BeginInvoke(new Action(() => ShowTransferStatus(line)));
+            if (op == null) return;
+        }
+
+        private void ShowTransferStatus(string line)
+        {
+            _transferText.Text = line;
+            _transferBar.Visibility = string.IsNullOrEmpty(line) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        /// <summary>Send used by file transfers: unlike SendEncryptedAsync it reports failures.</summary>
+        private async Task SendEncryptedOrThrowAsync(RemotePacketType type, byte[] payload, CancellationToken token)
+        {
+            var ws = _ws;
+            if (ws == null || ws.State != WebSocketState.Open)
+                throw new IOException("Not connected to the partner PC.");
+            byte[] enc = _cipher.EncryptPacket(type, payload);
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                await ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
         private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
         {
             if (_ws == null || _ws.State != WebSocketState.Open) return;
@@ -573,6 +741,9 @@ namespace SecureRdpManager
 
         private void CleanupSession()
         {
+            _authenticated = false;
+            _transfers.CancelAll("Viewer closed.");
+            if (_clipboard != null) { _clipboard.Dispose(); _clipboard = null; }
             if (_ws != null && _ws.State == WebSocketState.Open)
             {
                 try
