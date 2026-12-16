@@ -1039,7 +1039,7 @@ namespace SecureRdpManager
                     if (upnp != null && !keepMapping)
                     {
                         lock (_directLock) { if (_upnp == upnp) _upnp = null; }
-                        await upnp.RemoveAsync().ConfigureAwait(false);
+                        var unusedRemove = upnp.RemoveAsync();
                     }
                 }
             });
