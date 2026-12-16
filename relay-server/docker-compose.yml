@@ -5,6 +5,8 @@ services:
     environment:
       - PORT=8080
       - MAX_ROOMS=50
+      # Caddy is the single reverse proxy in front of the relay: read client IPs from X-Forwarded-For
+      - TRUST_PROXY=1
       # Optional: set RELAY_SECRET and enter the same secret in OneLink RDP -> Updates & Setup Guide
       # - RELAY_SECRET=change-me-to-a-long-random-secret
     expose:

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -30,9 +31,10 @@ namespace SecureRdpManager
     }
 
     /// <summary>
-    /// TeamViewer-style Partner ID / Session PIN helpers and End-to-End Authenticated Encryption
-    /// (PBKDF2-SHA256 -> AES-256-CBC + HMAC-SHA256 Encrypt-then-MAC) so the relay server never
-    /// sees plaintext screen frames, mouse coordinates, or keystrokes.
+    /// TeamViewer-style Partner ID / Session PIN helpers. Sessions are keyed by a SPAKE2 PIN-authenticated
+    /// key exchange (<see cref="RemoteHandshake"/>) feeding AES-256-CBC + HMAC-SHA256 with sequence
+    /// numbers (<see cref="E2ESessionCipher"/>), so the relay never sees plaintext screen frames, mouse
+    /// coordinates or keystrokes, and cannot brute-force the PIN from recorded traffic.
     /// </summary>
     public static class RemoteProtocol
     {
@@ -139,29 +141,61 @@ namespace SecureRdpManager
     }
 
     /// <summary>
-    /// End-to-End Authenticated Cipher (AES-256-CBC + HMAC-SHA256).
-    /// Wire format: [16-byte IV][ciphertext][32-byte HMAC-SHA256(IV || ciphertext)]
+    /// End-to-End Authenticated Cipher (AES-256-CBC + HMAC-SHA256, Encrypt-then-MAC) with
+    /// per-direction keys and a per-packet sequence counter.
+    /// Keys come from the SPAKE2 handshake (see <see cref="RemoteHandshake"/>), so every session has
+    /// fresh keys and packets recorded from one session are useless in another.
+    /// Wire format: [8-byte big-endian sequence][16-byte IV][ciphertext][32-byte HMAC-SHA256(seq || IV || ciphertext)]
     /// Plaintext format: [1-byte RemotePacketType][payload]
+    /// The receiver only accepts the exact next sequence number, so a replayed, reordered or dropped
+    /// packet (e.g. a captured mouse click or keystroke re-injected by the relay) is rejected.
+    /// The sender must encrypt and send under one lock so packets hit the wire in counter order.
     /// </summary>
     public sealed class E2ESessionCipher : IDisposable
     {
-        private readonly byte[] _encKey;
-        private readonly byte[] _macKey;
+        public const int SequenceSize = 8;
+        public const int IvSize = 16;
+        public const int TagSize = 32;
 
-        public E2ESessionCipher(string partnerId, string sessionPin)
+        private readonly byte[] _sendEncKey;
+        private readonly byte[] _sendMacKey;
+        private readonly byte[] _recvEncKey;
+        private readonly byte[] _recvMacKey;
+        private readonly object _sendGate = new object();
+        private readonly object _recvGate = new object();
+        private ulong _sendSeq;
+        private ulong _recvSeq;
+
+        /// <summary>
+        /// Derives directional keys from the SPAKE2 shared secret Ke.
+        /// </summary>
+        public E2ESessionCipher(byte[] sharedKey, byte[] transcriptHash, bool isHost)
         {
-            string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
-            string cleanPin = RemoteProtocol.NormalizeDigits(sessionPin);
-            if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
-            if (cleanPin.Length < 4) throw new ArgumentException("Session PIN must be at least 4 digits.");
-
-            byte[] salt = Encoding.UTF8.GetBytes("OneLinkRemote-E2E-v1:" + cleanId);
-            using (var kdf = new Rfc2898DeriveBytes(cleanPin, salt, 25000))
+            if (sharedKey == null || sharedKey.Length < 16) throw new ArgumentException("Shared key too short.");
+            byte[] okm = Kdf.HkdfSha256(sharedKey, transcriptHash, Encoding.ASCII.GetBytes("OneLink-E2E-v2 session keys"), 128);
+            byte[] v2hEnc = Slice(okm, 0), v2hMac = Slice(okm, 32), h2vEnc = Slice(okm, 64), h2vMac = Slice(okm, 96);
+            Array.Clear(okm, 0, okm.Length);
+            if (isHost)
             {
-                _encKey = kdf.GetBytes(32); // AES-256
-                _macKey = kdf.GetBytes(32); // HMAC-SHA256
+                _sendEncKey = h2vEnc; _sendMacKey = h2vMac;
+                _recvEncKey = v2hEnc; _recvMacKey = v2hMac;
+            }
+            else
+            {
+                _sendEncKey = v2hEnc; _sendMacKey = v2hMac;
+                _recvEncKey = h2vEnc; _recvMacKey = h2vMac;
             }
         }
+
+        private static byte[] Slice(byte[] src, int off)
+        {
+            byte[] b = new byte[32];
+            Buffer.BlockCopy(src, off, b, 0, 32);
+            return b;
+        }
+
+        public ulong NextSendSequence { get { lock (_sendGate) return _sendSeq; } }
+        public ulong NextReceiveSequence { get { lock (_recvGate) return _recvSeq; } }
 
         public byte[] EncryptPacket(RemotePacketType type, byte[] payload)
         {
@@ -171,7 +205,7 @@ namespace SecureRdpManager
             if (payloadLen > 0)
                 Buffer.BlockCopy(payload, 0, plain, 1, payloadLen);
 
-            byte[] iv = new byte[16];
+            byte[] iv = new byte[IvSize];
             using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(iv);
 
             byte[] cipher;
@@ -180,7 +214,7 @@ namespace SecureRdpManager
                 aes.KeySize = 256;
                 aes.Mode = CipherMode.CBC;
                 aes.Padding = PaddingMode.PKCS7;
-                aes.Key = _encKey;
+                aes.Key = _sendEncKey;
                 aes.IV = iv;
                 using (var enc = aes.CreateEncryptor())
                 {
@@ -188,14 +222,23 @@ namespace SecureRdpManager
                 }
             }
 
-            byte[] output = new byte[16 + cipher.Length + 32];
-            Buffer.BlockCopy(iv, 0, output, 0, 16);
-            Buffer.BlockCopy(cipher, 0, output, 16, cipher.Length);
-
-            using (var hmac = new HMACSHA256(_macKey))
+            ulong seq;
+            lock (_sendGate)
             {
-                byte[] tag = hmac.ComputeHash(output, 0, 16 + cipher.Length);
-                Buffer.BlockCopy(tag, 0, output, 16 + cipher.Length, 32);
+                if (_sendSeq == ulong.MaxValue) throw new InvalidOperationException("Session sequence exhausted.");
+                seq = _sendSeq++;
+            }
+
+            int headerLen = SequenceSize + IvSize;
+            byte[] output = new byte[headerLen + cipher.Length + TagSize];
+            WriteUInt64BE(output, 0, seq);
+            Buffer.BlockCopy(iv, 0, output, SequenceSize, IvSize);
+            Buffer.BlockCopy(cipher, 0, output, headerLen, cipher.Length);
+
+            using (var hmac = new HMACSHA256(_sendMacKey))
+            {
+                byte[] tag = hmac.ComputeHash(output, 0, headerLen + cipher.Length);
+                Buffer.BlockCopy(tag, 0, output, headerLen + cipher.Length, TagSize);
             }
 
             return output;
@@ -206,20 +249,31 @@ namespace SecureRdpManager
             type = RemotePacketType.Disconnect;
             payload = null;
 
-            if (frame == null || frame.Length < 16 + 16 + 32)
+            int headerLen = SequenceSize + IvSize;
+            if (frame == null || frame.Length < headerLen + 16 + TagSize)
+                return false;
+            if ((frame.Length - headerLen - TagSize) % 16 != 0)
                 return false;
 
-            int macOffset = frame.Length - 32;
-            using (var hmac = new HMACSHA256(_macKey))
+            int macOffset = frame.Length - TagSize;
+            using (var hmac = new HMACSHA256(_recvMacKey))
             {
                 byte[] expectedTag = hmac.ComputeHash(frame, 0, macOffset);
-                if (!ConstantTimeEquals(expectedTag, 0, frame, macOffset, 32))
+                if (!ConstantTimeEquals(expectedTag, 0, frame, macOffset, TagSize))
                     return false;
             }
 
-            byte[] iv = new byte[16];
-            Buffer.BlockCopy(frame, 0, iv, 0, 16);
-            int cipherLen = macOffset - 16;
+            // Authentic — now enforce strict ordering (replay / reorder / drop protection).
+            ulong seq = ReadUInt64BE(frame, 0);
+            lock (_recvGate)
+            {
+                if (seq != _recvSeq) return false;
+                _recvSeq++;
+            }
+
+            byte[] iv = new byte[IvSize];
+            Buffer.BlockCopy(frame, SequenceSize, iv, 0, IvSize);
+            int cipherLen = macOffset - headerLen;
 
             try
             {
@@ -229,11 +283,11 @@ namespace SecureRdpManager
                     aes.KeySize = 256;
                     aes.Mode = CipherMode.CBC;
                     aes.Padding = PaddingMode.PKCS7;
-                    aes.Key = _encKey;
+                    aes.Key = _recvEncKey;
                     aes.IV = iv;
                     using (var dec = aes.CreateDecryptor())
                     {
-                        plain = dec.TransformFinalBlock(frame, 16, cipherLen);
+                        plain = dec.TransformFinalBlock(frame, headerLen, cipherLen);
                     }
                 }
 
@@ -250,6 +304,18 @@ namespace SecureRdpManager
             }
         }
 
+        private static void WriteUInt64BE(byte[] b, int off, ulong v)
+        {
+            for (int i = 0; i < 8; i++) b[off + i] = (byte)(v >> (56 - 8 * i));
+        }
+
+        private static ulong ReadUInt64BE(byte[] b, int off)
+        {
+            ulong v = 0;
+            for (int i = 0; i < 8; i++) v = (v << 8) | b[off + i];
+            return v;
+        }
+
         private static bool ConstantTimeEquals(byte[] a, int aOff, byte[] b, int bOff, int len)
         {
             int diff = 0;
@@ -260,8 +326,252 @@ namespace SecureRdpManager
 
         public void Dispose()
         {
-            if (_encKey != null) Array.Clear(_encKey, 0, _encKey.Length);
-            if (_macKey != null) Array.Clear(_macKey, 0, _macKey.Length);
+            Array.Clear(_sendEncKey, 0, _sendEncKey.Length);
+            Array.Clear(_sendMacKey, 0, _sendMacKey.Length);
+            Array.Clear(_recvEncKey, 0, _recvEncKey.Length);
+            Array.Clear(_recvMacKey, 0, _recvMacKey.Length);
+        }
+    }
+
+    public enum HandshakeMessageType : byte
+    {
+        ViewerShare = 1,   // Viewer -> Host: pA (65 bytes)
+        HostShare = 2,     // Host -> Viewer: pB (65 bytes)
+        ViewerConfirm = 3, // Viewer -> Host: cA (32 bytes)
+        HostConfirm = 4,   // Host -> Viewer: cB (32 bytes)
+        Error = 0x7F       // Host -> Viewer: byte HandshakeErrorCode, uint32 BE retry-after seconds (unauthenticated, informational)
+    }
+
+    public enum HandshakeErrorCode : byte
+    {
+        WrongPin = 1,
+        LockedOut = 2,
+        Protocol = 3
+    }
+
+    /// <summary>
+    /// PIN-authenticated key exchange between viewer (SPAKE2 party A) and host (party B).
+    ///
+    ///   Viewer                         Host
+    ///   ViewerShare(pA)        --->
+    ///                          <---    HostShare(pB)
+    ///   ViewerConfirm(cA)      --->    host checks cA; wrong PIN => counted failure, nothing else revealed
+    ///                          <---    HostConfirm(cB)   viewer checks cB (proves host knows the PIN)
+    ///   ...E2ESessionCipher packets in both directions...
+    ///
+    /// The host never sends anything derived from its key before it has checked the viewer's
+    /// confirmation, so a viewer that abandons the handshake learns nothing, and each wrong
+    /// confirmation costs the attacker one counted attempt.
+    /// Handshake frames: [4-byte magic "OLHS"][1-byte version = 2][1-byte HandshakeMessageType][body]
+    /// </summary>
+    public sealed class RemoteHandshake
+    {
+        public const byte ProtocolVersion = 2;
+        private static readonly byte[] Magic = { 0x4F, 0x4C, 0x48, 0x53 }; // "OLHS"
+        private const int HeaderSize = 6;
+
+        private readonly bool _isHost;
+        private readonly Spake2 _spake;
+        private bool _finished;
+
+        private RemoteHandshake(bool isHost, string partnerId, BigInteger w)
+        {
+            _isHost = isHost;
+            string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
+            if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
+            _spake = new Spake2(!isHost,
+                Encoding.UTF8.GetBytes("onelink-viewer"),
+                Encoding.UTF8.GetBytes("onelink-host:" + cleanId),
+                w);
+        }
+
+        /// <summary>Derives the password scalar once (PBKDF2 is deliberately slow) so a host can reuse it per handshake.</summary>
+        public static BigInteger DerivePinScalar(string partnerId, string sessionPin)
+        {
+            string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
+            string cleanPin = RemoteProtocol.NormalizeDigits(sessionPin);
+            if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
+            if (cleanPin.Length < 4) throw new ArgumentException("Session PIN must be at least 4 digits.");
+            return Spake2.DerivePasswordScalar(cleanPin, cleanId);
+        }
+
+        public static RemoteHandshake ForViewer(string partnerId, string sessionPin)
+        {
+            return new RemoteHandshake(false, partnerId, DerivePinScalar(partnerId, sessionPin));
+        }
+
+        public static RemoteHandshake ForHost(string partnerId, BigInteger pinScalar)
+        {
+            return new RemoteHandshake(true, partnerId, pinScalar);
+        }
+
+        /// <summary>Viewer: first message.</summary>
+        public byte[] CreateViewerShare()
+        {
+            if (_isHost) throw new InvalidOperationException("Host does not send ViewerShare.");
+            return Encode(HandshakeMessageType.ViewerShare, _spake.MyShare);
+        }
+
+        /// <summary>Host: handles ViewerShare and returns HostShare. False on malformed input.</summary>
+        public bool TryHandleViewerShare(byte[] pA, out byte[] hostShareMessage)
+        {
+            hostShareMessage = null;
+            if (!_isHost || _finished || pA == null || pA.Length != 65) return false;
+            if (!_spake.TryFinish(pA)) return false;
+            hostShareMessage = Encode(HandshakeMessageType.HostShare, _spake.MyShare);
+            return true;
+        }
+
+        /// <summary>Viewer: handles HostShare and returns ViewerConfirm. False on malformed input.</summary>
+        public bool TryHandleHostShare(byte[] pB, out byte[] viewerConfirmMessage)
+        {
+            viewerConfirmMessage = null;
+            if (_isHost || _finished || pB == null || pB.Length != 65) return false;
+            if (!_spake.TryFinish(pB)) return false;
+            viewerConfirmMessage = Encode(HandshakeMessageType.ViewerConfirm, _spake.ConfirmationA());
+            return true;
+        }
+
+        /// <summary>
+        /// Host: checks the viewer's confirmation. False means the viewer used the wrong PIN (or tampered).
+        /// On success returns HostConfirm and the established session cipher.
+        /// </summary>
+        public bool TryHandleViewerConfirm(byte[] cA, out byte[] hostConfirmMessage, out E2ESessionCipher cipher)
+        {
+            hostConfirmMessage = null;
+            cipher = null;
+            if (!_isHost || _finished || _spake.Ke == null) return false;
+            _finished = true; // exactly one guess per handshake
+            if (!_spake.VerifyPeerConfirmation(cA)) return false;
+            hostConfirmMessage = Encode(HandshakeMessageType.HostConfirm, _spake.ConfirmationB());
+            cipher = BuildCipher();
+            return true;
+        }
+
+        /// <summary>Viewer: checks the host's confirmation, proving the host knows the PIN.</summary>
+        public bool TryHandleHostConfirm(byte[] cB, out E2ESessionCipher cipher)
+        {
+            cipher = null;
+            if (_isHost || _finished || _spake.Ke == null) return false;
+            _finished = true;
+            if (!_spake.VerifyPeerConfirmation(cB)) return false;
+            cipher = BuildCipher();
+            return true;
+        }
+
+        private E2ESessionCipher BuildCipher()
+        {
+            byte[] th;
+            using (var sha = SHA256.Create()) th = sha.ComputeHash(_spake.Transcript);
+            return new E2ESessionCipher(_spake.Ke, th, _isHost);
+        }
+
+        public static byte[] Encode(HandshakeMessageType type, byte[] body)
+        {
+            int len = body == null ? 0 : body.Length;
+            byte[] o = new byte[HeaderSize + len];
+            Buffer.BlockCopy(Magic, 0, o, 0, 4);
+            o[4] = ProtocolVersion;
+            o[5] = (byte)type;
+            if (len > 0) Buffer.BlockCopy(body, 0, o, HeaderSize, len);
+            return o;
+        }
+
+        public static byte[] EncodeError(HandshakeErrorCode code, int retryAfterSeconds)
+        {
+            uint s = (uint)Math.Max(0, retryAfterSeconds);
+            return Encode(HandshakeMessageType.Error, new byte[] { (byte)code, (byte)(s >> 24), (byte)(s >> 16), (byte)(s >> 8), (byte)s });
+        }
+
+        public static bool TryDecodeError(byte[] body, out HandshakeErrorCode code, out int retryAfterSeconds)
+        {
+            code = HandshakeErrorCode.Protocol;
+            retryAfterSeconds = 0;
+            if (body == null || body.Length < 5) return false;
+            code = (HandshakeErrorCode)body[0];
+            uint s = ((uint)body[1] << 24) | ((uint)body[2] << 16) | ((uint)body[3] << 8) | body[4];
+            retryAfterSeconds = (int)Math.Min(s, int.MaxValue);
+            return true;
+        }
+
+        /// <summary>
+        /// Parses a handshake frame. Returns false for anything that isn't a version-2 OneLink
+        /// handshake frame (e.g. a packet from an older 0.0.7 client).
+        /// </summary>
+        public static bool TryDecode(byte[] frame, out HandshakeMessageType type, out byte[] body)
+        {
+            type = HandshakeMessageType.Error;
+            body = null;
+            if (frame == null || frame.Length < HeaderSize || frame.Length > 1024) return false;
+            for (int i = 0; i < 4; i++) if (frame[i] != Magic[i]) return false;
+            if (frame[4] != ProtocolVersion) return false;
+            type = (HandshakeMessageType)frame[5];
+            body = new byte[frame.Length - HeaderSize];
+            Buffer.BlockCopy(frame, HeaderSize, body, 0, body.Length);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Host-side wrong-PIN throttle. The first <see cref="FreeAttempts"/> wrong PINs are allowed back to back;
+    /// each further wrong PIN locks new attempts out for BaseLockout * 2^(n-1), capped at MaxLockout.
+    /// A correct PIN resets the counter. Works even if the relay is hostile or out of date.
+    /// </summary>
+    public sealed class PinAttemptLimiter
+    {
+        private readonly object _gate = new object();
+        private readonly Func<DateTime> _clock;
+        private int _failures;
+        private DateTime _lockedUntil = DateTime.MinValue;
+
+        public int FreeAttempts { get; private set; }
+        public TimeSpan BaseLockout { get; private set; }
+        public TimeSpan MaxLockout { get; private set; }
+
+        public PinAttemptLimiter() : this(5, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(30), null) { }
+
+        public PinAttemptLimiter(int freeAttempts, TimeSpan baseLockout, TimeSpan maxLockout, Func<DateTime> clock)
+        {
+            FreeAttempts = Math.Max(1, freeAttempts);
+            BaseLockout = baseLockout;
+            MaxLockout = maxLockout;
+            _clock = clock ?? (() => DateTime.UtcNow);
+        }
+
+        public int Failures { get { lock (_gate) return _failures; } }
+
+        public bool IsLockedOut(out TimeSpan remaining)
+        {
+            lock (_gate)
+            {
+                DateTime now = _clock();
+                remaining = _lockedUntil > now ? _lockedUntil - now : TimeSpan.Zero;
+                return remaining > TimeSpan.Zero;
+            }
+        }
+
+        /// <summary>Records a wrong PIN and returns the lockout now in force (zero if none).</summary>
+        public TimeSpan RecordFailure()
+        {
+            lock (_gate)
+            {
+                _failures++;
+                if (_failures < FreeAttempts) return TimeSpan.Zero;
+                int over = Math.Min(_failures - FreeAttempts, 20);
+                double secs = BaseLockout.TotalSeconds * Math.Pow(2, over);
+                TimeSpan lockout = TimeSpan.FromSeconds(Math.Min(secs, MaxLockout.TotalSeconds));
+                _lockedUntil = _clock() + lockout;
+                return lockout;
+            }
+        }
+
+        public void RecordSuccess()
+        {
+            lock (_gate)
+            {
+                _failures = 0;
+                _lockedUntil = DateTime.MinValue;
+            }
         }
     }
 

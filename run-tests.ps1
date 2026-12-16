@@ -10,6 +10,8 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
 }
 
 & $csc /nologo /target:exe /platform:x64 /warn:4 `
+    "/r:$netDir\System.Numerics.dll" `
+    "/r:$netDir\System.Drawing.dll" `
     "/r:$netDir\System.Runtime.Serialization.dll" `
     "/r:$netDir\System.Web.Extensions.dll" `
     "/r:$netDir\System.Xml.dll" `
@@ -25,7 +27,9 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "HostDiscoveryHelper.cs") `
     (Join-Path $srcDir "UpdateChecker.cs") `
     (Join-Path $srcDir "RelayBridge.cs") `
+    (Join-Path $srcDir "Spake2.cs") `
     (Join-Path $srcDir "RemoteProtocol.cs") `
+    (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $PSScriptRoot "tests\RunTests.cs")
 
 if ($LASTEXITCODE -ne 0) {
@@ -54,6 +58,13 @@ finally {
 
 if ($testExit -ne 0) {
     throw "Unit/E2E tests failed with exit code $testExit"
+}
+
+Write-Host ""
+Write-Host "Running relay-server wrong-PIN lockout tests (node --test) ..."
+& node --test (Join-Path $PSScriptRoot "relay-server\test\relay.test.js")
+if ($LASTEXITCODE -ne 0) {
+    throw "Relay server tests failed with exit code $LASTEXITCODE"
 }
 
 Write-Host ""

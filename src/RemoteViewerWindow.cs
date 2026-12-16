@@ -27,7 +27,8 @@ namespace SecureRdpManager
         private readonly string _partnerId;
         private readonly string _roomToken;
         private readonly string _viewerName;
-        private readonly E2ESessionCipher _cipher;
+        private RemoteHandshake _handshake;
+        private volatile E2ESessionCipher _session;
 
         private ClientWebSocket _ws;
         private CancellationTokenSource _cts;
@@ -58,7 +59,7 @@ namespace SecureRdpManager
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _viewerName = string.IsNullOrWhiteSpace(viewerName) ? Environment.MachineName : viewerName.Trim();
-            _cipher = new E2ESessionCipher(partnerId, sessionPin);
+            _handshake = RemoteHandshake.ForViewer(partnerId, sessionPin);
 
             Title = AppVersion.ProductName + " — Connecting to " + _partnerId;
             Width = 1180;
@@ -220,11 +221,10 @@ namespace SecureRdpManager
                 string relayHost = "";
                 try { relayHost = new Uri(connectedRelay).Host; } catch { relayHost = connectedRelay; }
 
-                UpdateOverlay("Waiting for Host Approval...", "Authenticating encrypted PIN over " + relayHost + "...");
+                UpdateOverlay("Waiting for Host Approval...", "Verifying Session PIN securely over " + relayHost + "...");
 
-                // Send encrypted AuthHello with our computer name
-                byte[] helloPayload = Encoding.UTF8.GetBytes(_viewerName);
-                await SendEncryptedAsync(RemotePacketType.AuthHello, helloPayload, token);
+                // Start the SPAKE2 PIN-authenticated key exchange; AuthHello follows once keys are confirmed.
+                await SendRawAsync(_handshake.CreateViewerShare(), token);
 
                 // Enter receive loop
                 await ReceiveLoopAsync(relayHost, token);
@@ -252,6 +252,10 @@ namespace SecureRdpManager
             {
                 _ws = await ConnectSingleRelayAsync(primaryNorm, token).ConfigureAwait(false);
                 return primaryNorm;
+            }
+            catch (AuthLockedException)
+            {
+                throw; // the relay is enforcing a wrong-PIN lockout; don't retry elsewhere
             }
             catch (Exception ex)
             {
@@ -286,6 +290,14 @@ namespace SecureRdpManager
                     byte[] buf = new byte[1024];
                     var res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), timeoutCts.Token).ConfigureAwait(false);
                     string msg = res.MessageType == WebSocketMessageType.Text ? Encoding.UTF8.GetString(buf, 0, res.Count) : "";
+                    if (msg.Contains("auth_locked"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(msg, "\"retryAfter\"\\s*:\\s*(\\d+)");
+                        int secs = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                        throw new AuthLockedException(secs > 0
+                            ? "Too many wrong PIN attempts for this Partner ID. Try again in " + FormatWait(secs) + "."
+                            : "Too many wrong PIN attempts for this Partner ID. Please wait a while and try again.");
+                    }
                     if (!msg.Contains("peer_joined"))
                         throw new IOException("Partner PC (" + _partnerId + ") is not online or not sharing right now.");
                     return ws;
@@ -320,17 +332,28 @@ namespace SecureRdpManager
                     if (res.MessageType == WebSocketMessageType.Text)
                     {
                         string txt = Encoding.UTF8.GetString(ms.ToArray());
+                        if (txt.Contains("auth_locked"))
+                            throw new IOException("Too many wrong PIN attempts for this Partner ID. Please wait a while and try again.");
                         if (txt.Contains("peer_left"))
-                            throw new IOException("Partner PC disconnected or rejected the Session PIN.");
+                            throw new IOException(_session == null
+                                ? "Partner PC disconnected or rejected the Session PIN."
+                                : "Partner PC disconnected.");
                     }
                     else if (res.MessageType == WebSocketMessageType.Binary)
                     {
                         byte[] raw = ms.ToArray();
+                        E2ESessionCipher session = _session;
+                        if (session == null)
+                        {
+                            await HandleHandshakeFrameAsync(raw, token);
+                            continue;
+                        }
+
                         RemotePacketType type;
                         byte[] payload;
-                        if (!_cipher.TryDecryptPacket(raw, out type, out payload))
+                        if (!session.TryDecryptPacket(raw, out type, out payload))
                         {
-                            throw new IOException("Authentication failed — check that your Session PIN matches the partner PC.");
+                            throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
                         }
 
                         if (type == RemotePacketType.AuthResult)
@@ -389,6 +412,82 @@ namespace SecureRdpManager
                         }
                     }
                 }
+            }
+        }
+
+        private async Task HandleHandshakeFrameAsync(byte[] raw, CancellationToken token)
+        {
+            HandshakeMessageType hsType;
+            byte[] body;
+            if (!RemoteHandshake.TryDecode(raw, out hsType, out body))
+                throw new IOException("The partner PC runs an incompatible OneLink version. Update both PCs to the latest version.");
+
+            if (hsType == HandshakeMessageType.Error)
+            {
+                HandshakeErrorCode code;
+                int retry;
+                RemoteHandshake.TryDecodeError(body, out code, out retry);
+                if (code == HandshakeErrorCode.WrongPin)
+                    throw new IOException(retry > 0
+                        ? "Wrong Session PIN. Too many wrong attempts: try again in " + FormatWait(retry) + "."
+                        : "Wrong Session PIN — check the PIN shown on the partner PC.");
+                if (code == HandshakeErrorCode.LockedOut)
+                    throw new IOException("Too many wrong PIN attempts. Try again in " + FormatWait(retry) + ".");
+                throw new IOException("The partner PC rejected the connection. Make sure both PCs run the latest OneLink version.");
+            }
+
+            var hs = _handshake;
+            if (hs == null)
+                throw new IOException("Unexpected handshake message from partner PC.");
+
+            if (hsType == HandshakeMessageType.HostShare)
+            {
+                byte[] confirm;
+                if (!hs.TryHandleHostShare(body, out confirm))
+                    throw new IOException("Invalid key exchange from partner PC.");
+                await SendRawAsync(confirm, token);
+                return;
+            }
+
+            if (hsType == HandshakeMessageType.HostConfirm)
+            {
+                _handshake = null;
+                E2ESessionCipher cipher;
+                if (!hs.TryHandleHostConfirm(body, out cipher))
+                    throw new IOException("Could not verify the partner PC. The connection may have been tampered with.");
+                _session = cipher;
+
+                // Keys confirmed on both sides — now introduce ourselves over the encrypted channel.
+                await SendEncryptedAsync(RemotePacketType.AuthHello, Encoding.UTF8.GetBytes(_viewerName), token);
+                return;
+            }
+
+            throw new IOException("Unexpected handshake message from partner PC.");
+        }
+
+        private sealed class AuthLockedException : IOException
+        {
+            public AuthLockedException(string message) : base(message) { }
+        }
+
+        private static string FormatWait(int seconds)
+        {
+            if (seconds < 90) return seconds + " seconds";
+            return ((seconds + 59) / 60) + " minutes";
+        }
+
+        private async Task SendRawAsync(byte[] data, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
             }
         }
 
@@ -557,10 +656,13 @@ namespace SecureRdpManager
         private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
         {
             if (_ws == null || _ws.State != WebSocketState.Open) return;
-            byte[] enc = _cipher.EncryptPacket(type, payload);
             await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
+                // Encrypt under the send lock so sequence numbers reach the wire in order.
+                E2ESessionCipher session = _session;
+                if (session == null) return;
+                byte[] enc = session.EncryptPacket(type, payload);
                 if (_ws != null && _ws.State == WebSocketState.Open)
                     await _ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
@@ -573,18 +675,28 @@ namespace SecureRdpManager
 
         private void CleanupSession()
         {
-            if (_ws != null && _ws.State == WebSocketState.Open)
+            E2ESessionCipher session = _session;
+            if (_ws != null && _ws.State == WebSocketState.Open && session != null)
             {
                 try
                 {
-                    byte[] bye = _cipher.EncryptPacket(RemotePacketType.Disconnect, new byte[0]);
-                    _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
+                    if (_sendLock.Wait(500))
+                    {
+                        try
+                        {
+                            byte[] bye = session.EncryptPacket(RemotePacketType.Disconnect, new byte[0]);
+                            _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
+                        }
+                        finally { _sendLock.Release(); }
+                    }
                 }
                 catch { }
             }
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
-            _cipher.Dispose();
+            _session = null;
+            _handshake = null;
+            if (session != null) session.Dispose();
             _sendLock.Dispose();
         }
     }

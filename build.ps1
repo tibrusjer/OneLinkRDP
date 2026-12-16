@@ -31,6 +31,7 @@ $sources = @(
     (Join-Path $srcDir "HostDiscoveryHelper.cs"),
     (Join-Path $srcDir "UpdateChecker.cs"),
     (Join-Path $srcDir "RelayBridge.cs"),
+    (Join-Path $srcDir "Spake2.cs"),
     (Join-Path $srcDir "RemoteProtocol.cs"),
     (Join-Path $srcDir "ScreenHostEngine.cs"),
     (Join-Path $srcDir "HostSessionBar.cs"),
@@ -47,6 +48,7 @@ $refs = @(
     "/r:$wpfDir\WindowsBase.dll",
     "/r:$netDir\System.Xaml.dll",
     "/r:$netDir\System.Drawing.dll",
+    "/r:$netDir\System.Numerics.dll",
     "/r:$netDir\System.Runtime.Serialization.dll",
     "/r:$netDir\System.Web.Extensions.dll",
     "/r:$netDir\System.Xml.dll"

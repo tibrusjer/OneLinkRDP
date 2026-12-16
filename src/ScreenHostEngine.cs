@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -299,8 +300,14 @@ namespace SecureRdpManager
         private readonly string _relaySecret;
         private readonly string _partnerId;
         private readonly string _roomToken;
-        private readonly E2ESessionCipher _cipher;
+        private readonly BigInteger _pinScalar;
+        private readonly PinAttemptLimiter _pinLimiter;
         private readonly Func<string, Task<bool>> _consentCallback;
+
+        // Per-viewer session state. Only touched from the receive loop, except _session which the
+        // streaming task and DisconnectViewerAsync read (encrypt-and-send happens under _sendLock).
+        private RemoteHandshake _handshake;
+        private volatile E2ESessionCipher _session;
 
         private CancellationTokenSource _cts;
         private ClientWebSocket _ws;
@@ -325,7 +332,8 @@ namespace SecureRdpManager
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _relaySecret = (relaySecret ?? "").Trim();
-            _cipher = new E2ESessionCipher(partnerId, sessionPin);
+            _pinScalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin);
+            _pinLimiter = new PinAttemptLimiter();
             _consentCallback = consentCallback;
         }
 
@@ -371,6 +379,7 @@ namespace SecureRdpManager
                 _viewerAuthenticated = false;
                 try { await SendEncryptedAsync(RemotePacketType.Disconnect, new byte[0], CancellationToken.None).ConfigureAwait(false); }
                 catch { }
+                ResetViewerSession();
                 RaiseViewerDisconnected();
             }
         }
@@ -400,6 +409,7 @@ namespace SecureRdpManager
                             {
                                 StopStreaming();
                                 _viewerAuthenticated = false;
+                                ResetViewerSession();
                                 RaiseStatus("Viewer connecting — verifying PIN...");
                             }
                             else if (txt.Contains("peer_left"))
@@ -407,6 +417,7 @@ namespace SecureRdpManager
                                 StopStreaming();
                                 bool wasAuth = _viewerAuthenticated;
                                 _viewerAuthenticated = false;
+                                ResetViewerSession();
                                 if (wasAuth) RaiseViewerDisconnected();
                                 RaiseStatus("Viewer disconnected — ready for next session.");
                             }
@@ -434,18 +445,31 @@ namespace SecureRdpManager
 
         private async Task HandleEncryptedFrameAsync(byte[] frame, CancellationToken token)
         {
+            E2ESessionCipher session = _session;
+            if (session == null)
+            {
+                await HandleHandshakeFrameAsync(frame, token).ConfigureAwait(false);
+                return;
+            }
+
             RemotePacketType type;
             byte[] payload;
-            if (!_cipher.TryDecryptPacket(frame, out type, out payload))
+            if (!session.TryDecryptPacket(frame, out type, out payload))
             {
-                // Wrong PIN or tampered frame — notify relay/client and ignore
-                RaiseStatus("Blocked connection attempt (wrong Session PIN).");
+                // Tampered, replayed or out-of-order packet: the channel can no longer be trusted. End the session.
+                StopStreaming();
+                bool wasAuth = _viewerAuthenticated;
+                _viewerAuthenticated = false;
+                ResetViewerSession();
+                if (wasAuth) RaiseViewerDisconnected();
+                RaiseStatus("Blocked a tampered or replayed packet — session ended.");
                 await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
                 return;
             }
 
             if (type == RemotePacketType.AuthHello)
             {
+                if (_viewerAuthenticated) return; // one AuthHello per session
                 string viewerName = payload.Length > 0 ? Encoding.UTF8.GetString(payload).Trim() : "Remote Viewer";
                 if (string.IsNullOrWhiteSpace(viewerName)) viewerName = "Remote Viewer";
                 if (viewerName.Length > 64) viewerName = viewerName.Substring(0, 64);
@@ -512,10 +536,99 @@ namespace SecureRdpManager
                 case RemotePacketType.Disconnect:
                     StopStreaming();
                     _viewerAuthenticated = false;
+                    ResetViewerSession();
                     RaiseViewerDisconnected();
                     RaiseStatus("Viewer ended the session.");
                     break;
             }
+        }
+
+        private async Task HandleHandshakeFrameAsync(byte[] frame, CancellationToken token)
+        {
+            HandshakeMessageType hsType;
+            byte[] body;
+            if (!RemoteHandshake.TryDecode(frame, out hsType, out body))
+            {
+                // Not a v2 handshake (e.g. an outdated OneLink viewer): reject without counting it as a PIN guess.
+                RaiseStatus("Blocked a connection from an outdated or unknown OneLink version.");
+                await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.Protocol, 0), token).ConfigureAwait(false);
+                await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                return;
+            }
+
+            if (hsType == HandshakeMessageType.ViewerShare)
+            {
+                TimeSpan remaining;
+                if (_pinLimiter.IsLockedOut(out remaining))
+                {
+                    int secs = (int)Math.Ceiling(remaining.TotalSeconds);
+                    RaiseStatus("Blocked a connection attempt — too many wrong PINs (locked for " + secs + " s).");
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, secs), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+
+                var hs = RemoteHandshake.ForHost(_partnerId, _pinScalar);
+                byte[] reply;
+                if (!hs.TryHandleViewerShare(body, out reply))
+                {
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.Protocol, 0), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+                _handshake = hs;
+                await SendRawAsync(reply, token).ConfigureAwait(false);
+                return;
+            }
+
+            if (hsType == HandshakeMessageType.ViewerConfirm && _handshake != null)
+            {
+                var hs = _handshake;
+                _handshake = null;
+                byte[] reply;
+                E2ESessionCipher cipher;
+                if (!hs.TryHandleViewerConfirm(body, out reply, out cipher))
+                {
+                    TimeSpan lockout = _pinLimiter.RecordFailure();
+                    int secs = (int)Math.Ceiling(lockout.TotalSeconds);
+                    RaiseStatus(secs > 0
+                        ? "Blocked connection attempt (wrong Session PIN). New attempts locked for " + secs + " s."
+                        : "Blocked connection attempt (wrong Session PIN).");
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.WrongPin, secs), token).ConfigureAwait(false);
+                    // Tells the relay to count a failed attempt for this room/IP and drop the viewer.
+                    await SendControlTextAsync("{\"type\":\"auth_failed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+
+                _pinLimiter.RecordSuccess();
+                await _sendLock.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (_ws != null && _ws.State == WebSocketState.Open)
+                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    _session = cipher;
+                }
+                finally
+                {
+                    _sendLock.Release();
+                }
+                await SendControlTextAsync("{\"type\":\"auth_ok\"}", token).ConfigureAwait(false);
+                return;
+            }
+
+            // Anything else out of order: drop the viewer.
+            _handshake = null;
+            await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.Protocol, 0), token).ConfigureAwait(false);
+            await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+        }
+
+        private void ResetViewerSession()
+        {
+            _handshake = null;
+            var old = _session;
+            _session = null;
+            // Keys are wiped when the next session replaces them; disposing here could race a send in flight.
+            if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
         }
 
         private void StartStreaming(CancellationToken parentToken)
@@ -589,12 +702,30 @@ namespace SecureRdpManager
         private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
         {
             if (_ws == null || _ws.State != WebSocketState.Open) return;
-            byte[] encrypted = _cipher.EncryptPacket(type, payload);
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                // Encrypt under the send lock so sequence numbers reach the wire in order.
+                E2ESessionCipher session = _session;
+                if (session == null) return;
+                byte[] encrypted = session.EncryptPacket(type, payload);
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private async Task SendRawAsync(byte[] data, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
             await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
             finally
             {
@@ -643,7 +774,7 @@ namespace SecureRdpManager
         public void Dispose()
         {
             Stop();
-            _cipher.Dispose();
+            ResetViewerSession();
             _sendLock.Dispose();
         }
     }
