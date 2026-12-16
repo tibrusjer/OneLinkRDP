@@ -355,13 +355,27 @@ namespace SecureRdpManager
         private readonly string _relaySecret;
         private readonly string _partnerId;
         private readonly string _roomToken;
-        private readonly BigInteger _pinScalar;
+        /// <summary>The temporary session PIN and who answers its consent prompt. Null while no PIN is set.</summary>
+        private sealed class PinCredential
+        {
+            public BigInteger Scalar;
+            public Func<string, Task<bool>> Consent;
+        }
+
+        private volatile PinCredential _pin;
         private readonly PinAttemptLimiter _pinLimiter;
-        private readonly Func<string, Task<bool>> _consentCallback;
+        // Unattended password (opt-in, set by an administrator). Its own wrong-guess limiter.
+        private readonly bool _hasUnattended;
+        private readonly BigInteger _unattendedScalar;
+        private readonly PinAttemptLimiter _unattendedLimiter;
+        // How the current viewer got in. Only set once the SPAKE2 confirmation checked out.
+        private volatile PinCredential _sessionPin;
+        private volatile CredentialKind _sessionKind;
 
         // Per-viewer session state. Only touched from the receive loop, except _session which the
         // streaming task and DisconnectViewerAsync read (encrypt-and-send happens under _sendLock).
         private RemoteHandshake _handshake;
+        private PinCredential _handshakePin;
         private volatile E2ESessionCipher _session;
 
         private CancellationTokenSource _cts;
@@ -409,6 +423,16 @@ namespace SecureRdpManager
         /// <param name="fileAccessScope">Optional wrapper for file-system calls (see FileTransferManager.FileAccessScope).</param>
         public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback,
             string receiveFolder, Func<IDisposable> fileAccessScope)
+            : this(relayUrl, partnerId, sessionPin, relaySecret, consentCallback, receiveFolder, fileAccessScope, null)
+        {
+            if (sessionPin == null) throw new ArgumentNullException("sessionPin");
+        }
+
+        /// <param name="sessionPin">Temporary PIN, or null to start without one (see <see cref="SetSessionPin"/>).</param>
+        /// <param name="unattendedScalar">From <see cref="RemoteHandshake.DeriveUnattendedScalar"/>: lets viewers in with the
+        /// unattended password and without a consent prompt. Null = PIN only.</param>
+        public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback,
+            string receiveFolder, Func<IDisposable> fileAccessScope, BigInteger? unattendedScalar)
         {
             string err;
             _relayWsUrl = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
@@ -417,16 +441,58 @@ namespace SecureRdpManager
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _relaySecret = (relaySecret ?? "").Trim();
-            _pinScalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin);
+            if (sessionPin != null)
+                _pin = new PinCredential { Scalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin), Consent = consentCallback };
             _pinLimiter = new PinAttemptLimiter();
-            _consentCallback = consentCallback;
+            _hasUnattended = unattendedScalar.HasValue;
+            if (_hasUnattended) _unattendedScalar = unattendedScalar.Value;
+            _unattendedLimiter = new PinAttemptLimiter();
             _transfers = new FileTransferManager(string.IsNullOrEmpty(receiveFolder) ? FileTransferManager.DefaultReceiveFolder() : receiveFolder, SendEncryptedAsync);
             _transfers.FileAccessScope = fileAccessScope;
             _transfers.Progress += p => { var h = TransferProgress; if (h != null) h(p); };
         }
 
         public bool IsViewerConnected { get { return _viewerAuthenticated; } }
-        public string ReceiveFolder { get { return _transfers.ReceiveFolder; } }
+
+        /// <summary>True when the connected viewer got in with the unattended password (no consent prompt).</summary>
+        public bool IsViewerUnattended { get { return _viewerAuthenticated && _sessionKind == CredentialKind.UnattendedPassword; } }
+
+        public string PartnerId { get { return _partnerId; } }
+        public bool HasSessionPin { get { return _pin != null; } }
+        public bool HasUnattendedPassword { get { return _hasUnattended; } }
+
+        /// <summary>
+        /// Sets (or replaces) the temporary session PIN. A viewer who got in with the previous PIN is disconnected,
+        /// just as a new PIN does without the helper.
+        /// </summary>
+        public void SetSessionPin(string sessionPin, Func<string, Task<bool>> consentCallback)
+        {
+            var cred = new PinCredential { Scalar = RemoteHandshake.DerivePinScalar(_partnerId, sessionPin), Consent = consentCallback };
+            PinCredential old = _pin;
+            _pin = cred;
+            if (old != null) DisconnectIfUsing(old);
+        }
+
+        /// <summary>Removes the session PIN (the OneLink window stopped sharing). Unattended viewers stay connected.</summary>
+        public void ClearSessionPin()
+        {
+            PinCredential old = _pin;
+            _pin = null;
+            if (old != null) DisconnectIfUsing(old);
+        }
+
+        private void DisconnectIfUsing(PinCredential cred)
+        {
+            if (_sessionPin == cred)
+            {
+                var unused = DisconnectViewerAsync();
+            }
+        }
+        public string ReceiveFolder
+        {
+            get { return _transfers.ReceiveFolder; }
+            set { _transfers.ReceiveFolder = value; }
+        }
 
         /// <summary>Sends text copied on this PC to the connected viewer's clipboard.</summary>
         public void SendClipboardText(string text)
@@ -594,11 +660,18 @@ namespace SecureRdpManager
                 if (string.IsNullOrWhiteSpace(viewerName)) viewerName = "Remote Viewer";
                 if (viewerName.Length > 64) viewerName = viewerName.Substring(0, 64);
 
+                // PIN sessions ask the person at this PC (if they turned that on). Unattended-password sessions
+                // don't: nobody may be there, which is the point of unattended access.
                 bool approved = true;
-                if (_consentCallback != null)
+                PinCredential pinCred = _sessionPin;
+                if (_sessionKind == CredentialKind.SessionPin)
                 {
-                    try { approved = await _consentCallback(viewerName).ConfigureAwait(false); }
-                    catch { approved = false; }
+                    if (pinCred == null || pinCred != _pin) approved = false; // PIN changed or removed meanwhile
+                    else if (pinCred.Consent != null)
+                    {
+                        try { approved = await pinCred.Consent(viewerName).ConfigureAwait(false); }
+                        catch { approved = false; }
+                    }
                 }
 
                 if (!approved)
@@ -612,7 +685,7 @@ namespace SecureRdpManager
                 _viewerAuthenticated = true;
                 byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
                 await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
-                RaiseStatus("Remote control active (" + viewerName + ")");
+                RaiseStatus("Remote control active (" + viewerName + (_sessionKind == CredentialKind.UnattendedPassword ? ", unattended" : "") + ")");
                 RaiseViewerConnected(viewerName);
                 StartStreaming(token);
                 return;
@@ -719,19 +792,34 @@ namespace SecureRdpManager
                 return;
             }
 
-            if (hsType == HandshakeMessageType.ViewerShare)
+            if (hsType == HandshakeMessageType.ViewerShare || hsType == HandshakeMessageType.ViewerSharePassword)
             {
+                bool unattended = hsType == HandshakeMessageType.ViewerSharePassword;
+                PinCredential pin = _pin;
+                if (unattended ? !_hasUnattended : pin == null)
+                {
+                    RaiseStatus(unattended
+                        ? "Blocked a connection attempt with a password: unattended access isn't turned on."
+                        : "Blocked a connection attempt with a PIN: this PC isn't sharing with a PIN right now.");
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.CredentialNotAvailable, 0), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+
                 TimeSpan remaining;
-                if (_pinLimiter.IsLockedOut(out remaining))
+                if ((unattended ? _unattendedLimiter : _pinLimiter).IsLockedOut(out remaining))
                 {
                     int secs = (int)Math.Ceiling(remaining.TotalSeconds);
-                    RaiseStatus("Blocked a connection attempt — too many wrong PINs (locked for " + secs + " s).");
+                    RaiseStatus("Blocked a connection attempt — too many wrong " + (unattended ? "passwords" : "PINs") + " (locked for " + secs + " s).");
                     await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, secs), token).ConfigureAwait(false);
                     await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
                     return;
                 }
 
-                var hs = RemoteHandshake.ForHost(_partnerId, _pinScalar);
+                var hs = unattended
+                    ? RemoteHandshake.ForHost(_partnerId, _unattendedScalar, CredentialKind.UnattendedPassword)
+                    : RemoteHandshake.ForHost(_partnerId, pin.Scalar, CredentialKind.SessionPin);
+                _handshakePin = unattended ? null : pin;
                 byte[] reply;
                 if (!hs.TryHandleViewerShare(body, out reply))
                 {
@@ -750,20 +838,26 @@ namespace SecureRdpManager
                 _handshake = null;
                 byte[] reply;
                 E2ESessionCipher cipher;
+                bool unattended = hs.Kind == CredentialKind.UnattendedPassword;
+                PinAttemptLimiter limiter = unattended ? _unattendedLimiter : _pinLimiter;
+                string what = unattended ? "wrong unattended password" : "wrong Session PIN";
                 if (!hs.TryHandleViewerConfirm(body, out reply, out cipher))
                 {
-                    TimeSpan lockout = _pinLimiter.RecordFailure();
+                    TimeSpan lockout = limiter.RecordFailure();
                     int secs = (int)Math.Ceiling(lockout.TotalSeconds);
                     RaiseStatus(secs > 0
-                        ? "Blocked connection attempt (wrong Session PIN). New attempts locked for " + secs + " s."
-                        : "Blocked connection attempt (wrong Session PIN).");
+                        ? "Blocked connection attempt (" + what + "). New attempts locked for " + secs + " s."
+                        : "Blocked connection attempt (" + what + ").");
                     await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.WrongPin, secs), token).ConfigureAwait(false);
                     // Tells the relay to count a failed attempt for this room/IP and drop the viewer.
                     await SendControlTextAsync("{\"type\":\"auth_failed\"}", token).ConfigureAwait(false);
                     return;
                 }
 
-                _pinLimiter.RecordSuccess();
+                limiter.RecordSuccess();
+                _sessionKind = hs.Kind;
+                _sessionPin = unattended ? null : _handshakePin;
+                _handshakePin = null;
                 await _sendLock.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
@@ -788,6 +882,8 @@ namespace SecureRdpManager
         private void ResetViewerSession()
         {
             _handshake = null;
+            _handshakePin = null;
+            _sessionPin = null;
             var old = _session;
             _session = null;
             // Keys are wiped when the next session replaces them; disposing here could race a send in flight.

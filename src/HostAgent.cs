@@ -242,6 +242,9 @@ namespace SecureRdpManager
 
         public SecurityIdentifier Sid { get { return _identity.User; } }
 
+        /// <summary>The user's token, owned by this object (valid until Dispose).</summary>
+        public IntPtr Token { get { return _identity.Token; } }
+
         public IDisposable Impersonate()
         {
             return _identity.Impersonate();
@@ -297,15 +300,34 @@ namespace SecureRdpManager
             InputDesktop.Follow = true;
 
             int session = Process.GetCurrentProcess().SessionId;
-            using (SessionUser user = SessionUser.ForSession(session))
-            {
-                if (user == null) return 4; // nobody signed in; the service starts us again after sign-in
 
-                EventWaitHandle sasEvent = null;
-                if (!string.IsNullOrEmpty(sasEventName))
-                {
-                    try { sasEvent = EventWaitHandle.OpenExisting(sasEventName); } catch { sasEvent = null; }
-                }
+            EventWaitHandle sasEvent = null;
+            if (!string.IsNullOrEmpty(sasEventName))
+            {
+                try { sasEvent = EventWaitHandle.OpenExisting(sasEventName); } catch { sasEvent = null; }
+            }
+            var sas = new SecureAttentionSignal(sasEvent);
+
+            // Unattended access: host from now on, also at the sign-in screen before anyone signs in.
+            UnattendedHost unattended = null;
+            UnattendedConfig config = UnattendedConfig.TryLoad();
+            if (config != null)
+            {
+                unattended = new UnattendedHost(config, sas.Signal);
+                unattended.Start();
+            }
+
+            SessionUser user = SessionUser.ForSession(session);
+            if (user == null && unattended == null) return 4; // nobody signed in; the service starts us again after sign-in
+            while (user == null)
+            {
+                Thread.Sleep(2000); // the window's pipe is only useful once someone has signed in
+                user = SessionUser.ForSession(session);
+            }
+
+            using (user)
+            {
+                if (unattended != null) unattended.SetUser(user);
 
                 string pipeName = AgentProtocol.PipeName(session);
                 while (true)
@@ -332,7 +354,7 @@ namespace SecureRdpManager
                             continue;
                         }
 
-                        try { new AgentConnection(pipe, user, sasEvent).Run(); }
+                        try { new AgentConnection(pipe, user, sas, unattended).Run(); }
                         catch { }
                     }
                 }
@@ -359,27 +381,55 @@ namespace SecureRdpManager
         }
     }
 
-    /// <summary>One OneLink window connected to the agent. Hosting lives exactly as long as this connection.</summary>
+    /// <summary>Generates Ctrl+Alt+Del through the service's SYSTEM-only event, ignoring double-clicks.</summary>
+    internal sealed class SecureAttentionSignal
+    {
+        private readonly EventWaitHandle _event;
+        private readonly object _gate = new object();
+        private DateTime _last = DateTime.MinValue;
+
+        public SecureAttentionSignal(EventWaitHandle sasEvent)
+        {
+            _event = sasEvent;
+        }
+
+        public bool Signal()
+        {
+            if (_event == null) return false;
+            lock (_gate)
+            {
+                if ((DateTime.UtcNow - _last).TotalSeconds < 2) return true;
+                _last = DateTime.UtcNow;
+            }
+            try { return _event.Set(); } catch { return false; }
+        }
+    }
+
+    /// <summary>One OneLink window connected to the agent. PIN hosting lives exactly as long as this connection.</summary>
     internal sealed class AgentConnection
     {
         private static readonly TimeSpan ConsentTimeout = TimeSpan.FromMinutes(2);
 
         private readonly Stream _pipe;
         private readonly SessionUser _user;
-        private readonly EventWaitHandle _sasEvent;
+        private readonly SecureAttentionSignal _sas;
+        private readonly UnattendedHost _unattended;
         private readonly object _writeLock = new object();
         private readonly object _engineLock = new object();
         private readonly Dictionary<long, TaskCompletionSource<bool>> _consents = new Dictionary<long, TaskCompletionSource<bool>>();
         private long _nextConsentId;
         private ScreenHostEngine _engine;
-        private DateTime _lastSas = DateTime.MinValue;
+        // True while _engine is the shared unattended host (which outlives this connection) rather than our own.
+        private bool _engineShared;
+        private Action _unwire;
         private volatile bool _closed;
 
-        public AgentConnection(Stream pipe, SessionUser user, EventWaitHandle sasEvent)
+        public AgentConnection(Stream pipe, SessionUser user, SecureAttentionSignal sas, UnattendedHost unattended)
         {
             _pipe = pipe;
             _user = user;
-            _sasEvent = sasEvent;
+            _sas = sas;
+            _unattended = unattended;
         }
 
         private void Send(Dictionary<string, object> msg)
@@ -398,6 +448,7 @@ namespace SecureRdpManager
                 var reply = AgentProtocol.Msg("hello");
                 reply["proto"] = AgentProtocol.Version;
                 reply["version"] = AppVersion.Current;
+                reply["unattended"] = _unattended != null;
                 Send(reply);
                 if (AgentProtocol.Long(hello, "proto") != AgentProtocol.Version) return;
 
@@ -460,6 +511,42 @@ namespace SecureRdpManager
         {
             StopEngine();
 
+            string partnerId = AgentProtocol.Str(m, "partnerId");
+            string pin = AgentProtocol.Str(m, "pin");
+
+            // Unattended access already holds this Partner ID's relay room (one host per room): add the PIN to it.
+            if (_unattended != null && _unattended.Serves(partnerId))
+            {
+                ScreenHostEngine shared = _unattended.Engine;
+                try { shared.SetSessionPin(pin, AskConsentAsync); }
+                catch (Exception ex)
+                {
+                    var fail = AgentProtocol.Msg("startFailed");
+                    fail["error"] = ex.Message;
+                    Send(fail);
+                    return;
+                }
+                lock (_engineLock)
+                {
+                    _engine = shared;
+                    _engineShared = true;
+                    _unwire = Wire(shared);
+                }
+                var ok = AgentProtocol.Msg("started");
+                ok["relayUrl"] = shared.ActiveRelayUrl;
+                ok["receiveFolder"] = shared.ReceiveFolder;
+                ok["unattended"] = true;
+                Send(ok);
+                if (shared.IsViewerConnected)
+                {
+                    var v = AgentProtocol.Msg("viewerConnected");
+                    v["name"] = "Remote Viewer";
+                    v["unattended"] = shared.IsViewerUnattended;
+                    Send(v);
+                }
+                return;
+            }
+
             string receiveFolder = AgentProtocol.Str(m, "receiveFolder");
             if (string.IsNullOrEmpty(receiveFolder) || !Path.IsPathRooted(receiveFolder) || receiveFolder.StartsWith(@"\\"))
                 receiveFolder = null; // only a local absolute path; written as the user anyway
@@ -469,8 +556,8 @@ namespace SecureRdpManager
             {
                 engine = new ScreenHostEngine(
                     AgentProtocol.Str(m, "relayUrl"),
-                    AgentProtocol.Str(m, "partnerId"),
-                    AgentProtocol.Str(m, "pin"),
+                    partnerId,
+                    pin,
                     AgentProtocol.Str(m, "relaySecret"),
                     AskConsentAsync,
                     receiveFolder ?? Path.Combine(Path.GetTempPath(), "OneLink Received"),
@@ -484,30 +571,13 @@ namespace SecureRdpManager
                 return;
             }
 
-            engine.SecureAttentionHandler = SignalSecureAttention;
-            engine.StatusChanged += text =>
+            engine.SecureAttentionHandler = _sas.Signal;
+            lock (_engineLock)
             {
-                var s = AgentProtocol.Msg("status");
-                s["text"] = text;
-                s["running"] = engine.IsRunning;
-                Send(s);
-            };
-            engine.ViewerConnected += name =>
-            {
-                var s = AgentProtocol.Msg("viewerConnected");
-                s["name"] = name;
-                Send(s);
-            };
-            engine.ViewerDisconnected += () => Send(AgentProtocol.Msg("viewerDisconnected"));
-            engine.ClipboardTextReceived += text =>
-            {
-                var s = AgentProtocol.Msg("clipboard");
-                s["text"] = text;
-                Send(s);
-            };
-            engine.TransferProgress += p => Send(AgentProtocol.FromProgress(p));
-
-            lock (_engineLock) _engine = engine;
+                _engine = engine;
+                _engineShared = false;
+                _unwire = Wire(engine);
+            }
 
             Task.Run(async () =>
             {
@@ -521,7 +591,10 @@ namespace SecureRdpManager
                 }
                 catch (Exception ex)
                 {
-                    lock (_engineLock) { if (_engine == engine) _engine = null; }
+                    lock (_engineLock)
+                    {
+                        if (_engine == engine) { _engine = null; if (_unwire != null) { _unwire(); _unwire = null; } }
+                    }
                     try { engine.Dispose(); } catch { }
                     var fail = AgentProtocol.Msg("startFailed");
                     fail["error"] = ex.Message;
@@ -530,11 +603,62 @@ namespace SecureRdpManager
             });
         }
 
+        /// <summary>Forwards an engine's events to the window. Returns the action that stops forwarding.</summary>
+        private Action Wire(ScreenHostEngine engine)
+        {
+            Action<string> status = text =>
+            {
+                var s = AgentProtocol.Msg("status");
+                s["text"] = text;
+                s["running"] = engine.IsRunning;
+                Send(s);
+            };
+            Action<string> connected = name =>
+            {
+                var s = AgentProtocol.Msg("viewerConnected");
+                s["name"] = name;
+                s["unattended"] = engine.IsViewerUnattended;
+                Send(s);
+            };
+            Action disconnected = () => Send(AgentProtocol.Msg("viewerDisconnected"));
+            Action<string> clipboard = text =>
+            {
+                var s = AgentProtocol.Msg("clipboard");
+                s["text"] = text;
+                Send(s);
+            };
+            Action<FileTransferProgress> progress = p => Send(AgentProtocol.FromProgress(p));
+
+            engine.StatusChanged += status;
+            engine.ViewerConnected += connected;
+            engine.ViewerDisconnected += disconnected;
+            engine.ClipboardTextReceived += clipboard;
+            engine.TransferProgress += progress;
+            return () =>
+            {
+                engine.StatusChanged -= status;
+                engine.ViewerConnected -= connected;
+                engine.ViewerDisconnected -= disconnected;
+                engine.ClipboardTextReceived -= clipboard;
+                engine.TransferProgress -= progress;
+            };
+        }
+
         private void StopEngine()
         {
             ScreenHostEngine e;
-            lock (_engineLock) { e = _engine; _engine = null; }
-            if (e != null) { try { e.Dispose(); } catch { } }
+            bool shared;
+            lock (_engineLock)
+            {
+                e = _engine;
+                shared = _engineShared;
+                _engine = null;
+                _engineShared = false;
+                if (_unwire != null) { _unwire(); _unwire = null; }
+            }
+            if (e == null) return;
+            if (shared) e.ClearSessionPin(); // unattended access keeps running; only the PIN goes
+            else { try { e.Dispose(); } catch { } }
         }
 
         private async Task<bool> AskConsentAsync(string viewerName)
@@ -571,17 +695,6 @@ namespace SecureRdpManager
                 r["error"] = error;
                 Send(r);
             });
-        }
-
-        private bool SignalSecureAttention()
-        {
-            if (_sasEvent == null) return false;
-            lock (_engineLock)
-            {
-                if ((DateTime.UtcNow - _lastSas).TotalSeconds < 2) return true; // ignore double-clicks
-                _lastSas = DateTime.UtcNow;
-            }
-            try { return _sasEvent.Set(); } catch { return false; }
         }
     }
 

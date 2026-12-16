@@ -154,6 +154,35 @@ namespace SecureRdpManager
         }
 
         /// <summary>
+        /// A session PIN is digits only (spaces and dashes allowed). Anything else is an unattended password,
+        /// which must contain a letter or symbol, so the two can never be confused.
+        /// </summary>
+        public static CredentialKind ClassifyCredential(string raw)
+        {
+            string t = (raw ?? "").Trim();
+            foreach (char c in t)
+            {
+                if (!(c >= '0' && c <= '9') && c != ' ' && c != '-') return CredentialKind.UnattendedPassword;
+            }
+            return CredentialKind.SessionPin;
+        }
+
+        public const int MinUnattendedPasswordLength = 8;
+        public const int MaxUnattendedPasswordLength = 128;
+
+        /// <summary>Returns null if the password is acceptable, otherwise a message for the user.</summary>
+        public static string ValidateUnattendedPassword(string password)
+        {
+            string p = password ?? "";
+            if (p.Length != p.Trim().Length) return "The password can't start or end with a space.";
+            if (p.Length < MinUnattendedPasswordLength) return "Use at least " + MinUnattendedPasswordLength + " characters.";
+            if (p.Length > MaxUnattendedPasswordLength) return "Use at most " + MaxUnattendedPasswordLength + " characters.";
+            if (ClassifyCredential(p) != CredentialKind.UnattendedPassword) return "Include at least one letter or symbol, so it can't be mistaken for a PIN.";
+            if (new HashSet<char>(p).Count < 4) return "That password is too easy to guess. Mix in more different characters.";
+            return null;
+        }
+
+        /// <summary>
         /// Deterministically maps a 9-digit Partner ID to a 43-char URL-safe relay room token
         /// compatible with relay-server/server.js without exposing the raw Partner ID to the relay.
         /// </summary>
@@ -409,6 +438,7 @@ namespace SecureRdpManager
         HostShare = 2,     // Host -> Viewer: pB (65 bytes)
         ViewerConfirm = 3, // Viewer -> Host: cA (32 bytes)
         HostConfirm = 4,   // Host -> Viewer: cB (32 bytes)
+        ViewerSharePassword = 5, // Viewer -> Host: pA (65 bytes), keyed with the unattended password instead of the PIN
         Error = 0x7F       // Host -> Viewer: byte HandshakeErrorCode, uint32 BE retry-after seconds (unauthenticated, informational)
     }
 
@@ -416,7 +446,16 @@ namespace SecureRdpManager
     {
         WrongPin = 1,
         LockedOut = 2,
-        Protocol = 3
+        Protocol = 3,
+        /// <summary>The host has no PIN (or no unattended password) set, so that kind of credential can't work.</summary>
+        CredentialNotAvailable = 4
+    }
+
+    /// <summary>What a viewer typed to get in: the temporary session PIN or the host's unattended password.</summary>
+    public enum CredentialKind
+    {
+        SessionPin,
+        UnattendedPassword
     }
 
     /// <summary>
@@ -442,11 +481,13 @@ namespace SecureRdpManager
 
         private readonly bool _isHost;
         private readonly Spake2 _spake;
+        private readonly CredentialKind _kind;
         private bool _finished;
 
-        private RemoteHandshake(bool isHost, string partnerId, BigInteger w)
+        private RemoteHandshake(bool isHost, string partnerId, BigInteger w, CredentialKind kind)
         {
             _isHost = isHost;
+            _kind = kind;
             string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
             if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
             _spake = new Spake2(!isHost,
@@ -465,21 +506,46 @@ namespace SecureRdpManager
             return Spake2.DerivePasswordScalar(cleanPin, cleanId);
         }
 
-        public static RemoteHandshake ForViewer(string partnerId, string sessionPin)
+        /// <summary>
+        /// Derives the scalar for an unattended password. Domain-separated from PINs, so a password can never
+        /// open a PIN session or the other way round.
+        /// </summary>
+        public static BigInteger DeriveUnattendedScalar(string partnerId, string password)
         {
-            return new RemoteHandshake(false, partnerId, DerivePinScalar(partnerId, sessionPin));
+            string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
+            if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
+            if (string.IsNullOrEmpty(password)) throw new ArgumentException("Password is empty.");
+            return Spake2.DerivePasswordScalar("unattended-password:" + password, cleanId);
+        }
+
+        /// <summary>Viewer side. A digits-only credential is the session PIN, anything else the unattended password.</summary>
+        public static RemoteHandshake ForViewer(string partnerId, string credential)
+        {
+            CredentialKind kind = RemoteProtocol.ClassifyCredential(credential);
+            BigInteger w = kind == CredentialKind.SessionPin
+                ? DerivePinScalar(partnerId, credential)
+                : DeriveUnattendedScalar(partnerId, credential);
+            return new RemoteHandshake(false, partnerId, w, kind);
         }
 
         public static RemoteHandshake ForHost(string partnerId, BigInteger pinScalar)
         {
-            return new RemoteHandshake(true, partnerId, pinScalar);
+            return new RemoteHandshake(true, partnerId, pinScalar, CredentialKind.SessionPin);
         }
+
+        public static RemoteHandshake ForHost(string partnerId, BigInteger scalar, CredentialKind kind)
+        {
+            return new RemoteHandshake(true, partnerId, scalar, kind);
+        }
+
+        public CredentialKind Kind { get { return _kind; } }
 
         /// <summary>Viewer: first message.</summary>
         public byte[] CreateViewerShare()
         {
             if (_isHost) throw new InvalidOperationException("Host does not send ViewerShare.");
-            return Encode(HandshakeMessageType.ViewerShare, _spake.MyShare);
+            return Encode(_kind == CredentialKind.UnattendedPassword ? HandshakeMessageType.ViewerSharePassword : HandshakeMessageType.ViewerShare,
+                _spake.MyShare);
         }
 
         /// <summary>Host: handles ViewerShare and returns HostShare. False on malformed input.</summary>

@@ -197,7 +197,7 @@ namespace SecureRdpManager
             public SHA256 Hash;
         }
 
-        private readonly string _receiveFolder;
+        private volatile string _receiveFolder;
         private readonly Func<RemotePacketType, byte[], CancellationToken, Task> _send;
         private readonly object _lock = new object();
         private readonly Dictionary<uint, Incoming> _incoming = new Dictionary<uint, Incoming>();
@@ -214,7 +214,16 @@ namespace SecureRdpManager
             _send = send;
         }
 
-        public string ReceiveFolder { get { return _receiveFolder; } }
+        /// <summary>Where incoming files go. The unattended host changes it when someone signs in to the PC.</summary>
+        public string ReceiveFolder
+        {
+            get { return _receiveFolder; }
+            set
+            {
+                if (string.IsNullOrWhiteSpace(value)) throw new ArgumentException("Receive folder required.");
+                _receiveFolder = value;
+            }
+        }
 
         /// <summary>
         /// Optional: wraps every file-system call (open, create, rename, delete). The SYSTEM desktop agent

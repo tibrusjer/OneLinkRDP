@@ -323,6 +323,7 @@ public static class TestRunner
             Assert(peerLeft, "Viewer is told peer_left when the host disconnects");
 
             RunLiveRemoteControlTests(liveRelayUrl, liveSecret);
+            RunLiveUnattendedTests(liveRelayUrl, liveSecret);
         }
 
         // 14. TeamViewer-style Partner ID, PIN, SPAKE2 + E2E session cipher, and PacketCodec tests
@@ -340,6 +341,7 @@ public static class TestRunner
             "Parsed 'ID: ... | PIN: ...' clipboard invite text cleanly");
 
         RunRemoteSecurityTests();
+        RunUnattendedTests();
 
         byte[] mBytes = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, 32768, 16384, -120);
         RemoteMouseAction mAct; ushort mx, my; int mw;
@@ -978,6 +980,166 @@ public static class TestRunner
         catch (Exception ex)
         {
             Assert(false, "Live remote-control tests threw: " + ex.Message);
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
+    // 17. Unattended access: permanent password next to the session PIN
+    private static bool RunUnattendedHandshake(string partnerId, System.Numerics.BigInteger hostScalar, CredentialKind hostKind, string viewerCredential)
+    {
+        var viewer = RemoteHandshake.ForViewer(partnerId, viewerCredential);
+        var host = RemoteHandshake.ForHost(partnerId, hostScalar, hostKind);
+        HandshakeMessageType t;
+        byte[] body, hostShare, viewerConfirm, hostConfirm;
+        E2ESessionCipher hc, vc;
+        if (!RemoteHandshake.TryDecode(viewer.CreateViewerShare(), out t, out body)) return false;
+        if (!host.TryHandleViewerShare(body, out hostShare)) return false;
+        RemoteHandshake.TryDecode(hostShare, out t, out body);
+        if (!viewer.TryHandleHostShare(body, out viewerConfirm)) return false;
+        RemoteHandshake.TryDecode(viewerConfirm, out t, out body);
+        if (!host.TryHandleViewerConfirm(body, out hostConfirm, out hc)) return false;
+        RemoteHandshake.TryDecode(hostConfirm, out t, out body);
+        return viewer.TryHandleHostConfirm(body, out vc);
+    }
+
+    private static void RunUnattendedTests()
+    {
+        Assert(RemoteProtocol.ClassifyCredential("739412") == CredentialKind.SessionPin &&
+               RemoteProtocol.ClassifyCredential(" 739 412 ") == CredentialKind.SessionPin &&
+               RemoteProtocol.ClassifyCredential("739-412") == CredentialKind.SessionPin,
+            "Digits (with spaces or dashes) are read as a session PIN");
+        Assert(RemoteProtocol.ClassifyCredential("Garden#2026") == CredentialKind.UnattendedPassword &&
+               RemoteProtocol.ClassifyCredential("12345678a") == CredentialKind.UnattendedPassword,
+            "Anything with a letter or symbol is read as the unattended password");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("Garden#2026") == null, "A good unattended password is accepted");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("Ab1!") != null, "Unattended password shorter than 8 characters is refused");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("1234567890") != null, "Digits-only unattended password is refused (would look like a PIN)");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("aaaaaaaa1") != null, "Unattended password with too few different characters is refused");
+        Assert(RemoteProtocol.ValidateUnattendedPassword(" Garden#2026") != null, "Unattended password with a leading space is refused");
+
+        string id = "482915307";
+        var pwScalar = RemoteHandshake.DeriveUnattendedScalar(id, "Garden#2026");
+        var pinScalar = RemoteHandshake.DerivePinScalar(id, "739412");
+        Assert(pwScalar != RemoteHandshake.DerivePinScalar(id, "Garden#2026"),
+            "Unattended password scalar is domain-separated from a PIN scalar");
+        Assert(RunUnattendedHandshake(id, pwScalar, CredentialKind.UnattendedPassword, "Garden#2026"),
+            "SPAKE2 handshake succeeds with the right unattended password");
+        Assert(!RunUnattendedHandshake(id, pwScalar, CredentialKind.UnattendedPassword, "Garden#2027"),
+            "SPAKE2 handshake fails with a wrong unattended password");
+        Assert(!RunUnattendedHandshake(id, pinScalar, CredentialKind.SessionPin, "Garden#2026"),
+            "The unattended password does not open a PIN session");
+
+        HandshakeMessageType t; byte[] body;
+        Assert(RemoteHandshake.TryDecode(RemoteHandshake.ForViewer(id, "Garden#2026").CreateViewerShare(), out t, out body) &&
+               t == HandshakeMessageType.ViewerSharePassword,
+            "Viewer marks a password handshake as ViewerSharePassword");
+
+        var cfg = UnattendedConfig.Create("482 915 307", "wss://relay.example.com", "s3cret", "Garden#2026");
+        var back = UnattendedConfig.FromJson(cfg.ToJson());
+        Assert(back != null && back.PartnerId == id && back.Scalar == pwScalar && back.RelaySecret == "s3cret" &&
+               back.RelayUrl == cfg.RelayUrl && !cfg.ToJson().Contains("Garden"),
+            "Unattended config round-trips and never contains the password itself");
+        Assert(UnattendedConfig.FromJson("{\"partnerId\":\"123\",\"relayUrl\":\"wss://x\",\"scalar\":\"ab\"}") == null &&
+               UnattendedConfig.FromJson("not json") == null,
+            "Malformed unattended configs are ignored");
+        bool threw = false;
+        try { UnattendedConfig.Create(id, "wss://relay.example.com", "", "short"); } catch (ArgumentException) { threw = true; }
+        Assert(threw, "Unattended config refuses a weak password");
+    }
+
+    /// <summary>Handshake + AuthHello. Returns "accepted", "declined", "error:Code" or a failure tag.</summary>
+    private static string RunViewerLogin(string relayUrl, string secret, string partnerId, string credential, Action<MockViewer, E2ESessionCipher> whileConnected)
+    {
+        using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+        {
+            string auth = null;
+            string r = RunViewerHandshakeAsync(v, partnerId, credential, async cipher =>
+            {
+                await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, Encoding.UTF8.GetBytes("TestViewer"))).ConfigureAwait(false);
+                // Decrypt every packet in order (the cipher checks sequence numbers) until AuthResult.
+                for (int i = 0; i < 50 && auth == null; i++)
+                {
+                    byte[] reply = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                    if (reply == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (cipher.TryDecryptPacket(reply, out type, out payload) && type == RemotePacketType.AuthResult)
+                        auth = payload.Length > 0 && payload[0] == 1 ? "accepted" : "declined";
+                }
+                if (auth == "accepted" && whileConnected != null) whileConnected(v, cipher);
+            }).GetAwaiter().GetResult();
+            return r == "ok" ? (auth ?? "no-auth-result") : r;
+        }
+    }
+
+    private static void RunLiveUnattendedTests(string relayUrl, string secret)
+    {
+        string partnerId = RemoteProtocol.GeneratePartnerId();
+        var scalar = RemoteHandshake.DeriveUnattendedScalar(partnerId, "Garden#2026");
+        var host = new ScreenHostEngine(relayUrl, partnerId, null, secret, null, Path.Combine(Path.GetTempPath(), "OneLink Test Received"), null, scalar);
+        try
+        {
+            host.StartAsync().GetAwaiter().GetResult();
+            Assert(host.HasUnattendedPassword && !host.HasSessionPin, "Unattended host starts without a PIN");
+
+            bool wasUnattended = false;
+            string r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                wasUnattended = host.IsViewerUnattended;
+            });
+            Assert(r == "accepted", "Viewer gets in with the unattended password, no consent prompt (" + r + ")");
+            Assert(wasUnattended, "Host reports the session as unattended");
+
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2027", null);
+            Assert(r == "error:WrongPin", "Wrong unattended password is rejected (" + r + ")");
+
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "error:CredentialNotAvailable", "A PIN is refused while no PIN is set (" + r + ")");
+
+            // The OneLink window adds its PIN to the same host (the relay allows one host per room).
+            int consentAsked = 0;
+            host.SetSessionPin("739412", name => { Interlocked.Increment(ref consentAsked); return Task.FromResult(true); });
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "accepted" && consentAsked == 1, "PIN works next to the password and still asks for consent (" + r + ")");
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", null);
+            Assert(r == "accepted" && consentAsked == 1, "Password still works while a PIN is set, without consent (" + r + ")");
+
+            // Stop Sharing in the window removes the PIN and ends a PIN session, but not unattended access.
+            bool pinSessionEnded = false;
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.ClearSessionPin();
+                for (int i = 0; i < 200; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.Disconnect) { pinSessionEnded = true; break; }
+                }
+            });
+            Assert(pinSessionEnded, "Removing the PIN disconnects the viewer who used it");
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "error:CredentialNotAvailable", "Removed PIN no longer works (" + r + ")");
+
+            bool unattendedSurvived = false;
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.ClearSessionPin();
+                Thread.Sleep(500);
+                unattendedSurvived = host.IsViewerConnected;
+            });
+            Assert(unattendedSurvived, "Removing the PIN keeps an unattended session connected");
+            Assert(host.IsRunning, "Unattended host keeps running");
+        }
+        catch (Exception ex)
+        {
+            Assert(false, "Live unattended tests threw: " + ex.Message);
         }
         finally
         {

@@ -16,6 +16,8 @@ namespace SecureRdpManager
                 if (mode == "--desktop-agent") return DesktopAgent.Run(args);
                 if (mode == "--install-service") return HostServiceManager.InstallElevated();
                 if (mode == "--uninstall-service") return HostServiceManager.UninstallElevated();
+                if (mode == "--unattended-setup") return HostServiceManager.UnattendedSetupElevated(args);
+                if (mode == "--unattended-off") return HostServiceManager.UnattendedOffElevated();
             }
 
             bool smokeTest = false;

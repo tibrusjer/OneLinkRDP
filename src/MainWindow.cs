@@ -22,6 +22,9 @@ namespace SecureRdpManager
         private IRemoteHost _screenHost;
         private TextBlock _elevatedStatusText;
         private Button _elevatedToggleBtn;
+        private Button _unattendedSetupBtn;
+        private Button _unattendedOffBtn;
+        private TextBlock _unattendedStatusText;
         private string _elevatedNote;
         private HostSessionBar _sessionBar;
         private ClipboardWatcher _hostClipboard;
@@ -517,6 +520,33 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             };
             elevRow.Children.Add(_elevatedStatusText);
             hStack.Children.Add(elevRow);
+
+            // Unattended access: a permanent password that works with nobody at the PC, even after a restart.
+            var unRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var unButtons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _unattendedOffBtn = UiTheme.CreateSecondaryButton("Turn off");
+            _unattendedOffBtn.Padding = new Thickness(10, 4, 10, 4);
+            _unattendedOffBtn.FontSize = 12;
+            _unattendedOffBtn.Margin = new Thickness(0, 0, 6, 0);
+            _unattendedOffBtn.Click += UnattendedOff_Click;
+            _unattendedSetupBtn = UiTheme.CreateSecondaryButton("Set up");
+            _unattendedSetupBtn.Padding = new Thickness(10, 4, 10, 4);
+            _unattendedSetupBtn.FontSize = 12;
+            _unattendedSetupBtn.Click += UnattendedSetup_Click;
+            unButtons.Children.Add(_unattendedOffBtn);
+            unButtons.Children.Add(_unattendedSetupBtn);
+            DockPanel.SetDock(unButtons, Dock.Right);
+            unRow.Children.Add(unButtons);
+            _unattendedStatusText = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            unRow.Children.Add(_unattendedStatusText);
+            hStack.Children.Add(unRow);
             RefreshElevatedHelperUi();
 
             var hostFoot = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
@@ -579,8 +609,8 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _partnerPinInput.FontFamily = new FontFamily("Consolas");
             _partnerPinInput.Padding = new Thickness(12, 10, 12, 10);
             _partnerPinInput.KeyDown += (s, e) => { if (e.Key == Key.Enter) ConnectToPartner_Click(s, e); };
-            var pinInHint = UiTheme.CreateInputWithPlaceholder(_partnerPinInput, "6-digit Session PIN");
-            var pinInWrap = UiTheme.WrapField("Session Password (PIN)", pinInHint);
+            var pinInHint = UiTheme.CreateInputWithPlaceholder(_partnerPinInput, "6-digit Session PIN, or unattended password");
+            var pinInWrap = UiTheme.WrapField("Session PIN or password", pinInHint);
             pinInWrap.Margin = new Thickness(0, 12, 0, 0);
             cStack.Children.Add(pinInWrap);
 
@@ -868,6 +898,62 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             else
                 _elevatedStatusText.Text = "Admin prompts & lock screen: on (starts with the next sharing session).";
             _elevatedToggleBtn.Content = installed ? "Turn off" : "Turn on";
+
+            if (_unattendedStatusText == null) return;
+            bool unattended = !_smokeTestMode && UnattendedConfig.Exists();
+            _unattendedStatusText.Text = unattended
+                ? "Unattended access: on. Connect from anywhere with this PC's ID and your password, even after a restart and with OneLink closed."
+                : "Unattended access: off. Set a permanent password to reach this PC when nobody is at it.";
+            _unattendedSetupBtn.Content = unattended ? "Change password" : "Set up";
+            _unattendedOffBtn.Visibility = unattended ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private async void UnattendedSetup_Click(object sender, RoutedEventArgs e)
+        {
+            await RunUnattendedChangeAsync(() =>
+                HostServiceManager.RequestUnattendedSetupAsync(_myPartnerId, GetEffectiveRelayUrl(), GetEffectiveRelaySecret()),
+                UnattendedConfig.Exists() ? "Changed the unattended access password." : "Turned on unattended access.");
+        }
+
+        private async void UnattendedOff_Click(object sender, RoutedEventArgs e)
+        {
+            var answer = MessageBox.Show(
+                "Turn off unattended access? This PC can then only be reached with the Session PIN while OneLink is open.\n\n" +
+                "Windows will ask for administrator rights.",
+                "Unattended access", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (answer != MessageBoxResult.Yes) return;
+            await RunUnattendedChangeAsync(HostServiceManager.RequestUnattendedOffAsync, "Turned off unattended access.");
+        }
+
+        /// <summary>Runs an elevated unattended-access change. The helper restarts, so hosting is restarted around it.</summary>
+        private async Task RunUnattendedChangeAsync(Func<Task<string>> change, string doneMessage)
+        {
+            _unattendedSetupBtn.IsEnabled = false;
+            _unattendedOffBtn.IsEnabled = false;
+            _elevatedToggleBtn.IsEnabled = false;
+            bool wasSharing = _screenHost != null && _screenHost.IsRunning;
+
+            StopHostAutoLoop();
+            CloseSessionBar();
+            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+
+            string error = await change();
+            if (error == null) await Task.Delay(2500); // the helper restarts its agent
+            _elevatedNote = null;
+            _unattendedSetupBtn.IsEnabled = true;
+            _unattendedOffBtn.IsEnabled = true;
+            _elevatedToggleBtn.IsEnabled = true;
+
+            if (error != null && error != "Cancelled.")
+                MessageBox.Show(error, "Unattended access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetStatus(error == null ? doneMessage : "Unattended access: " + error);
+
+            if (wasSharing)
+            {
+                await TryStartScreenHostAsync(false);
+                StartHostAutoLoop();
+            }
+            RefreshElevatedHelperUi();
         }
 
         private async void ToggleElevatedHelper_Click(object sender, RoutedEventArgs e)
@@ -883,6 +969,13 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     "  • use programs running as administrator,\n" +
                     "  • see the lock screen, unlock this PC and press Ctrl+Alt+Del.\n\n" +
                     "It does nothing when OneLink is closed or sharing is stopped. Windows will ask for administrator rights.\n\nTurn it on?",
+                    "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return;
+            }
+            else if (UnattendedConfig.Exists())
+            {
+                var answer = MessageBox.Show(
+                    "Turning off the helper also turns off unattended access, so this PC can then only be reached with the Session PIN while OneLink is open.\n\nTurn it off?",
                     "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (answer != MessageBoxResult.Yes) return;
             }
@@ -992,7 +1085,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 _screenHost = null;
                 UpdateHostPills(false, "Stopped");
                 _hostToggleBtn.Content = "Start Sharing";
-                _hostStatusHint.Text = "Remote control sharing paused.";
+                _hostStatusHint.Text = UnattendedConfig.Exists()
+                    ? "PIN sharing paused. Unattended access stays on (your password still works)."
+                    : "Remote control sharing paused.";
                 SetStatus("Stopped remote control sharing.");
                 return;
             }
@@ -1087,9 +1182,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 return;
             }
 
-            if (!RemoteProtocol.IsValidPin(pin))
+            bool isPin = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.SessionPin;
+            if (isPin ? !RemoteProtocol.IsValidPin(pin) : pin.Length < RemoteProtocol.MinUnattendedPasswordLength)
             {
-                MessageBox.Show("Enter the 6-digit Session Password (PIN) shown on the remote PC.", "PIN Required", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Enter the 6-digit Session PIN shown on the remote PC, or its unattended access password.", "PIN Required", MessageBoxButton.OK, MessageBoxImage.Information);
                 _partnerPinInput.Focus();
                 return;
             }

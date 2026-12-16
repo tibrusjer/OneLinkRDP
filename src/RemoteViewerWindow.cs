@@ -619,12 +619,21 @@ namespace SecureRdpManager
                 HandshakeErrorCode code;
                 int retry;
                 RemoteHandshake.TryDecodeError(body, out code, out retry);
+                bool usedPassword = _handshake != null && _handshake.Kind == CredentialKind.UnattendedPassword;
                 if (code == HandshakeErrorCode.WrongPin)
-                    throw new IOException(retry > 0
-                        ? "Wrong Session PIN. Too many wrong attempts: try again in " + FormatWait(retry) + "."
-                        : "Wrong Session PIN — check the PIN shown on the partner PC.");
+                    throw new IOException(usedPassword
+                        ? (retry > 0
+                            ? "Wrong unattended password. Too many wrong attempts: try again in " + FormatWait(retry) + "."
+                            : "Wrong unattended password for this PC.")
+                        : (retry > 0
+                            ? "Wrong Session PIN. Too many wrong attempts: try again in " + FormatWait(retry) + "."
+                            : "Wrong Session PIN — check the PIN shown on the partner PC."));
                 if (code == HandshakeErrorCode.LockedOut)
-                    throw new IOException("Too many wrong PIN attempts. Try again in " + FormatWait(retry) + ".");
+                    throw new IOException("Too many wrong " + (usedPassword ? "passwords" : "PIN attempts") + ". Try again in " + FormatWait(retry) + ".");
+                if (code == HandshakeErrorCode.CredentialNotAvailable)
+                    throw new IOException(usedPassword
+                        ? "Unattended access isn't turned on for that PC. Use the Session PIN shown on it instead."
+                        : "That PC is only reachable with its unattended password right now (OneLink isn't sharing a PIN there).");
                 throw new IOException("The partner PC rejected the connection. Make sure both PCs run the latest OneLink version.");
             }
 
