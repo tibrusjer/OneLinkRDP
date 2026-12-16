@@ -12,7 +12,9 @@ Both PCs connect outbound to a small relay server, so it works on Windows Home a
 
 ## Security
 
-- **End-to-end encrypted:** screen frames, mouse and keyboard events are encrypted with AES-256 and authenticated with HMAC-SHA256, using a key derived from the Partner ID and PIN. The relay only forwards opaque bytes and never sees the PIN.
+- **End-to-end encrypted:** the two PCs agree on fresh session keys with a SPAKE2 key exchange that is authenticated by the PIN, then encrypt screen frames, mouse and keyboard events, clipboard and files with AES-256 and HMAC-SHA256. The relay only forwards opaque bytes, never sees the PIN, and can't brute-force it from recorded traffic.
+- **Replay-proof:** every packet carries an authenticated counter, so a captured click or keystroke can't be replayed.
+- **Wrong-PIN lockouts:** after 5 wrong PINs the host locks new attempts for 30 seconds, doubling up to 30 minutes, and the relay adds its own per-ID and per-IP lockouts.
 - **The relay never sees your Partner ID:** the relay room name is a one-way hash of it.
 - **Wrong PIN, no session:** packets that don't decrypt and verify are rejected.
 - **Consent prompt** on the shared PC by default.

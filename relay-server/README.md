@@ -3,7 +3,7 @@
 A tiny, zero-dependency Node.js WebSocket relay that connects two **OneLink RDP** apps over the internet for Partner ID + PIN remote control, with zero extra software or router setup on either PC.
 
 ## Security Model
-- **Zero credentials handled:** The relay only forwards opaque binary packets that the two apps encrypt end to end (AES-256 + HMAC-SHA256, keyed by the Partner ID and PIN). It never sees the PIN.
+- **Zero credentials handled:** The relay only forwards opaque binary packets that the two apps encrypt end to end (AES-256 + HMAC-SHA256 with session keys from a PIN-authenticated SPAKE2 exchange). It never sees the PIN.
 - **Hashed room names:** Rooms are named by a one-way hash of the Partner ID, so the relay never sees the ID itself.
 - **Optional `RELAY_SECRET`:** Set `RELAY_SECRET=<long-random-string>` in `docker-compose.yml` and enter the same secret in OneLink RDP -> **Updates & Setup Guide** -> **Self-Hosted Internet Relay**.
 - **TLS/WSS enforced:** `OneLinkRDP.exe` strictly requires `wss://` for all remote relays.

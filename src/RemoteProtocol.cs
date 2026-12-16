@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using System.Security.Cryptography;
@@ -14,13 +15,75 @@ namespace SecureRdpManager
         ScreenFrame = 3,    // Host -> Viewer: int32 screenW, int32 screenH, JPEG bytes
         MouseEvent = 4,     // Viewer -> Host: byte action, ushort normX (0..65535), ushort normY, int32 wheelDelta
         KeyEvent = 5,       // Viewer -> Host: byte isUp (0=down,1=up), ushort vkCode
-        ControlCommand = 6, // Viewer -> Host: byte cmd (1=RequestFrame, 2=QualitySmooth, 3=QualityBalanced, 4=QualityHD, 5=WinKey)
+        ControlCommand = 6, // Viewer -> Host: byte cmd (see RemoteControlCommand)
         Disconnect = 7,     // Either side: clean session end
         ClipboardText = 8,  // Either side: UTF-8 text copied on that PC (shared clipboard)
         FileOffer = 9,      // Either side: uint32 id, int64 size, UTF-8 file name (see TransferCodec)
         FileChunk = 10,     // Either side: uint32 id, int64 offset, data (<= 64 KB)
         FileComplete = 11,  // Either side: uint32 id, 32-byte SHA-256 of the whole file
-        FileCancel = 12     // Either side: uint32 id, byte direction, UTF-8 reason
+        FileCancel = 12,    // Either side: uint32 id, byte direction, UTF-8 reason
+        ScreenUpdate = 13,  // Host -> Viewer: changed regions only (see ScreenUpdate / PacketCodec.EncodeScreenUpdate)
+        MonitorList = 14    // Host -> Viewer: monitors the host can share + which one is active
+    }
+
+    /// <summary>First byte of a ControlCommand payload.</summary>
+    public static class RemoteControlCommand
+    {
+        public const byte RequestKeyframe = 1;
+        public const byte QualitySmooth = 2;
+        public const byte QualityBalanced = 3;
+        public const byte QualityHD = 4;
+        public const byte WinKey = 5;
+        /// <summary>Viewer understands ScreenUpdate/MonitorList. Hosts keep sending legacy ScreenFrame until they see this.</summary>
+        public const byte EnableRegionUpdates = 0x10;
+        /// <summary>[0x11, monitorIndex] switches the shared monitor.</summary>
+        public const byte SelectMonitor = 0x11;
+    }
+
+    /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>
+    public sealed class ScreenRegion
+    {
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+        public byte[] Jpeg;
+    }
+
+    /// <summary>
+    /// Incremental screen update: only the rectangles that changed since the previous update.
+    /// A keyframe tells the viewer to (re)create its canvas at CanvasWidth x CanvasHeight; its regions
+    /// together cover the whole canvas. Large keyframes may be split across several packets, in which
+    /// case only the first one carries IsKeyframe.
+    /// </summary>
+    public sealed class ScreenUpdate
+    {
+        public byte MonitorIndex;
+        public bool IsKeyframe;
+        public bool CursorVisible;
+        public int SourceWidth;   // native monitor pixels
+        public int SourceHeight;
+        public int CanvasWidth;   // encoded (possibly downscaled) pixels
+        public int CanvasHeight;
+        public ushort CursorX;    // 0..65535 across the monitor
+        public ushort CursorY;
+        public List<ScreenRegion> Regions = new List<ScreenRegion>();
+    }
+
+    public sealed class MonitorDescriptor
+    {
+        public int Index;
+        public int Left;
+        public int Top;
+        public int Width;
+        public int Height;
+        public bool IsPrimary;
+        public string Name;
+
+        public override string ToString()
+        {
+            return "Monitor " + (Index + 1) + (IsPrimary ? " (main)" : "") + " — " + Width + "x" + Height;
+        }
     }
 
     public enum RemoteMouseAction : byte
@@ -637,6 +700,176 @@ namespace SecureRdpManager
             isKeyUp = payload[0] != 0;
             vkCode = (ushort)(payload[1] | (payload[2] << 8));
             return true;
+        }
+
+        public const byte ScreenUpdateVersion = 1;
+        public const int MaxCanvasDimension = 16384;
+        public const int MaxRegionsPerUpdate = 4096;
+        private const int ScreenUpdateHeaderSize = 25;
+        private const int ScreenRegionHeaderSize = 12;
+
+        public static int MeasureScreenRegion(ScreenRegion r)
+        {
+            return ScreenRegionHeaderSize + (r.Jpeg == null ? 0 : r.Jpeg.Length);
+        }
+
+        public static byte[] EncodeScreenUpdate(ScreenUpdate u)
+        {
+            if (u == null) throw new ArgumentNullException("u");
+            int count = u.Regions == null ? 0 : u.Regions.Count;
+            if (count > MaxRegionsPerUpdate) throw new ArgumentException("Too many regions in one update.");
+
+            int size = ScreenUpdateHeaderSize;
+            for (int i = 0; i < count; i++) size += MeasureScreenRegion(u.Regions[i]);
+
+            byte[] buf = new byte[size];
+            buf[0] = ScreenUpdateVersion;
+            buf[1] = u.MonitorIndex;
+            buf[2] = (byte)((u.IsKeyframe ? 1 : 0) | (u.CursorVisible ? 2 : 0));
+            WriteInt32(buf, 3, u.SourceWidth);
+            WriteInt32(buf, 7, u.SourceHeight);
+            WriteInt32(buf, 11, u.CanvasWidth);
+            WriteInt32(buf, 15, u.CanvasHeight);
+            WriteUInt16(buf, 19, u.CursorX);
+            WriteUInt16(buf, 21, u.CursorY);
+            WriteUInt16(buf, 23, (ushort)count);
+
+            int off = ScreenUpdateHeaderSize;
+            for (int i = 0; i < count; i++)
+            {
+                ScreenRegion r = u.Regions[i];
+                byte[] jpg = r.Jpeg ?? new byte[0];
+                WriteUInt16(buf, off, (ushort)r.X);
+                WriteUInt16(buf, off + 2, (ushort)r.Y);
+                WriteUInt16(buf, off + 4, (ushort)r.Width);
+                WriteUInt16(buf, off + 6, (ushort)r.Height);
+                WriteInt32(buf, off + 8, jpg.Length);
+                Buffer.BlockCopy(jpg, 0, buf, off + ScreenRegionHeaderSize, jpg.Length);
+                off += ScreenRegionHeaderSize + jpg.Length;
+            }
+            return buf;
+        }
+
+        /// <summary>Strictly validates a ScreenUpdate payload: every region must lie inside the canvas and every length inside the payload.</summary>
+        public static bool TryDecodeScreenUpdate(byte[] payload, out ScreenUpdate update)
+        {
+            update = null;
+            if (payload == null || payload.Length < ScreenUpdateHeaderSize) return false;
+            if (payload[0] != ScreenUpdateVersion) return false;
+
+            var u = new ScreenUpdate();
+            u.MonitorIndex = payload[1];
+            u.IsKeyframe = (payload[2] & 1) != 0;
+            u.CursorVisible = (payload[2] & 2) != 0;
+            u.SourceWidth = ReadInt32(payload, 3);
+            u.SourceHeight = ReadInt32(payload, 7);
+            u.CanvasWidth = ReadInt32(payload, 11);
+            u.CanvasHeight = ReadInt32(payload, 15);
+            u.CursorX = ReadUInt16(payload, 19);
+            u.CursorY = ReadUInt16(payload, 21);
+            int count = ReadUInt16(payload, 23);
+
+            if (u.SourceWidth <= 0 || u.SourceHeight <= 0 || u.SourceWidth > MaxCanvasDimension || u.SourceHeight > MaxCanvasDimension) return false;
+            if (u.CanvasWidth <= 0 || u.CanvasHeight <= 0 || u.CanvasWidth > MaxCanvasDimension || u.CanvasHeight > MaxCanvasDimension) return false;
+            if (count > MaxRegionsPerUpdate) return false;
+
+            int off = ScreenUpdateHeaderSize;
+            for (int i = 0; i < count; i++)
+            {
+                if (payload.Length - off < ScreenRegionHeaderSize) return false;
+                var r = new ScreenRegion();
+                r.X = ReadUInt16(payload, off);
+                r.Y = ReadUInt16(payload, off + 2);
+                r.Width = ReadUInt16(payload, off + 4);
+                r.Height = ReadUInt16(payload, off + 6);
+                int len = ReadInt32(payload, off + 8);
+                off += ScreenRegionHeaderSize;
+
+                if (r.Width <= 0 || r.Height <= 0) return false;
+                if (r.X + r.Width > u.CanvasWidth || r.Y + r.Height > u.CanvasHeight) return false;
+                if (len <= 2 || len > payload.Length - off) return false;
+
+                r.Jpeg = new byte[len];
+                Buffer.BlockCopy(payload, off, r.Jpeg, 0, len);
+                off += len;
+                u.Regions.Add(r);
+            }
+            if (off != payload.Length) return false;
+
+            update = u;
+            return true;
+        }
+
+        public static byte[] EncodeMonitorList(IList<MonitorDescriptor> monitors, int activeIndex)
+        {
+            int count = monitors == null ? 0 : Math.Min(monitors.Count, 32);
+            using (var ms = new MemoryStream())
+            {
+                ms.WriteByte((byte)count);
+                ms.WriteByte((byte)Math.Max(0, Math.Min(255, activeIndex)));
+                byte[] tmp = new byte[16];
+                for (int i = 0; i < count; i++)
+                {
+                    MonitorDescriptor m = monitors[i];
+                    WriteInt32(tmp, 0, m.Left);
+                    WriteInt32(tmp, 4, m.Top);
+                    WriteInt32(tmp, 8, m.Width);
+                    WriteInt32(tmp, 12, m.Height);
+                    ms.Write(tmp, 0, 16);
+                    ms.WriteByte((byte)(m.IsPrimary ? 1 : 0));
+                    byte[] name = Encoding.UTF8.GetBytes(m.Name ?? "");
+                    int nameLen = Math.Min(name.Length, 64);
+                    ms.WriteByte((byte)nameLen);
+                    ms.Write(name, 0, nameLen);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static bool TryDecodeMonitorList(byte[] payload, out List<MonitorDescriptor> monitors, out int activeIndex)
+        {
+            monitors = null;
+            activeIndex = 0;
+            if (payload == null || payload.Length < 2) return false;
+            int count = payload[0];
+            activeIndex = payload[1];
+            if (count > 32) return false;
+
+            var list = new List<MonitorDescriptor>(count);
+            int off = 2;
+            for (int i = 0; i < count; i++)
+            {
+                if (payload.Length - off < 18) return false;
+                var m = new MonitorDescriptor();
+                m.Index = i;
+                m.Left = ReadInt32(payload, off);
+                m.Top = ReadInt32(payload, off + 4);
+                m.Width = ReadInt32(payload, off + 8);
+                m.Height = ReadInt32(payload, off + 12);
+                m.IsPrimary = payload[off + 16] != 0;
+                int nameLen = payload[off + 17];
+                off += 18;
+                if (nameLen > 64 || payload.Length - off < nameLen) return false;
+                m.Name = Encoding.UTF8.GetString(payload, off, nameLen);
+                off += nameLen;
+                if (m.Width <= 0 || m.Height <= 0) return false;
+                list.Add(m);
+            }
+            if (off != payload.Length || (count > 0 && activeIndex >= count)) return false;
+
+            monitors = list;
+            return true;
+        }
+
+        private static void WriteUInt16(byte[] b, int off, ushort v)
+        {
+            b[off] = (byte)(v & 0xFF);
+            b[off + 1] = (byte)((v >> 8) & 0xFF);
+        }
+
+        private static ushort ReadUInt16(byte[] b, int off)
+        {
+            return (ushort)(b[off] | (b[off + 1] << 8));
         }
 
         private static void WriteInt32(byte[] b, int off, int v)
