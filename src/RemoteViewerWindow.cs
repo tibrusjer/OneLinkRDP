@@ -12,6 +12,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace SecureRdpManager
 {
@@ -63,6 +64,12 @@ namespace SecureRdpManager
         private int _unreadChats;
         private Border _transferBar;
         private TextBlock _transferText;
+        private volatile SessionRecordingWriter _recorder;
+        private DispatcherTimer _recTimer;
+        private TextBlock _recIndicator;
+        private MenuItem _recItem;
+        private string _remoteName;
+        private string _lastRecordingPath;
 
         private volatile bool _authenticated;
         private readonly FileTransferManager _transfers;
@@ -210,6 +217,13 @@ namespace SecureRdpManager
             winKeyItem.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
             moreMenu.Items.Add(winKeyItem);
 
+            _recItem = new MenuItem { Header = "Record this session", IsCheckable = true };
+            _recItem.Click += (s, e) => { if (_recItem.IsChecked) StartRecording(); else StopRecording(null); };
+            moreMenu.Items.Add(_recItem);
+            var playItem = new MenuItem { Header = "Open a recording..." };
+            playItem.Click += (s, e) => MainWindow.PickAndPlayRecording(this);
+            moreMenu.Items.Add(playItem);
+
             moreMenu.Items.Add(new Separator());
 
             var privacyItem = new MenuItem
@@ -283,6 +297,17 @@ namespace SecureRdpManager
                 Margin = new Thickness(10, 0, 0, 0)
             };
             leftInfo.Children.Add(_statsText);
+            _recIndicator = new TextBlock
+            {
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiTheme.AccentRedText,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+                Visibility = Visibility.Collapsed,
+                ToolTip = "This session is being recorded on this PC. More \u25BE \u2192 Stop recording."
+            };
+            leftInfo.Children.Add(_recIndicator);
             dock.Children.Add(leftInfo);
             bar.Child = dock;
             Grid.SetRow(bar, 0);
@@ -396,7 +421,13 @@ namespace SecureRdpManager
             };
             _transferText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted };
             _transferBar.Child = _transferText;
-            _transferBar.MouseLeftButtonUp += (s, e) => MainWindow.OpenFolder(_transfers.ReceiveFolder);
+            _transferBar.MouseLeftButtonUp += (s, e) =>
+            {
+                if (_lastRecordingPath != null && _transferText.Text.StartsWith("Recording", StringComparison.Ordinal))
+                    MainWindow.OpenFolder(Path.GetDirectoryName(_lastRecordingPath));
+                else
+                    MainWindow.OpenFolder(_transfers.ReceiveFolder);
+            };
             Grid.SetRow(_transferBar, 2);
             root.Children.Add(_transferBar);
 
@@ -631,6 +662,18 @@ namespace SecureRdpManager
                             throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
                         }
 
+                        SessionRecordingWriter recorder = _recorder;
+                        if (recorder != null && SessionRecordingWriter.IsRecordedType(type))
+                        {
+                            try { recorder.Write(type, payload); }
+                            catch (Exception recEx)
+                            {
+                                string why = recEx.Message;
+                                var recOp = Dispatcher.BeginInvoke(new Action(() => StopRecording("Recording stopped: " + why)));
+                                if (recOp == null) continue;
+                            }
+                        }
+
                         if (type == RemotePacketType.AuthResult)
                         {
                             bool ok = payload.Length > 0 && payload[0] == 1;
@@ -638,6 +681,7 @@ namespace SecureRdpManager
                             if (!ok)
                                 throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
                             _authenticated = true;
+                            _remoteName = msg;
                             _restartRequested = false; // back after a restart (or a normal first login)
 
                             await Dispatcher.InvokeAsync(() =>
@@ -1315,8 +1359,71 @@ namespace SecureRdpManager
             }
         }
 
+        // ---- SESSION RECORDING ----
+        private void StartRecording()
+        {
+            if (_recorder != null) return;
+            if (!_authenticated)
+            {
+                _recItem.IsChecked = false;
+                MessageBox.Show(this, "Wait until the session is live before recording.", "Record session", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            try
+            {
+                string path = SessionRecordingWriter.NewFilePath(SessionRecordingWriter.DefaultFolder(), _partnerId, DateTime.Now);
+                _recorder = new SessionRecordingWriter(path, _partnerId, _remoteName, DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                _recItem.IsChecked = false;
+                MessageBox.Show(this, "Could not start recording:\n\n" + ex.Message, "Record session", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            _recItem.IsChecked = true;
+            // A recording starts with a full picture; the host also gets told so it can show the person there.
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStarted });
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+            int seconds = 0;
+            _recTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _recTimer.Tick += (s, e) =>
+            {
+                SessionRecordingWriter rec = _recorder;
+                if (rec == null) return;
+                seconds++;
+                // A full picture every 30 s keeps seeking in the player quick.
+                if (seconds % 30 == 0)
+                    SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+                _recIndicator.Text = "\u25CF REC " + RecordingPlayerWindow.FormatTime(rec.Duration.TotalMilliseconds) +
+                                     "  " + (rec.BytesWritten / (1024.0 * 1024.0)).ToString("0.0") + " MB";
+            };
+            _recTimer.Start();
+            _recIndicator.Text = "\u25CF REC 0:00";
+            _recIndicator.Visibility = Visibility.Visible;
+        }
+
+        private void StopRecording(string reason)
+        {
+            SessionRecordingWriter rec = _recorder;
+            _recorder = null;
+            if (_recTimer != null) { _recTimer.Stop(); _recTimer = null; }
+            if (_recItem != null) _recItem.IsChecked = false;
+            if (_recIndicator != null) _recIndicator.Visibility = Visibility.Collapsed;
+            if (rec == null) return;
+            rec.Dispose();
+            if (!_windowClosed && _authenticated)
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStopped });
+            _lastRecordingPath = rec.FilePath;
+            if (!_windowClosed)
+            {
+                _transferText.Text = (reason ?? "Recording saved") + ": " + Path.GetFileName(rec.FilePath) + " (Videos\\OneLink Recordings)";
+                _transferBar.Visibility = Visibility.Visible;
+            }
+        }
+
         private void CleanupSession()
         {
+            StopRecording(null);
             _windowClosed = true;
             _authenticated = false;
             _transfers.CancelAll("Viewer closed.");

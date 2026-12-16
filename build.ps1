@@ -42,6 +42,8 @@ $sources = @(
     (Join-Path $srcDir "ConnectionLog.cs"),
     (Join-Path $srcDir "Totp.cs"),
     (Join-Path $srcDir "WakeOnLan.cs"),
+    (Join-Path $srcDir "SessionRecording.cs"),
+    (Join-Path $srcDir "RecordingPlayerWindow.cs"),
     (Join-Path $srcDir "UnattendedSetupWindow.cs"),
     (Join-Path $srcDir "HostService.cs"),
     (Join-Path $srcDir "HostSessionBar.cs"),

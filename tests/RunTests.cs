@@ -343,6 +343,7 @@ public static class TestRunner
         RunRemoteSecurityTests();
         RunUnattendedTests();
         RunAddressBookTests();
+        RunRecordingTests();
 
         byte[] mBytes = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, 32768, 16384, -120);
         RemoteMouseAction mAct; ushort mx, my; int mw;
@@ -1065,6 +1066,74 @@ public static class TestRunner
         finally { try { File.Delete(path); } catch { } }
     }
 
+    private static byte[] PrefixBytes(byte[] b, int n) { byte[] r = new byte[n]; Buffer.BlockCopy(b, 0, r, 0, n); return r; }
+
+    private static byte[] TestUpdate(bool key, int w, int h, byte fill)
+    {
+        var u = new ScreenUpdate { IsKeyframe = key, SourceWidth = w, SourceHeight = h, CanvasWidth = w, CanvasHeight = h, CursorVisible = true, CursorX = 100, CursorY = 200 };
+        u.Regions.Add(new ScreenRegion { X = 0, Y = 0, Width = 8, Height = 8, Jpeg = new byte[] { 0xFF, 0xD8, fill, 0xFF, 0xD9 } });
+        return PacketCodec.EncodeScreenUpdate(u);
+    }
+
+    // Session recording (.onelinkrec)
+    private static void RunRecordingTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "onelink-rec-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string p1 = SessionRecordingWriter.NewFilePath(dir, "482915307", new DateTime(2026, 12, 16, 14, 5, 33));
+            Assert(Path.GetFileName(p1) == "482 915 307 2026-12-16 14.05.33.onelinkrec", "Recording file name has the Partner ID and time (" + Path.GetFileName(p1) + ")");
+            byte[] k1 = TestUpdate(true, 1280, 720, 1);
+            byte[] d1 = TestUpdate(false, 1280, 720, 2);
+            byte[] k2 = TestUpdate(true, 1280, 720, 3);
+            using (var w = new SessionRecordingWriter(p1, "482915307", "OFFICE-PC", new DateTime(2026, 12, 16, 13, 5, 33, DateTimeKind.Utc)))
+            {
+                Assert(!w.Write(RemotePacketType.ScreenUpdate, d1, 0) && !w.HasPicture, "Recording skips changes until the first full picture");
+                Assert(!w.Write(RemotePacketType.ChatMessage, ChatCodec.Encode("hi"), 5), "Recording keeps only screen packets");
+                Assert(w.Write(RemotePacketType.ScreenUpdate, k1, 100) && w.HasPicture, "Recording starts at a full picture");
+                w.Write(RemotePacketType.ScreenUpdate, d1, 200);
+                w.Write(RemotePacketType.ScreenUpdate, d1, 150); // clock never goes backwards
+                w.Write(RemotePacketType.ScreenUpdate, k2, 30000);
+                w.Write(RemotePacketType.ScreenFrame, PacketCodec.EncodeScreenFrame(800, 600, new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 }), 31000);
+            }
+            Assert(SessionRecordingWriter.NewFilePath(dir, "482915307", new DateTime(2026, 12, 16, 14, 5, 33)).EndsWith("(2).onelinkrec", StringComparison.Ordinal),
+                "A second recording in the same second gets its own name");
+            using (var r = SessionRecordingReader.Open(p1))
+            {
+                Assert(r.PartnerId == "482915307" && r.RemoteName == "OFFICE-PC" && r.StartedUtc == new DateTime(2026, 12, 16, 13, 5, 33, DateTimeKind.Utc),
+                    "Recording keeps who and when");
+                Assert(r.Entries.Count == 5 && r.DurationMs == 31000 && r.Entries[2].Milliseconds == 200,
+                    "Recording lists every screen packet with its time (" + r.Entries.Count + ")");
+                Assert(r.Entries[0].IsKeyframe && !r.Entries[1].IsKeyframe && r.Entries[3].IsKeyframe && r.Entries[4].IsKeyframe,
+                    "Recording marks full pictures");
+                Assert(Convert.ToBase64String(r.ReadPayload(r.Entries[1])) == Convert.ToBase64String(d1) &&
+                       Convert.ToBase64String(r.ReadPayload(r.Entries[3])) == Convert.ToBase64String(k2),
+                    "Recorded packets read back byte for byte");
+                Assert(r.KeyframeIndexAtOrBefore(0) == 0 && r.KeyframeIndexAtOrBefore(29999) == 0 &&
+                       r.KeyframeIndexAtOrBefore(30500) == 3 && r.KeyframeIndexAtOrBefore(99999) == 4,
+                    "Seeking starts from the last full picture");
+            }
+
+            // A file cut short mid-record still plays up to the last whole record
+            byte[] all = File.ReadAllBytes(p1);
+            string p2 = Path.Combine(dir, "cut.onelinkrec");
+            File.WriteAllBytes(p2, PrefixBytes(all, all.Length - 3));
+            using (var r = SessionRecordingReader.Open(p2))
+                Assert(r.Entries.Count == 4 && r.DurationMs == 30000, "A recording cut short plays up to its last whole packet");
+
+            string p3 = Path.Combine(dir, "bogus.onelinkrec");
+            File.WriteAllText(p3, "not a recording at all");
+            bool refused = false;
+            try { SessionRecordingReader.Open(p3).Dispose(); } catch (InvalidDataException) { refused = true; }
+            Assert(refused, "Files that aren't recordings are refused");
+        }
+        catch (Exception ex)
+        {
+            Assert(false, "Recording tests threw: " + ex.Message);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
     // 17. Unattended access: permanent password next to the session PIN
     private static bool RunUnattendedHandshake(string partnerId, System.Numerics.BigInteger hostScalar, CredentialKind hostKind, string viewerCredential)
     {
@@ -1387,6 +1456,20 @@ public static class TestRunner
             askPrivacy("Garden#2026");
             Assert(privacyAsked == true, "An unattended session's privacy request reaches the OneLink window");
             host.PrivacyModeRequested -= onPrivacy;
+
+            // The person at the host is told when the viewer records
+            var recEvents = new List<bool>();
+            Action<bool> onRec = on => { lock (recEvents) recEvents.Add(on); };
+            host.ViewerRecordingChanged += onRec;
+            RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStarted })).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStopped })).GetAwaiter().GetResult();
+                for (int i = 0; i < 100; i++) { lock (recEvents) if (recEvents.Count >= 2) break; Thread.Sleep(20); }
+            });
+            host.ViewerRecordingChanged -= onRec;
+            lock (recEvents)
+                Assert(recEvents.Count == 2 && recEvents[0] && !recEvents[1], "Host hears when the viewer starts and stops recording");
 
             // Optional authenticator code (TOTP) after the unattended password
             byte[] totp = Totp.NewSecret();

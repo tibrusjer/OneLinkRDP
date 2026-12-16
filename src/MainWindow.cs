@@ -668,14 +668,24 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             cStack.Children.Add(_rememberPasswordCheck);
 
             // Address book: favorites and recent partner PCs
-            cStack.Children.Add(new TextBlock
+            var abHeader = new DockPanel { Margin = new Thickness(2, 14, 0, 4) };
+            var recordingsBtn = UiTheme.CreateGhostButton("Recordings");
+            recordingsBtn.FontSize = 11.5;
+            recordingsBtn.Padding = new Thickness(8, 2, 8, 2);
+            recordingsBtn.ToolTip = "Play a session you recorded (More \u25BE \u2192 Record this session in the viewer)";
+            recordingsBtn.Click += (s, e) => PickAndPlayRecording(this);
+            DockPanel.SetDock(recordingsBtn, Dock.Right);
+            abHeader.Children.Add(recordingsBtn);
+            abHeader.Children.Add(new TextBlock
             {
                 Text = "Recent & favorites",
                 FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
                 Foreground = UiTheme.TextMuted,
-                Margin = new Thickness(2, 18, 0, 6)
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 2)
             });
+            cStack.Children.Add(abHeader);
             _addressBookEmptyText = new TextBlock
             {
                 Text = "Computers you connect to show up here. Star the ones you use often.",
@@ -898,6 +908,15 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 var op = Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_hostClipboard != null) _hostClipboard.SetFromRemote(text);
+                }));
+                if (op == null) return;
+            };
+            active.ViewerRecordingChanged += on =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_sessionBar != null) _sessionBar.SetRecording(on);
+                    SetStatus(on ? "The partner is recording this session." : "The partner stopped recording this session.");
                 }));
                 if (op == null) return;
             };
@@ -1173,6 +1192,19 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     break;
                 }
             }
+        }
+
+        /// <summary>Lets the user pick a .onelinkrec file (starting in Videos\OneLink Recordings) and plays it.</summary>
+        internal static void PickAndPlayRecording(Window owner)
+        {
+            string folder = SessionRecordingWriter.DefaultFolder();
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Open a OneLink recording",
+                Filter = "OneLink recordings (*.onelinkrec)|*.onelinkrec|All files (*.*)|*.*",
+                InitialDirectory = System.IO.Directory.Exists(folder) ? folder : Environment.GetFolderPath(Environment.SpecialFolder.MyVideos)
+            };
+            if (dlg.ShowDialog(owner) == true) RecordingPlayerWindow.TryOpen(owner, dlg.FileName);
         }
 
         internal static void OpenFolder(string folder)

@@ -88,6 +88,9 @@ namespace SecureRdpManager
         /// <summary>Privacy mode: black out the remote PC's own screen and ignore its local mouse/keyboard (unattended sessions only).</summary>
         public const byte PrivacyOn = 0x21;
         public const byte PrivacyOff = 0x22;
+        /// <summary>The viewer started / stopped recording the session (on the viewer's PC). The host shows it.</summary>
+        public const byte RecordingStarted = 0x23;
+        public const byte RecordingStopped = 0x24;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>

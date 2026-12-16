@@ -133,6 +133,28 @@ namespace SecureRdpManager
         }
 
         /// <summary>Shows a one-line file transfer status under the buttons (null hides it).</summary>
+        /// <summary>Shows or hides "Being recorded by the partner" under the buttons.</summary>
+        public void SetRecording(bool on)
+        {
+            if (_recordingText == null)
+            {
+                _recordingText = new TextBlock
+                {
+                    Text = "\u25CF  The partner is recording this session",
+                    Foreground = UiTheme.AccentRedText,
+                    FontFamily = new FontFamily("Segoe UI"),
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(0, 4, 0, 0)
+                };
+                var stack = _transferText.Parent as Panel;
+                if (stack != null) stack.Children.Add(_recordingText);
+            }
+            _recordingText.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private TextBlock _recordingText;
+
         public void SetTransferStatus(string text)
         {
             _transferText.Text = text ?? "";

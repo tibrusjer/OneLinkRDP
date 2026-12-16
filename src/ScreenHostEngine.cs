@@ -49,6 +49,8 @@ namespace SecureRdpManager
         void SetInputPaused(bool paused);
         /// <summary>The viewer asked for privacy mode on (true) or off. Only raised for unattended sessions.</summary>
         event Action<bool> PrivacyModeRequested;
+        /// <summary>The viewer started (true) or stopped recording the session on their PC.</summary>
+        event Action<bool> ViewerRecordingChanged;
         /// <summary>Shows a one-line notice in the viewer.</summary>
         void SendNotice(string text);
     }
@@ -417,6 +419,7 @@ namespace SecureRdpManager
         public event Action<FileTransferProgress> TransferProgress;
         public event Action<string> ChatReceived;
         public event Action<bool> PrivacyModeRequested;
+        public event Action<bool> ViewerRecordingChanged;
         /// <summary>A viewer used a wrong PIN or password. Raised on a background thread.</summary>
         public event Action<CredentialKind> WrongCredential;
 
@@ -875,6 +878,13 @@ namespace SecureRdpManager
                                 RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.RecordingStarted || cmd == RemoteControlCommand.RecordingStopped)
+                        {
+                            bool on = cmd == RemoteControlCommand.RecordingStarted;
+                            RaiseStatus(on ? "The partner started recording this session." : "The partner stopped recording this session.");
+                            var rec = ViewerRecordingChanged;
+                            if (rec != null) { try { rec(on); } catch { } }
                         }
                         else if (cmd == RemoteControlCommand.PrivacyOn || cmd == RemoteControlCommand.PrivacyOff)
                         {

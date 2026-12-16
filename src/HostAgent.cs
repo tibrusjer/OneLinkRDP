@@ -668,6 +668,13 @@ namespace SecureRdpManager
             engine.TransferProgress += progress;
             engine.ChatReceived += chat;
             engine.PrivacyModeRequested += privacy;
+            Action<bool> recording = on =>
+            {
+                var s = AgentProtocol.Msg("recording");
+                s["on"] = on;
+                Send(s);
+            };
+            engine.ViewerRecordingChanged += recording;
             return () =>
             {
                 engine.StatusChanged -= status;
@@ -677,6 +684,7 @@ namespace SecureRdpManager
                 engine.TransferProgress -= progress;
                 engine.ChatReceived -= chat;
                 engine.PrivacyModeRequested -= privacy;
+                engine.ViewerRecordingChanged -= recording;
             };
         }
 
@@ -767,6 +775,7 @@ namespace SecureRdpManager
         public event Action<FileTransferProgress> TransferProgress;
         public event Action<string> ChatReceived;
         public event Action<bool> PrivacyModeRequested;
+        public event Action<bool> ViewerRecordingChanged;
 
         public bool IsRunning { get { return _running && !_disposed; } }
         public bool IsViewerConnected { get { return _viewerConnected; } }
@@ -993,6 +1002,12 @@ namespace SecureRdpManager
                     string text = AgentProtocol.Str(m, "text");
                     var h = ClipboardTextReceived;
                     if (h != null && !string.IsNullOrEmpty(text)) h(text);
+                    break;
+                }
+                case "recording":
+                {
+                    var h = ViewerRecordingChanged;
+                    if (h != null) h(AgentProtocol.Bool(m, "on"));
                     break;
                 }
                 case "privacy":
