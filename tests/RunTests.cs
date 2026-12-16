@@ -1053,6 +1053,8 @@ public static class TestRunner
             if (Environment.OSVersion.Platform == PlatformID.Win32NT && H264Encoder.IsAvailable())
             {
                 uint capsSeen = 0;
+                string exitReason = "timeout";
+                var typeLog = new StringBuilder();
                 int videoFrames = 0, decodedFrames = 0, keyframes = 0;
                 string videoNote = "";
                 using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
@@ -1073,7 +1075,9 @@ public static class TestRunner
                             while (sw.ElapsedMilliseconds < 8000)
                             {
                                 byte[] m = await v.ReceiveBinaryAsync(5000).ConfigureAwait(false);
-                                if (m == null || !cipher.TryDecryptPacket(m, out type, out payload)) break;
+                                if (m == null) { exitReason = "no packet (" + string.Join("|", v.Texts.ToArray()) + ")"; break; }
+                                if (!cipher.TryDecryptPacket(m, out type, out payload)) { exitReason = "decrypt failed (" + m.Length + " bytes)"; break; }
+                                typeLog.Append((int)type).Append(' ');
                                 if (type == RemotePacketType.HostCapabilities)
                                 {
                                     uint c;
@@ -1100,6 +1104,8 @@ public static class TestRunner
                         }
                         finally { if (dec != null) dec.Dispose(); }
                     }).GetAwaiter().GetResult();
+                    string tl = typeLog.ToString();
+                    Console.WriteLine("  Game mode live diag: handshake=" + r + ", exit=" + exitReason + ", packet types: " + (tl.Length > 300 ? tl.Substring(0, 300) + "..." : tl));
                     Console.WriteLine("  Game mode live: " + videoFrames + " video frames (" + keyframes + " keyframes, " + decodedFrames + " decoded) " + videoNote
                         + ", encoder: " + (host.VideoEncoderName ?? "-"));
                     Assert(r == "ok" && (capsSeen & HostCapability.RelativeMouse) != 0 && (capsSeen & HostCapability.VideoH264) != 0,
