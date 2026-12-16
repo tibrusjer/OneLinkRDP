@@ -30,6 +30,8 @@
 const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
+const fs = require('fs');
+const path = require('path');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const BIND_HOST = process.env.HOST || '0.0.0.0';
@@ -388,11 +390,44 @@ function rejectUpgrade(socket, statusCode, message) {
   } catch (_) {}
 }
 
+const WEB_FILES = {
+  '/web/': { name: 'index.html', type: 'text/html; charset=utf-8' },
+  '/web/index.html': { name: 'index.html', type: 'text/html; charset=utf-8' },
+  '/web/onelink-core.js': { name: 'onelink-core.js', type: 'text/javascript; charset=utf-8' }
+};
+
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     const body = JSON.stringify({ ok: true, service: 'secure-rdp-relay', activeRooms: rooms.size });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(body);
+    return;
+  }
+  const pathname = (req.url || '').split('?')[0];
+  if (pathname === '/web') {
+    res.writeHead(301, { Location: '/web/' });
+    res.end();
+    return;
+  }
+  const webFile = WEB_FILES[pathname];
+  if (webFile && (req.method === 'GET' || req.method === 'HEAD')) {
+    // Browser viewer (web/): static, and locked down so the page can only talk to this relay over WebSocket.
+    fs.readFile(path.join(__dirname, 'web', webFile.name), (err, body) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not found');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': webFile.type,
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    });
     return;
   }
   res.writeHead(404, { 'Content-Type': 'text/plain' });
