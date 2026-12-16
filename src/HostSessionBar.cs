@@ -13,6 +13,10 @@ namespace SecureRdpManager
     public sealed class HostSessionBar : Window
     {
         public event Action StopRequested;
+        public event Action SendFileRequested;
+        public event Action OpenReceivedFolderRequested;
+
+        private readonly TextBlock _transferText;
 
         public HostSessionBar(string viewerName)
         {
@@ -33,6 +37,7 @@ namespace SecureRdpManager
                 Padding = new Thickness(16, 7, 12, 7)
             };
 
+            var stack = new StackPanel();
             var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             row.Children.Add(new TextBlock
             {
@@ -45,6 +50,18 @@ namespace SecureRdpManager
                 Margin = new Thickness(0, 0, 14, 0)
             });
 
+            var sendBtn = UiTheme.CreateSecondaryButton("Send File");
+            sendBtn.Padding = new Thickness(10, 4, 10, 4);
+            sendBtn.FontSize = 11.5;
+            sendBtn.Margin = new Thickness(0, 0, 6, 0);
+            sendBtn.ToolTip = "Send a file from this PC to the person controlling it";
+            sendBtn.Click += (s, e) =>
+            {
+                var h = SendFileRequested;
+                if (h != null) h();
+            };
+            row.Children.Add(sendBtn);
+
             var stopBtn = UiTheme.CreateDangerButton("Stop Session");
             stopBtn.Padding = new Thickness(10, 4, 10, 4);
             stopBtn.FontSize = 11.5;
@@ -54,14 +71,42 @@ namespace SecureRdpManager
                 if (h != null) h();
             };
             row.Children.Add(stopBtn);
-            card.Child = row;
+            stack.Children.Add(row);
+
+            _transferText = new TextBlock
+            {
+                Foreground = Brushes.White,
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 11.5,
+                Margin = new Thickness(0, 4, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = "Open the folder with received files"
+            };
+            _transferText.MouseLeftButtonUp += (s, e) =>
+            {
+                var h = OpenReceivedFolderRequested;
+                if (h != null) h();
+            };
+            stack.Children.Add(_transferText);
+            card.Child = stack;
             Content = card;
 
-            Loaded += (s, e) =>
-            {
-                Left = Math.Max(0, (SystemParameters.PrimaryScreenWidth - ActualWidth) / 2.0);
-                Top = 0;
-            };
+            Loaded += (s, e) => Recenter();
+            SizeChanged += (s, e) => Recenter();
+        }
+
+        private void Recenter()
+        {
+            Left = Math.Max(0, (SystemParameters.PrimaryScreenWidth - ActualWidth) / 2.0);
+            Top = 0;
+        }
+
+        /// <summary>Shows a one-line file transfer status under the buttons (null hides it).</summary>
+        public void SetTransferStatus(string text)
+        {
+            _transferText.Text = text ?? "";
+            _transferText.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
         }
     }
 }

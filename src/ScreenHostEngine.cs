@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -35,6 +37,7 @@ namespace SecureRdpManager
         private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
         private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
 
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
@@ -210,9 +213,38 @@ namespace SecureRdpManager
             return null;
         }
 
+        /// <summary>
+        /// Converts a 0..65535 position inside one monitor into 0..65535 across the whole virtual desktop
+        /// (the bounding box of all monitors), as expected by SendInput with MOUSEEVENTF_VIRTUALDESK.
+        /// </summary>
+        public static void MapMonitorToVirtualDesktop(ushort normX, ushort normY, MonitorDescriptor monitor, IList<MonitorDescriptor> all,
+            out ushort virtX, out ushort virtY)
+        {
+            int left = int.MaxValue, top = int.MaxValue, right = int.MinValue, bottom = int.MinValue;
+            for (int i = 0; i < all.Count; i++)
+            {
+                left = Math.Min(left, all[i].Left);
+                top = Math.Min(top, all[i].Top);
+                right = Math.Max(right, all[i].Left + all[i].Width);
+                bottom = Math.Max(bottom, all[i].Top + all[i].Height);
+            }
+            double px = monitor.Left + normX / 65535.0 * (monitor.Width - 1);
+            double py = monitor.Top + normY / 65535.0 * (monitor.Height - 1);
+            double vx = (px - left) * 65535.0 / Math.Max(1, right - left - 1);
+            double vy = (py - top) * 65535.0 / Math.Max(1, bottom - top - 1);
+            virtX = (ushort)Math.Max(0, Math.Min(65535, Math.Round(vx)));
+            virtY = (ushort)Math.Max(0, Math.Min(65535, Math.Round(vy)));
+        }
+
         public static void InjectMouse(RemoteMouseAction action, ushort normX, ushort normY, int wheelDelta)
         {
+            InjectMouse(action, normX, normY, wheelDelta, false);
+        }
+
+        public static void InjectMouse(RemoteMouseAction action, ushort normX, ushort normY, int wheelDelta, bool virtualDesk)
+        {
             uint flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
+            if (virtualDesk) flags |= MOUSEEVENTF_VIRTUALDESK;
             uint mouseData = 0;
 
             switch (action)
@@ -299,8 +331,14 @@ namespace SecureRdpManager
         private readonly string _relaySecret;
         private readonly string _partnerId;
         private readonly string _roomToken;
-        private readonly E2ESessionCipher _cipher;
+        private readonly BigInteger _pinScalar;
+        private readonly PinAttemptLimiter _pinLimiter;
         private readonly Func<string, Task<bool>> _consentCallback;
+
+        // Per-viewer session state. Only touched from the receive loop, except _session which the
+        // streaming task and DisconnectViewerAsync read (encrypt-and-send happens under _sendLock).
+        private RemoteHandshake _handshake;
+        private volatile E2ESessionCipher _session;
 
         private CancellationTokenSource _cts;
         private ClientWebSocket _ws;
@@ -308,10 +346,26 @@ namespace SecureRdpManager
         private volatile bool _viewerAuthenticated;
         private volatile StreamQuality _quality = StreamQuality.Balanced;
         private CancellationTokenSource _streamCts;
+        private readonly FileTransferManager _transfers;
+        private Thread _regionThread;
+
+        // Region-update mode (Desktop Duplication + changed rectangles). Off until the viewer announces support,
+        // so older viewers keep receiving full JPEG ScreenFrames.
+        private volatile bool _regionMode;
+        private volatile int _selectedMonitor;
+        private volatile bool _keyframeRequested;
+        private volatile List<MonitorDescriptor> _monitors;
+
+        /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
+        private const int MinUpdateIntervalMs = 33;
 
         public event Action<string> StatusChanged;
         public event Action<string> ViewerConnected;
         public event Action ViewerDisconnected;
+        /// <summary>Text the viewer copied on their PC. Raised on a background thread.</summary>
+        public event Action<string> ClipboardTextReceived;
+        /// <summary>File transfer progress in either direction. Raised on a background thread.</summary>
+        public event Action<FileTransferProgress> TransferProgress;
 
         public bool IsRunning { get; private set; }
         public string ActiveRelayUrl { get { return _relayWsUrl; } }
@@ -325,8 +379,36 @@ namespace SecureRdpManager
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _relaySecret = (relaySecret ?? "").Trim();
-            _cipher = new E2ESessionCipher(partnerId, sessionPin);
+            _pinScalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin);
+            _pinLimiter = new PinAttemptLimiter();
             _consentCallback = consentCallback;
+            _transfers = new FileTransferManager(FileTransferManager.DefaultReceiveFolder(), SendEncryptedAsync);
+            _transfers.Progress += p => { var h = TransferProgress; if (h != null) h(p); };
+        }
+
+        public bool IsViewerConnected { get { return _viewerAuthenticated; } }
+        public string ReceiveFolder { get { return _transfers.ReceiveFolder; } }
+
+        /// <summary>Sends text copied on this PC to the connected viewer's clipboard.</summary>
+        public void SendClipboardText(string text)
+        {
+            if (!_viewerAuthenticated || string.IsNullOrEmpty(text) || _cts == null) return;
+            byte[] payload = TransferCodec.EncodeClipboardText(text);
+            if (payload.Length > TransferCodec.MaxClipboardBytes) return;
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.ClipboardText, payload, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        /// <summary>Sends a file from this PC to the connected viewer.</summary>
+        public Task SendFileAsync(string path)
+        {
+            if (!_viewerAuthenticated || _cts == null)
+                throw new InvalidOperationException("No viewer is connected.");
+            return _transfers.SendFileAsync(path, _cts.Token);
         }
 
         public async Task StartAsync()
@@ -366,11 +448,13 @@ namespace SecureRdpManager
         public async Task DisconnectViewerAsync()
         {
             StopStreaming();
+            _transfers.CancelAll("Session ended.");
             if (_viewerAuthenticated)
             {
                 _viewerAuthenticated = false;
                 try { await SendEncryptedAsync(RemotePacketType.Disconnect, new byte[0], CancellationToken.None).ConfigureAwait(false); }
                 catch { }
+                ResetViewerSession();
                 RaiseViewerDisconnected();
             }
         }
@@ -399,14 +483,20 @@ namespace SecureRdpManager
                             if (txt.Contains("peer_joined"))
                             {
                                 StopStreaming();
+                                _transfers.CancelAll("A new viewer connected.");
                                 _viewerAuthenticated = false;
+                                ResetViewerSession();
+                                _regionMode = false;
+                                _selectedMonitor = 0;
                                 RaiseStatus("Viewer connecting — verifying PIN...");
                             }
                             else if (txt.Contains("peer_left"))
                             {
                                 StopStreaming();
+                                _transfers.CancelAll("Viewer disconnected.");
                                 bool wasAuth = _viewerAuthenticated;
                                 _viewerAuthenticated = false;
+                                ResetViewerSession();
                                 if (wasAuth) RaiseViewerDisconnected();
                                 RaiseStatus("Viewer disconnected — ready for next session.");
                             }
@@ -422,6 +512,7 @@ namespace SecureRdpManager
             finally
             {
                 StopStreaming();
+                _transfers.CancelAll("Connection to relay lost.");
                 if (_viewerAuthenticated)
                 {
                     _viewerAuthenticated = false;
@@ -434,18 +525,32 @@ namespace SecureRdpManager
 
         private async Task HandleEncryptedFrameAsync(byte[] frame, CancellationToken token)
         {
+            E2ESessionCipher session = _session;
+            if (session == null)
+            {
+                await HandleHandshakeFrameAsync(frame, token).ConfigureAwait(false);
+                return;
+            }
+
             RemotePacketType type;
             byte[] payload;
-            if (!_cipher.TryDecryptPacket(frame, out type, out payload))
+            if (!session.TryDecryptPacket(frame, out type, out payload))
             {
-                // Wrong PIN or tampered frame — notify relay/client and ignore
-                RaiseStatus("Blocked connection attempt (wrong Session PIN).");
+                // Tampered, replayed or out-of-order packet: the channel can no longer be trusted. End the session.
+                StopStreaming();
+                bool wasAuth = _viewerAuthenticated;
+                _viewerAuthenticated = false;
+                ResetViewerSession();
+                _transfers.CancelAll("Session ended (tampered or replayed packet).");
+                if (wasAuth) RaiseViewerDisconnected();
+                RaiseStatus("Blocked a tampered or replayed packet — session ended.");
                 await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
                 return;
             }
 
             if (type == RemotePacketType.AuthHello)
             {
+                if (_viewerAuthenticated) return; // one AuthHello per session
                 string viewerName = payload.Length > 0 ? Encoding.UTF8.GetString(payload).Trim() : "Remote Viewer";
                 if (string.IsNullOrWhiteSpace(viewerName)) viewerName = "Remote Viewer";
                 if (viewerName.Length > 64) viewerName = viewerName.Substring(0, 64);
@@ -477,14 +582,26 @@ namespace SecureRdpManager
             if (!_viewerAuthenticated)
                 return;
 
+            if (_transfers.HandlePacket(type, payload))
+                return;
+
             switch (type)
             {
+                case RemotePacketType.ClipboardText:
+                    string clipText;
+                    if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
+                    {
+                        var ch = ClipboardTextReceived;
+                        if (ch != null) ch(clipText);
+                    }
+                    break;
+
                 case RemotePacketType.MouseEvent:
                     RemoteMouseAction act;
                     ushort nx, ny;
                     int wheel;
                     if (PacketCodec.TryDecodeMouseEvent(payload, out act, out nx, out ny, out wheel))
-                        NativeInputAndScreen.InjectMouse(act, nx, ny, wheel);
+                        InjectMouseForActiveMonitor(act, nx, ny, wheel);
                     break;
 
                 case RemotePacketType.KeyEvent:
@@ -498,23 +615,150 @@ namespace SecureRdpManager
                     if (payload.Length >= 1)
                     {
                         byte cmd = payload[0];
-                        if (cmd == (byte)StreamQuality.Smooth) _quality = StreamQuality.Smooth;
-                        else if (cmd == (byte)StreamQuality.Balanced) _quality = StreamQuality.Balanced;
-                        else if (cmd == (byte)StreamQuality.HD) _quality = StreamQuality.HD;
-                        else if (cmd == 5)
+                        if (cmd == RemoteControlCommand.QualitySmooth) _quality = StreamQuality.Smooth;
+                        else if (cmd == RemoteControlCommand.QualityBalanced) _quality = StreamQuality.Balanced;
+                        else if (cmd == RemoteControlCommand.QualityHD) _quality = StreamQuality.HD;
+                        else if (cmd == RemoteControlCommand.RequestKeyframe) _keyframeRequested = true;
+                        else if (cmd == RemoteControlCommand.WinKey)
                         {
                             NativeInputAndScreen.InjectKey(false, 0x5B); // LWin down
                             NativeInputAndScreen.InjectKey(true, 0x5B);  // LWin up
+                        }
+                        else if (cmd == RemoteControlCommand.EnableRegionUpdates && !_regionMode)
+                        {
+                            _regionMode = true;
+                            _monitors = ScreenCapturerFactory.ListMonitors();
+                            int primary = 0;
+                            for (int i = 0; i < _monitors.Count; i++) if (_monitors[i].IsPrimary) { primary = i; break; }
+                            _selectedMonitor = primary;
+                            await SendEncryptedAsync(RemotePacketType.MonitorList, PacketCodec.EncodeMonitorList(_monitors, primary), token).ConfigureAwait(false);
+                            StartStreaming(token);
+                        }
+                        else if (cmd == RemoteControlCommand.SelectMonitor && payload.Length >= 2 && _regionMode)
+                        {
+                            List<MonitorDescriptor> mons = _monitors;
+                            int idx = payload[1];
+                            if (mons != null && idx < mons.Count && idx != _selectedMonitor)
+                            {
+                                _selectedMonitor = idx;
+                                await SendEncryptedAsync(RemotePacketType.MonitorList, PacketCodec.EncodeMonitorList(mons, idx), token).ConfigureAwait(false);
+                            }
                         }
                     }
                     break;
 
                 case RemotePacketType.Disconnect:
                     StopStreaming();
+                    _transfers.CancelAll("Viewer ended the session.");
                     _viewerAuthenticated = false;
+                    ResetViewerSession();
                     RaiseViewerDisconnected();
                     RaiseStatus("Viewer ended the session.");
                     break;
+            }
+        }
+
+        private async Task HandleHandshakeFrameAsync(byte[] frame, CancellationToken token)
+        {
+            HandshakeMessageType hsType;
+            byte[] body;
+            if (!RemoteHandshake.TryDecode(frame, out hsType, out body))
+            {
+                // Not a v2 handshake (e.g. an outdated OneLink viewer): reject without counting it as a PIN guess.
+                RaiseStatus("Blocked a connection from an outdated or unknown OneLink version.");
+                await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.Protocol, 0), token).ConfigureAwait(false);
+                await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                return;
+            }
+
+            if (hsType == HandshakeMessageType.ViewerShare)
+            {
+                TimeSpan remaining;
+                if (_pinLimiter.IsLockedOut(out remaining))
+                {
+                    int secs = (int)Math.Ceiling(remaining.TotalSeconds);
+                    RaiseStatus("Blocked a connection attempt — too many wrong PINs (locked for " + secs + " s).");
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, secs), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+
+                var hs = RemoteHandshake.ForHost(_partnerId, _pinScalar);
+                byte[] reply;
+                if (!hs.TryHandleViewerShare(body, out reply))
+                {
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.Protocol, 0), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+                _handshake = hs;
+                await SendRawAsync(reply, token).ConfigureAwait(false);
+                return;
+            }
+
+            if (hsType == HandshakeMessageType.ViewerConfirm && _handshake != null)
+            {
+                var hs = _handshake;
+                _handshake = null;
+                byte[] reply;
+                E2ESessionCipher cipher;
+                if (!hs.TryHandleViewerConfirm(body, out reply, out cipher))
+                {
+                    TimeSpan lockout = _pinLimiter.RecordFailure();
+                    int secs = (int)Math.Ceiling(lockout.TotalSeconds);
+                    RaiseStatus(secs > 0
+                        ? "Blocked connection attempt (wrong Session PIN). New attempts locked for " + secs + " s."
+                        : "Blocked connection attempt (wrong Session PIN).");
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.WrongPin, secs), token).ConfigureAwait(false);
+                    // Tells the relay to count a failed attempt for this room/IP and drop the viewer.
+                    await SendControlTextAsync("{\"type\":\"auth_failed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+
+                _pinLimiter.RecordSuccess();
+                await _sendLock.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (_ws != null && _ws.State == WebSocketState.Open)
+                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    _session = cipher;
+                }
+                finally
+                {
+                    _sendLock.Release();
+                }
+                await SendControlTextAsync("{\"type\":\"auth_ok\"}", token).ConfigureAwait(false);
+                return;
+            }
+
+            // Anything else out of order: drop the viewer.
+            _handshake = null;
+            await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.Protocol, 0), token).ConfigureAwait(false);
+            await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+        }
+
+        private void ResetViewerSession()
+        {
+            _handshake = null;
+            var old = _session;
+            _session = null;
+            // Keys are wiped when the next session replaces them; disposing here could race a send in flight.
+            if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
+        }
+
+        private void InjectMouseForActiveMonitor(RemoteMouseAction act, ushort nx, ushort ny, int wheel)
+        {
+            List<MonitorDescriptor> mons = _monitors;
+            int sel = _selectedMonitor;
+            if (_regionMode && mons != null && mons.Count > 1 && sel >= 0 && sel < mons.Count)
+            {
+                ushort vx, vy;
+                NativeInputAndScreen.MapMonitorToVirtualDesktop(nx, ny, mons[sel], mons, out vx, out vy);
+                NativeInputAndScreen.InjectMouse(act, vx, vy, wheel, true);
+            }
+            else
+            {
+                NativeInputAndScreen.InjectMouse(act, nx, ny, wheel);
             }
         }
 
@@ -523,6 +767,16 @@ namespace SecureRdpManager
             StopStreaming();
             _streamCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
             var stToken = _streamCts.Token;
+
+            if (_regionMode)
+            {
+                // Desktop Duplication blocks in AcquireNextFrame, so it gets its own thread instead of the pool
+                _regionThread = new Thread(() => RegionStreamLoop(stToken, parentToken));
+                _regionThread.IsBackground = true;
+                _regionThread.Name = "OneLink screen capture";
+                _regionThread.Start();
+                return;
+            }
 
             var unused = Task.Run(async () =>
             {
@@ -566,6 +820,106 @@ namespace SecureRdpManager
             }, stToken);
         }
 
+        /// <summary>
+        /// Change-driven streaming: capture (Desktop Duplication, falling back to GDI), keep only tiles whose
+        /// pixels changed, and send those as JPEG regions. Idle screens send nothing; pointer-only moves send
+        /// a 25-byte header.
+        /// </summary>
+        private void RegionStreamLoop(CancellationToken streamToken, CancellationToken sessionToken)
+        {
+            IScreenCapturer capturer = null;
+            DirtyTileTracker tracker = null;
+            var encoder = new RegionFrameEncoder();
+            int activeMonitor = -1;
+            StreamQuality activeQuality = _quality;
+            CursorState cursor = new CursorState();
+            CursorState sentCursor = new CursorState { X = -1, Y = -1 };
+            bool keyframe = true;
+            bool haveImage = false;
+            int failures = 0;
+            var sinceSend = System.Diagnostics.Stopwatch.StartNew();
+
+            try
+            {
+                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    int wantMonitor = _selectedMonitor;
+                    if (capturer == null || wantMonitor != activeMonitor)
+                    {
+                        if (capturer != null) { capturer.Dispose(); capturer = null; }
+                        if (tracker != null) { tracker.Dispose(); tracker = null; }
+
+                        string err;
+                        capturer = ScreenCapturerFactory.Create(wantMonitor, out err);
+                        if (capturer == null)
+                        {
+                            // Secure desktop (UAC / lock screen) or a mode change in progress: retry shortly
+                            if (streamToken.WaitHandle.WaitOne(500)) break;
+                            continue;
+                        }
+                        tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
+                        activeMonitor = wantMonitor;
+                        keyframe = true;
+                        haveImage = false;
+                    }
+
+                    if (_keyframeRequested) { _keyframeRequested = false; keyframe = true; }
+                    if (_quality != activeQuality) { activeQuality = _quality; keyframe = true; }
+
+                    // Pace before capturing so the frame we send is as fresh as possible
+                    long waitMs = MinUpdateIntervalMs - sinceSend.ElapsedMilliseconds;
+                    if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
+
+                    CaptureStatus st = capturer.Capture(tracker, 100, ref cursor);
+                    if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
+                    {
+                        capturer.Dispose();
+                        capturer = null;
+                        failures = 0;
+                        continue;
+                    }
+                    if (st == CaptureStatus.Failed)
+                    {
+                        if (streamToken.WaitHandle.WaitOne(100)) break;
+                        continue;
+                    }
+                    failures = 0;
+                    if (st == CaptureStatus.Frame) haveImage = true;
+                    if (!haveImage) continue;
+
+                    List<PixelRect> dirty = tracker.TakeDirtyRects();
+                    bool cursorMoved = !cursor.SameAs(sentCursor);
+                    if (!keyframe && dirty.Count == 0 && !cursorMoved)
+                    {
+                        if (!capturer.BlocksUntilChange && streamToken.WaitHandle.WaitOne(40)) break;
+                        continue;
+                    }
+
+                    List<ScreenUpdate> updates = encoder.Encode(tracker, dirty, keyframe, activeQuality, (byte)activeMonitor, cursor);
+                    for (int i = 0; i < updates.Count && !streamToken.IsCancellationRequested; i++)
+                    {
+                        byte[] payload = PacketCodec.EncodeScreenUpdate(updates[i]);
+                        // Send on the session token: cancelling a ClientWebSocket send aborts the whole socket
+                        SendEncryptedAsync(RemotePacketType.ScreenUpdate, payload, sessionToken).GetAwaiter().GetResult();
+                    }
+                    keyframe = false;
+                    sentCursor = cursor;
+                    sinceSend.Restart();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                RaiseStatus("Screen capture stopped: " + ex.Message);
+            }
+            finally
+            {
+                if (capturer != null) capturer.Dispose();
+                if (tracker != null) tracker.Dispose();
+            }
+        }
+
         private static int QuickSampleHash(byte[] data)
         {
             if (data == null || data.Length == 0) return 0;
@@ -581,6 +935,18 @@ namespace SecureRdpManager
             if (_streamCts != null)
             {
                 try { _streamCts.Cancel(); } catch { }
+            }
+
+            // Let the capture thread release its duplication before a new one is created for the same output
+            Thread t = _regionThread;
+            _regionThread = null;
+            if (t != null && t != Thread.CurrentThread)
+            {
+                try { t.Join(1500); } catch { }
+            }
+
+            if (_streamCts != null)
+            {
                 _streamCts.Dispose();
                 _streamCts = null;
             }
@@ -589,12 +955,30 @@ namespace SecureRdpManager
         private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
         {
             if (_ws == null || _ws.State != WebSocketState.Open) return;
-            byte[] encrypted = _cipher.EncryptPacket(type, payload);
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                // Encrypt under the send lock so sequence numbers reach the wire in order.
+                E2ESessionCipher session = _session;
+                if (session == null) return;
+                byte[] encrypted = session.EncryptPacket(type, payload);
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private async Task SendRawAsync(byte[] data, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
             await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
             finally
             {
@@ -636,6 +1020,7 @@ namespace SecureRdpManager
             IsRunning = false;
             _viewerAuthenticated = false;
             StopStreaming();
+            if (_transfers != null) _transfers.CancelAll("Sharing stopped.");
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
         }
@@ -643,7 +1028,8 @@ namespace SecureRdpManager
         public void Dispose()
         {
             Stop();
-            _cipher.Dispose();
+            _transfers.Dispose();
+            ResetViewerSession();
             _sendLock.Dispose();
         }
     }

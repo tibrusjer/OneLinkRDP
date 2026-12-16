@@ -9,3 +9,8 @@ services:
         value: "8080"
       - key: MAX_ROOMS
         value: "50"
+      # Render's proxy chain hides real client IPs, so rely on per-room wrong-PIN limits only.
+      - key: AUTH_IP_FREE_FAILS
+        value: "0"
+      - key: CLIENT_JOINS_PER_MIN
+        value: "0"

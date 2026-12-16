@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -27,7 +28,8 @@ namespace SecureRdpManager
         private readonly string _partnerId;
         private readonly string _roomToken;
         private readonly string _viewerName;
-        private readonly E2ESessionCipher _cipher;
+        private RemoteHandshake _handshake;
+        private volatile E2ESessionCipher _session;
 
         private ClientWebSocket _ws;
         private CancellationTokenSource _cts;
@@ -38,9 +40,23 @@ namespace SecureRdpManager
         private TextBlock _statsText;
         private ComboBox _qualityCombo;
         private Image _screenImage;
+        private Grid _screenSurface;
+        private System.Windows.Shapes.Path _cursorShape;
+        private TranslateTransform _cursorOffset;
+        private WriteableBitmap _canvasBitmap;
+        private ComboBox _monitorCombo;
+        private bool _suppressMonitorEvent;
+        private bool _awaitingKeyframe;
         private Border _overlayPanel;
         private TextBlock _overlayTitle;
         private TextBlock _overlaySub;
+        private Button _clipboardBtn;
+        private Border _transferBar;
+        private TextBlock _transferText;
+
+        private volatile bool _authenticated;
+        private readonly FileTransferManager _transfers;
+        private ClipboardWatcher _clipboard;
 
         private bool _isFullscreen;
         private WindowState _prevWindowState;
@@ -58,7 +74,9 @@ namespace SecureRdpManager
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _viewerName = string.IsNullOrWhiteSpace(viewerName) ? Environment.MachineName : viewerName.Trim();
-            _cipher = new E2ESessionCipher(partnerId, sessionPin);
+            _handshake = RemoteHandshake.ForViewer(partnerId, sessionPin);
+            _transfers = new FileTransferManager(FileTransferManager.DefaultReceiveFolder(), SendEncryptedOrThrowAsync);
+            _transfers.Progress += OnTransferProgress;
 
             Title = AppVersion.ProductName + " — Connecting to " + _partnerId;
             Width = 1180;
@@ -72,6 +90,20 @@ namespace SecureRdpManager
 
             BuildUi();
 
+            // Shared clipboard (viewer side): text copied on this PC goes to the partner PC and back.
+            _clipboard = new ClipboardWatcher(this);
+            _clipboard.TextCopied += text =>
+            {
+                if (!_authenticated) return;
+                byte[] payload = TransferCodec.EncodeClipboardText(text);
+                if (payload.Length <= TransferCodec.MaxClipboardBytes)
+                    SendPacketFireAndForget(RemotePacketType.ClipboardText, payload);
+            };
+
+            AllowDrop = true;
+            DragOver += OnViewerDragOver;
+            Drop += OnViewerDrop;
+
             Loaded += (s, e) => StartSessionAsync();
             Closed += (s, e) => CleanupSession();
             PreviewKeyDown += OnViewerKeyDown;
@@ -83,6 +115,7 @@ namespace SecureRdpManager
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Toolbar
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Screen canvas
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // File transfer status
 
             // Slim Dark Toolbar
             var bar = new Border
@@ -101,17 +134,51 @@ namespace SecureRdpManager
             _qualityCombo.Margin = new Thickness(0, 0, 8, 0);
             _qualityCombo.SelectionChanged += (s, e) =>
             {
-                byte cmd = _qualityCombo.SelectedIndex == 0 ? (byte)StreamQuality.Smooth :
-                           (_qualityCombo.SelectedIndex == 2 ? (byte)StreamQuality.HD : (byte)StreamQuality.Balanced);
+                byte cmd = _qualityCombo.SelectedIndex == 0 ? RemoteControlCommand.QualitySmooth :
+                           (_qualityCombo.SelectedIndex == 2 ? RemoteControlCommand.QualityHD : RemoteControlCommand.QualityBalanced);
                 SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { cmd });
             };
+
+            // Only shown when the partner PC reports more than one monitor
+            _monitorCombo = UiTheme.CreateComboBox(new string[0]);
+            _monitorCombo.Padding = new Thickness(8, 4, 8, 4);
+            _monitorCombo.Margin = new Thickness(0, 0, 8, 0);
+            _monitorCombo.Visibility = Visibility.Collapsed;
+            _monitorCombo.SelectionChanged += (s, e) =>
+            {
+                if (_suppressMonitorEvent || _monitorCombo.SelectedIndex < 0) return;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand,
+                    new byte[] { RemoteControlCommand.SelectMonitor, (byte)_monitorCombo.SelectedIndex });
+            };
+            rightBtns.Children.Add(_monitorCombo);
             rightBtns.Children.Add(_qualityCombo);
+
+            _clipboardBtn = UiTheme.CreateSecondaryButton("Clipboard: On");
+            _clipboardBtn.Padding = new Thickness(10, 5, 10, 5);
+            _clipboardBtn.FontSize = 12;
+            _clipboardBtn.Margin = new Thickness(0, 0, 6, 0);
+            _clipboardBtn.ToolTip = "Share copied text between this PC and the partner PC";
+            _clipboardBtn.Click += (s, e) =>
+            {
+                if (_clipboard == null) return;
+                _clipboard.Enabled = !_clipboard.Enabled;
+                _clipboardBtn.Content = _clipboard.Enabled ? "Clipboard: On" : "Clipboard: Off";
+            };
+            rightBtns.Children.Add(_clipboardBtn);
+
+            var sendFilesBtn = UiTheme.CreateSecondaryButton("Send Files");
+            sendFilesBtn.Padding = new Thickness(10, 5, 10, 5);
+            sendFilesBtn.FontSize = 12;
+            sendFilesBtn.Margin = new Thickness(0, 0, 6, 0);
+            sendFilesBtn.ToolTip = "Send files to the partner PC (or drag files onto this window)";
+            sendFilesBtn.Click += (s, e) => PickAndSendFiles();
+            rightBtns.Children.Add(sendFilesBtn);
 
             var winKeyBtn = UiTheme.CreateSecondaryButton("Win Key");
             winKeyBtn.Padding = new Thickness(10, 5, 10, 5);
             winKeyBtn.FontSize = 12;
             winKeyBtn.Margin = new Thickness(0, 0, 6, 0);
-            winKeyBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { 5 });
+            winKeyBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
             rightBtns.Children.Add(winKeyBtn);
 
             var fsBtn = UiTheme.CreateSecondaryButton("Fullscreen (F11)");
@@ -156,9 +223,7 @@ namespace SecureRdpManager
             var canvasGrid = new Grid { Background = UiTheme.Brush("#05080F"), Focusable = true };
             _screenImage = new Image
             {
-                Stretch = Stretch.Uniform,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
+                Stretch = Stretch.Fill,
                 Cursor = Cursors.Arrow
             };
             RenderOptions.SetBitmapScalingMode(_screenImage, BitmapScalingMode.HighQuality);
@@ -167,7 +232,34 @@ namespace SecureRdpManager
             _screenImage.MouseDown += OnImageMouseDown;
             _screenImage.MouseUp += OnImageMouseUp;
             _screenImage.MouseWheel += OnImageMouseWheel;
-            canvasGrid.Children.Add(_screenImage);
+
+            // Remote pointer is drawn by the viewer so pointer moves never cost a screen region
+            _cursorOffset = new TranslateTransform();
+            _cursorShape = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M0,0 L0,18 L5,14 L12,14 Z"),
+                Fill = Brushes.White,
+                Stroke = Brushes.Black,
+                StrokeThickness = 1.5,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false,
+                RenderTransform = _cursorOffset,
+                Visibility = Visibility.Collapsed
+            };
+
+            // Fixed-size surface (remote canvas pixels) scaled to the window by the Viewbox
+            _screenSurface = new Grid { Width = 1, Height = 1, ClipToBounds = true };
+            _screenSurface.Children.Add(_screenImage);
+            _screenSurface.Children.Add(_cursorShape);
+            var viewbox = new Viewbox
+            {
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _screenSurface
+            };
+            canvasGrid.Children.Add(viewbox);
 
             _overlayPanel = new Border
             {
@@ -205,6 +297,23 @@ namespace SecureRdpManager
 
             Grid.SetRow(canvasGrid, 1);
             root.Children.Add(canvasGrid);
+
+            _transferBar = new Border
+            {
+                Background = UiTheme.BgHeader,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(14, 5, 14, 5),
+                Visibility = Visibility.Collapsed,
+                Cursor = Cursors.Hand,
+                ToolTip = "Open the folder with received files"
+            };
+            _transferText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted };
+            _transferBar.Child = _transferText;
+            _transferBar.MouseLeftButtonUp += (s, e) => MainWindow.OpenFolder(_transfers.ReceiveFolder);
+            Grid.SetRow(_transferBar, 2);
+            root.Children.Add(_transferBar);
+
             Content = root;
         }
 
@@ -220,11 +329,10 @@ namespace SecureRdpManager
                 string relayHost = "";
                 try { relayHost = new Uri(connectedRelay).Host; } catch { relayHost = connectedRelay; }
 
-                UpdateOverlay("Waiting for Host Approval...", "Authenticating encrypted PIN over " + relayHost + "...");
+                UpdateOverlay("Waiting for Host Approval...", "Verifying Session PIN securely over " + relayHost + "...");
 
-                // Send encrypted AuthHello with our computer name
-                byte[] helloPayload = Encoding.UTF8.GetBytes(_viewerName);
-                await SendEncryptedAsync(RemotePacketType.AuthHello, helloPayload, token);
+                // Start the SPAKE2 PIN-authenticated key exchange; AuthHello follows once keys are confirmed.
+                await SendRawAsync(_handshake.CreateViewerShare(), token);
 
                 // Enter receive loop
                 await ReceiveLoopAsync(relayHost, token);
@@ -239,6 +347,11 @@ namespace SecureRdpManager
                 }));
                 if (op == null) return;
             }
+            finally
+            {
+                _authenticated = false;
+                _transfers.CancelAll("Session ended.");
+            }
         }
 
         private async Task<string> ConnectWithFallbackAsync(CancellationToken token)
@@ -252,6 +365,10 @@ namespace SecureRdpManager
             {
                 _ws = await ConnectSingleRelayAsync(primaryNorm, token).ConfigureAwait(false);
                 return primaryNorm;
+            }
+            catch (AuthLockedException)
+            {
+                throw; // the relay is enforcing a wrong-PIN lockout; don't retry elsewhere
             }
             catch (Exception ex)
             {
@@ -286,6 +403,14 @@ namespace SecureRdpManager
                     byte[] buf = new byte[1024];
                     var res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), timeoutCts.Token).ConfigureAwait(false);
                     string msg = res.MessageType == WebSocketMessageType.Text ? Encoding.UTF8.GetString(buf, 0, res.Count) : "";
+                    if (msg.Contains("auth_locked"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(msg, "\"retryAfter\"\\s*:\\s*(\\d+)");
+                        int secs = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                        throw new AuthLockedException(secs > 0
+                            ? "Too many wrong PIN attempts for this Partner ID. Try again in " + FormatWait(secs) + "."
+                            : "Too many wrong PIN attempts for this Partner ID. Please wait a while and try again.");
+                    }
                     if (!msg.Contains("peer_joined"))
                         throw new IOException("Partner PC (" + _partnerId + ") is not online or not sharing right now.");
                     return ws;
@@ -320,17 +445,28 @@ namespace SecureRdpManager
                     if (res.MessageType == WebSocketMessageType.Text)
                     {
                         string txt = Encoding.UTF8.GetString(ms.ToArray());
+                        if (txt.Contains("auth_locked"))
+                            throw new IOException("Too many wrong PIN attempts for this Partner ID. Please wait a while and try again.");
                         if (txt.Contains("peer_left"))
-                            throw new IOException("Partner PC disconnected or rejected the Session PIN.");
+                            throw new IOException(_session == null
+                                ? "Partner PC disconnected or rejected the Session PIN."
+                                : "Partner PC disconnected.");
                     }
                     else if (res.MessageType == WebSocketMessageType.Binary)
                     {
                         byte[] raw = ms.ToArray();
+                        E2ESessionCipher session = _session;
+                        if (session == null)
+                        {
+                            await HandleHandshakeFrameAsync(raw, token);
+                            continue;
+                        }
+
                         RemotePacketType type;
                         byte[] payload;
-                        if (!_cipher.TryDecryptPacket(raw, out type, out payload))
+                        if (!session.TryDecryptPacket(raw, out type, out payload))
                         {
-                            throw new IOException("Authentication failed — check that your Session PIN matches the partner PC.");
+                            throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
                         }
 
                         if (type == RemotePacketType.AuthResult)
@@ -339,6 +475,7 @@ namespace SecureRdpManager
                             string msg = payload.Length > 1 ? Encoding.UTF8.GetString(payload, 1, payload.Length - 1) : "";
                             if (!ok)
                                 throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
+                            _authenticated = true;
 
                             await Dispatcher.InvokeAsync(() =>
                             {
@@ -346,6 +483,10 @@ namespace SecureRdpManager
                                 SetStatusPill("● Live (" + relayHost + ")", true);
                                 _overlayPanel.Visibility = Visibility.Collapsed;
                             });
+
+                            // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames
+                            await SendEncryptedAsync(RemotePacketType.ControlCommand,
+                                new byte[] { RemoteControlCommand.EnableRegionUpdates }, token).ConfigureAwait(false);
                         }
                         else if (type == RemotePacketType.ScreenFrame)
                         {
@@ -373,6 +514,10 @@ namespace SecureRdpManager
 
                                     var op = Dispatcher.BeginInvoke(new Action(() =>
                                     {
+                                        _canvasBitmap = null;
+                                        _cursorShape.Visibility = Visibility.Collapsed;
+                                        _screenSurface.Width = bmp.PixelWidth;
+                                        _screenSurface.Height = bmp.PixelHeight;
                                         _screenImage.Source = bmp;
                                         if (_overlayPanel.Visibility == Visibility.Visible)
                                             _overlayPanel.Visibility = Visibility.Collapsed;
@@ -383,12 +528,243 @@ namespace SecureRdpManager
                                 }
                             }
                         }
+                        else if (type == RemotePacketType.ScreenUpdate)
+                        {
+                            ScreenUpdate upd;
+                            if (PacketCodec.TryDecodeScreenUpdate(payload, out upd))
+                            {
+                                // JPEG decoding stays on this background thread; the UI thread only blits pixels
+                                var decoded = new List<KeyValuePair<ScreenRegion, byte[]>>(upd.Regions.Count);
+                                for (int i = 0; i < upd.Regions.Count; i++)
+                                {
+                                    byte[] px = DecodeRegionPixels(upd.Regions[i]);
+                                    if (px != null) decoded.Add(new KeyValuePair<ScreenRegion, byte[]>(upd.Regions[i], px));
+                                }
+
+                                if (upd.Regions.Count > 0) _framesInWindow++;
+                                _bytesInWindow += raw.Length;
+                                string statsLine = null;
+                                double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+                                if (elapsed >= 1.5)
+                                {
+                                    double fps = _framesInWindow / elapsed;
+                                    double kbps = (_bytesInWindow / 1024.0) / elapsed;
+                                    statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} updates/s  •  {4:0} KB/s  •  E2E AES-256",
+                                        _partnerId, upd.SourceWidth, upd.SourceHeight, fps, kbps);
+                                    _framesInWindow = 0;
+                                    _bytesInWindow = 0;
+                                    _statsWindowStart = DateTime.UtcNow;
+                                }
+
+                                var op = Dispatcher.BeginInvoke(new Action(() => ApplyScreenUpdate(upd, decoded, statsLine)));
+                                if (op == null) return;
+                            }
+                        }
+                        else if (type == RemotePacketType.MonitorList)
+                        {
+                            List<MonitorDescriptor> monitors;
+                            int active;
+                            if (PacketCodec.TryDecodeMonitorList(payload, out monitors, out active))
+                            {
+                                var op = Dispatcher.BeginInvoke(new Action(() => ApplyMonitorList(monitors, active)));
+                                if (op == null) return;
+                            }
+                        }
                         else if (type == RemotePacketType.Disconnect)
                         {
                             throw new IOException("Partner PC stopped the remote control session.");
                         }
+                        else if (!_authenticated)
+                        {
+                            // Clipboard and files are only accepted once the host has approved the session.
+                        }
+                        else if (type == RemotePacketType.ClipboardText)
+                        {
+                            string clipText;
+                            if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
+                            {
+                                var clipOp = Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (_clipboard != null) _clipboard.SetFromRemote(clipText);
+                                }));
+                                if (clipOp == null) continue;
+                            }
+                        }
+                        else if (FileTransferManager.IsTransferPacket(type))
+                        {
+                            _transfers.HandlePacket(type, payload);
+                        }
                     }
                 }
+            }
+        }
+
+        private async Task HandleHandshakeFrameAsync(byte[] raw, CancellationToken token)
+        {
+            HandshakeMessageType hsType;
+            byte[] body;
+            if (!RemoteHandshake.TryDecode(raw, out hsType, out body))
+                throw new IOException("The partner PC runs an incompatible OneLink version. Update both PCs to the latest version.");
+
+            if (hsType == HandshakeMessageType.Error)
+            {
+                HandshakeErrorCode code;
+                int retry;
+                RemoteHandshake.TryDecodeError(body, out code, out retry);
+                if (code == HandshakeErrorCode.WrongPin)
+                    throw new IOException(retry > 0
+                        ? "Wrong Session PIN. Too many wrong attempts: try again in " + FormatWait(retry) + "."
+                        : "Wrong Session PIN — check the PIN shown on the partner PC.");
+                if (code == HandshakeErrorCode.LockedOut)
+                    throw new IOException("Too many wrong PIN attempts. Try again in " + FormatWait(retry) + ".");
+                throw new IOException("The partner PC rejected the connection. Make sure both PCs run the latest OneLink version.");
+            }
+
+            var hs = _handshake;
+            if (hs == null)
+                throw new IOException("Unexpected handshake message from partner PC.");
+
+            if (hsType == HandshakeMessageType.HostShare)
+            {
+                byte[] confirm;
+                if (!hs.TryHandleHostShare(body, out confirm))
+                    throw new IOException("Invalid key exchange from partner PC.");
+                await SendRawAsync(confirm, token);
+                return;
+            }
+
+            if (hsType == HandshakeMessageType.HostConfirm)
+            {
+                _handshake = null;
+                E2ESessionCipher cipher;
+                if (!hs.TryHandleHostConfirm(body, out cipher))
+                    throw new IOException("Could not verify the partner PC. The connection may have been tampered with.");
+                _session = cipher;
+
+                // Keys confirmed on both sides — now introduce ourselves over the encrypted channel.
+                await SendEncryptedAsync(RemotePacketType.AuthHello, Encoding.UTF8.GetBytes(_viewerName), token);
+                return;
+            }
+
+            throw new IOException("Unexpected handshake message from partner PC.");
+        }
+
+        private sealed class AuthLockedException : IOException
+        {
+            public AuthLockedException(string message) : base(message) { }
+        }
+
+        private static string FormatWait(int seconds)
+        {
+            if (seconds < 90) return seconds + " seconds";
+            return ((seconds + 59) / 60) + " minutes";
+        }
+
+        private async Task SendRawAsync(byte[] data, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private static byte[] DecodeRegionPixels(ScreenRegion region)
+        {
+            try
+            {
+                BitmapSource frame;
+                using (var ms = new MemoryStream(region.Jpeg))
+                {
+                    var dec = new JpegBitmapDecoder(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                    frame = dec.Frames[0];
+                }
+                if (frame.PixelWidth != region.Width || frame.PixelHeight != region.Height) return null;
+                if (frame.Format != PixelFormats.Bgr32)
+                    frame = new FormatConvertedBitmap(frame, PixelFormats.Bgr32, null, 0);
+                int stride = region.Width * 4;
+                byte[] px = new byte[stride * region.Height];
+                frame.CopyPixels(px, stride, 0);
+                return px;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void ApplyScreenUpdate(ScreenUpdate upd, List<KeyValuePair<ScreenRegion, byte[]>> regions, string statsLine)
+        {
+            bool sizeMismatch = _canvasBitmap == null ||
+                                _canvasBitmap.PixelWidth != upd.CanvasWidth ||
+                                _canvasBitmap.PixelHeight != upd.CanvasHeight;
+
+            if (upd.IsKeyframe)
+            {
+                if (sizeMismatch)
+                {
+                    _canvasBitmap = new WriteableBitmap(upd.CanvasWidth, upd.CanvasHeight, 96, 96, PixelFormats.Bgr32, null);
+                    _screenSurface.Width = upd.CanvasWidth;
+                    _screenSurface.Height = upd.CanvasHeight;
+                    _screenImage.Source = _canvasBitmap;
+                }
+                _awaitingKeyframe = false;
+            }
+            else if (sizeMismatch)
+            {
+                // We joined mid-stream or the host changed resolution: ask for a full refresh once
+                if (!_awaitingKeyframe)
+                {
+                    _awaitingKeyframe = true;
+                    SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+                }
+                return;
+            }
+
+            for (int i = 0; i < regions.Count; i++)
+            {
+                ScreenRegion r = regions[i].Key;
+                _canvasBitmap.WritePixels(new Int32Rect(r.X, r.Y, r.Width, r.Height), regions[i].Value, r.Width * 4, 0);
+            }
+
+            if (upd.CursorVisible)
+            {
+                _cursorOffset.X = upd.CursorX / 65535.0 * (upd.CanvasWidth - 1);
+                _cursorOffset.Y = upd.CursorY / 65535.0 * (upd.CanvasHeight - 1);
+                _cursorShape.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _cursorShape.Visibility = Visibility.Collapsed;
+            }
+
+            if (_overlayPanel.Visibility == Visibility.Visible)
+                _overlayPanel.Visibility = Visibility.Collapsed;
+            if (statsLine != null)
+                _statsText.Text = statsLine;
+        }
+
+        private void ApplyMonitorList(List<MonitorDescriptor> monitors, int active)
+        {
+            _suppressMonitorEvent = true;
+            try
+            {
+                _monitorCombo.Items.Clear();
+                foreach (MonitorDescriptor m in monitors)
+                    _monitorCombo.Items.Add(m.ToString());
+                if (active >= 0 && active < monitors.Count)
+                    _monitorCombo.SelectedIndex = active;
+                _monitorCombo.Visibility = monitors.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            finally
+            {
+                _suppressMonitorEvent = false;
             }
         }
 
@@ -554,13 +930,101 @@ namespace SecureRdpManager
             var unused = Task.Run(() => SendEncryptedAsync(type, payload, token), token);
         }
 
-        private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
+        // ---- FILE TRANSFER ----
+        private void PickAndSendFiles()
         {
-            if (_ws == null || _ws.State != WebSocketState.Open) return;
-            byte[] enc = _cipher.EncryptPacket(type, payload);
+            if (!_authenticated)
+            {
+                MessageBox.Show(this, "Wait until the session is live before sending files.", "Send Files", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Send files to " + _partnerId,
+                Multiselect = true,
+                CheckFileExists = true
+            };
+            if (dlg.ShowDialog(this) == true)
+                SendFiles(dlg.FileNames);
+        }
+
+        private void OnViewerDragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = _authenticated && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        }
+
+        private void OnViewerDrop(object sender, DragEventArgs e)
+        {
+            if (!_authenticated || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (paths != null) SendFiles(paths);
+            e.Handled = true;
+        }
+
+        private async void SendFiles(string[] paths)
+        {
+            if (_cts == null) return;
+            var token = _cts.Token;
+            bool skippedFolder = false;
+            foreach (string path in paths)
+            {
+                if (Directory.Exists(path)) { skippedFolder = true; continue; }
+                if (token.IsCancellationRequested || !_authenticated) break;
+                try { await _transfers.SendFileAsync(path, token); }
+                catch { break; }
+            }
+            if (skippedFolder)
+                ShowTransferStatus("Folders can't be sent yet — zip the folder and send the .zip file.");
+        }
+
+        private void OnTransferProgress(FileTransferProgress p)
+        {
+            string line = FileTransferManager.Describe(p);
+            if (p.Completed && p.Incoming)
+                line += " — click to open folder";
+            var op = Dispatcher.BeginInvoke(new Action(() => ShowTransferStatus(line)));
+            if (op == null) return;
+        }
+
+        private void ShowTransferStatus(string line)
+        {
+            _transferText.Text = line;
+            _transferBar.Visibility = string.IsNullOrEmpty(line) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        /// <summary>Send used by file transfers: unlike SendEncryptedAsync it reports failures.</summary>
+        private async Task SendEncryptedOrThrowAsync(RemotePacketType type, byte[] payload, CancellationToken token)
+        {
+            var ws = _ws;
+            if (ws == null || ws.State != WebSocketState.Open)
+                throw new IOException("Not connected to the partner PC.");
+            E2ESessionCipher session = _session;
+            if (session == null)
+                throw new IOException("The secure session is not established yet.");
             await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
+                // Encrypt under the send lock so sequence numbers reach the wire in order.
+                byte[] enc = session.EncryptPacket(type, payload);
+                await ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                // Encrypt under the send lock so sequence numbers reach the wire in order.
+                E2ESessionCipher session = _session;
+                if (session == null) return;
+                byte[] enc = session.EncryptPacket(type, payload);
                 if (_ws != null && _ws.State == WebSocketState.Open)
                     await _ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
@@ -573,18 +1037,31 @@ namespace SecureRdpManager
 
         private void CleanupSession()
         {
-            if (_ws != null && _ws.State == WebSocketState.Open)
+            _authenticated = false;
+            _transfers.CancelAll("Viewer closed.");
+            if (_clipboard != null) { _clipboard.Dispose(); _clipboard = null; }
+            E2ESessionCipher session = _session;
+            if (_ws != null && _ws.State == WebSocketState.Open && session != null)
             {
                 try
                 {
-                    byte[] bye = _cipher.EncryptPacket(RemotePacketType.Disconnect, new byte[0]);
-                    _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
+                    if (_sendLock.Wait(500))
+                    {
+                        try
+                        {
+                            byte[] bye = session.EncryptPacket(RemotePacketType.Disconnect, new byte[0]);
+                            _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
+                        }
+                        finally { _sendLock.Release(); }
+                    }
                 }
                 catch { }
             }
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
-            _cipher.Dispose();
+            _session = null;
+            _handshake = null;
+            if (session != null) session.Dispose();
             _sendLock.Dispose();
         }
     }

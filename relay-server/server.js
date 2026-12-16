@@ -12,6 +12,19 @@
  *   HOST           - Bind address (default: 0.0.0.0)
  *   RELAY_SECRET   - Optional shared secret required in X-Relay-Secret header
  *   MAX_ROOMS      - Maximum concurrent rooms (default: 50)
+ *   TRUST_PROXY    - Number of reverse proxies in front of the relay (Caddy, Render, ...). When > 0 the
+ *                    client IP is read from X-Forwarded-For, counting that many entries from the right
+ *                    (default: 0 = use the socket address)
+ *
+ * Wrong-PIN protection (remote-control rooms). The relay never sees the PIN; the host checks it and
+ * reports {"type":"auth_failed"} or {"type":"auth_ok"}. Failures are counted per room and per client IP:
+ *   AUTH_ROOM_FREE_FAILS   - wrong PINs allowed per room before lockouts start (default: 5)
+ *   AUTH_IP_FREE_FAILS     - wrong PINs allowed per client IP, across rooms, before lockouts start (default: 10,
+ *                            0 = no per-IP tracking; use 0 when the relay cannot see real client IPs)
+ *   AUTH_LOCK_BASE_MS      - first lockout; doubles with every further failure (default: 60000)
+ *   AUTH_LOCK_MAX_MS       - lockout cap (default: 3600000)
+ *   AUTH_FAIL_WINDOW_MS    - failures older than this are forgotten once no lockout is active (default: 3600000)
+ *   CLIENT_JOINS_PER_MIN   - client connection attempts per IP per minute (default: 30, 0 = unlimited)
  */
 
 const http = require('http');
@@ -25,6 +38,107 @@ const MAX_ROOMS = parseInt(process.env.MAX_ROOMS || '50', 10);
 const MAX_FRAME_BYTES = 2 * 1024 * 1024; // 2 MB per WS frame
 const ROOM_REGEX = /^[A-Za-z0-9_-]{32,128}$/;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const TRUST_PROXY = Math.max(0, parseInt(process.env.TRUST_PROXY || '0', 10) || 0);
+
+function envInt(name, def) {
+  const v = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(v) && v >= 0 ? v : def;
+}
+
+const AUTH_ROOM_FREE_FAILS = envInt('AUTH_ROOM_FREE_FAILS', 5);
+const AUTH_IP_FREE_FAILS = envInt('AUTH_IP_FREE_FAILS', 10);
+const AUTH_LOCK_BASE_MS = envInt('AUTH_LOCK_BASE_MS', 60000);
+const AUTH_LOCK_MAX_MS = envInt('AUTH_LOCK_MAX_MS', 3600000);
+const AUTH_FAIL_WINDOW_MS = envInt('AUTH_FAIL_WINDOW_MS', 3600000);
+const CLIENT_JOINS_PER_MIN = envInt('CLIENT_JOINS_PER_MIN', 30);
+
+/**
+ * Counts failed PIN attempts per key and computes escalating lockouts.
+ * The first `freeFails` failures are free; failure number freeFails + k locks the key for
+ * baseMs * 2^k (capped). Entries expire after `windowMs` without an active lockout.
+ */
+class FailureTracker {
+  constructor(freeFails, baseMs, maxMs, windowMs) {
+    this.freeFails = Math.max(1, freeFails);
+    this.baseMs = baseMs;
+    this.maxMs = maxMs;
+    this.windowMs = windowMs;
+    this.entries = new Map(); // key -> { fails, lastFailAt, lockedUntil }
+  }
+
+  /** Remaining lockout in ms for key (0 = not locked). */
+  lockRemaining(key, now) {
+    const e = this.entries.get(key);
+    if (!e) return 0;
+    return e.lockedUntil > now ? e.lockedUntil - now : 0;
+  }
+
+  recordFailure(key, now) {
+    let e = this.entries.get(key);
+    if (!e || (e.lockedUntil <= now && now - e.lastFailAt > this.windowMs)) {
+      e = { fails: 0, lastFailAt: now, lockedUntil: 0 };
+      this.entries.set(key, e);
+    }
+    e.fails += 1;
+    e.lastFailAt = now;
+    if (e.fails >= this.freeFails) {
+      const over = Math.min(e.fails - this.freeFails, 30);
+      const ms = Math.min(this.baseMs * Math.pow(2, over), this.maxMs);
+      e.lockedUntil = Math.max(e.lockedUntil, now + ms);
+    }
+    return this.lockRemaining(key, now);
+  }
+
+  reset(key) {
+    this.entries.delete(key);
+  }
+
+  prune(now) {
+    for (const [key, e] of this.entries) {
+      if (e.lockedUntil <= now && now - e.lastFailAt > this.windowMs) this.entries.delete(key);
+    }
+  }
+}
+
+const roomFailures = new FailureTracker(AUTH_ROOM_FREE_FAILS, AUTH_LOCK_BASE_MS, AUTH_LOCK_MAX_MS, AUTH_FAIL_WINDOW_MS);
+const ipFailures = AUTH_IP_FREE_FAILS > 0
+  ? new FailureTracker(AUTH_IP_FREE_FAILS, AUTH_LOCK_BASE_MS, AUTH_LOCK_MAX_MS, AUTH_FAIL_WINDOW_MS)
+  : null;
+const joinBuckets = new Map(); // ip -> { windowStart, count }
+
+function allowClientJoin(ip, now) {
+  if (CLIENT_JOINS_PER_MIN <= 0) return true;
+  let b = joinBuckets.get(ip);
+  if (!b || now - b.windowStart >= 60000) {
+    b = { windowStart: now, count: 0 };
+    joinBuckets.set(ip, b);
+  }
+  b.count += 1;
+  return b.count <= CLIENT_JOINS_PER_MIN;
+}
+
+function clientIp(req) {
+  if (TRUST_PROXY > 0) {
+    const xff = String(req.headers['x-forwarded-for'] || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    // Each trusted proxy appends the address it saw, so the client is TRUST_PROXY entries from the right.
+    if (xff.length >= TRUST_PROXY) return xff[xff.length - TRUST_PROXY];
+    if (xff.length > 0) return xff[0];
+  }
+  const addr = (req.socket && req.socket.remoteAddress) || 'unknown';
+  return addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+}
+
+function parseControl(data) {
+  try {
+    const obj = JSON.parse(data.toString('utf8'));
+    return obj && typeof obj.type === 'string' ? obj.type : '';
+  } catch (_) {
+    return '';
+  }
+}
 
 // roomToken -> { host: WsPeer, client: WsPeer | null, createdAt: number }
 const rooms = new Map();
@@ -78,6 +192,9 @@ class WsPeer {
     socket.setNoDelay(true);
     socket.on('data', (chunk) => this._handleData(chunk));
     socket.on('error', () => this._cleanup());
+    // http.Server sockets are half-open capable: treat the peer's FIN as a disconnect so the other side
+    // learns about it immediately instead of after the 75 s keepalive reaper.
+    socket.on('end', () => this._cleanup());
     socket.on('close', () => this._cleanup());
   }
 
@@ -235,6 +352,27 @@ class WsPeer {
   }
 }
 
+/** Completes the WebSocket upgrade, tells the client it is locked out, and closes. */
+function acceptAndRefuseLocked(socket, wsKey, retryAfterMs) {
+  const accept = crypto.createHash('sha1').update(wsKey + WS_GUID).digest('base64');
+  try {
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    const retryAfter = Math.ceil(retryAfterMs / 1000);
+    socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({ type: 'auth_locked', retryAfter }), 'utf8')));
+    const payload = Buffer.allocUnsafe(2);
+    payload.writeUInt16BE(1008, 0); // policy violation
+    socket.write(encodeWsFrame(0x8, payload));
+    socket.end();
+  } catch (_) {
+    try { socket.destroy(); } catch (_) {}
+  }
+}
+
 function rejectUpgrade(socket, statusCode, message) {
   try {
     socket.write(
@@ -281,6 +419,7 @@ server.on('upgrade', (req, socket, head) => {
       return rejectUpgrade(socket, 400, 'Invalid role or room token');
     }
 
+    const ip = clientIp(req);
     const wsKey = req.headers['sec-websocket-key'];
     if (!wsKey || typeof wsKey !== 'string') {
       return rejectUpgrade(socket, 400, 'Missing Sec-WebSocket-Key');
@@ -294,6 +433,14 @@ server.on('upgrade', (req, socket, head) => {
         return rejectUpgrade(socket, 409, 'Room already registered');
       }
     } else {
+      const now = Date.now();
+      if (!allowClientJoin(ip, now)) {
+        return rejectUpgrade(socket, 429, 'Too many connection attempts');
+      }
+      const locked = Math.max(roomFailures.lockRemaining(roomToken, now), ipFailures ? ipFailures.lockRemaining(ip, now) : 0);
+      if (locked > 0) {
+        return acceptAndRefuseLocked(socket, wsKey, locked);
+      }
       const existing = rooms.get(roomToken);
       if (!existing || !existing.host || existing.host.closed) {
         return rejectUpgrade(socket, 404, 'Host not online for this room');
@@ -317,6 +464,7 @@ server.on('upgrade', (req, socket, head) => {
     );
 
     const peer = new WsPeer(socket, role, roomToken);
+    peer.ip = ip;
     if (head && head.length > 0) {
       peer._handleData(head);
     }
@@ -329,10 +477,27 @@ server.on('upgrade', (req, socket, head) => {
         if (opcode === 0x2 && room.client && !room.client.closed) {
           room.client.sendBinary(data);
         } else if (opcode === 0x1 && room.client && !room.client.closed) {
-          const txt = data.toString('utf8');
-          if (txt.includes('local_closed')) {
-            room.client.sendText({ type: 'peer_left' });
-            room.client.close(1000);
+          const type = parseControl(data);
+          const client = room.client;
+          if (type === 'local_closed') {
+            client.sendText({ type: 'peer_left' });
+            client.close(1000);
+          } else if (type === 'auth_failed') {
+            // Host rejected the PIN confirmation of the current client. Count it against the room and the
+            // client's IP, then drop the client. Only one verdict per client connection is honoured.
+            if (!client.authVerdict) {
+              client.authVerdict = 'failed';
+              const now = Date.now();
+              roomFailures.recordFailure(roomToken, now);
+              if (ipFailures) ipFailures.recordFailure(client.ip, now);
+            }
+            client.sendText({ type: 'peer_left' });
+            client.close(1000);
+          } else if (type === 'auth_ok') {
+            if (!client.authVerdict) {
+              client.authVerdict = 'ok';
+              roomFailures.reset(roomToken);
+            }
           }
         }
       };
@@ -393,6 +558,16 @@ const keepalive = setInterval(() => {
   }
 }, 25000);
 keepalive.unref();
+
+const pruner = setInterval(() => {
+  const now = Date.now();
+  roomFailures.prune(now);
+  if (ipFailures) ipFailures.prune(now);
+  for (const [ip, b] of joinBuckets) {
+    if (now - b.windowStart >= 60000) joinBuckets.delete(ip);
+  }
+}, 60000);
+pruner.unref();
 
 server.listen(PORT, BIND_HOST, () => {
   console.log(`Secure RDP Relay listening on http://${BIND_HOST}:${PORT} (ws path: /ws)`);

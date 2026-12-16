@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using SecureRdpManager;
 
@@ -114,48 +117,6 @@ public static class TestRunner
         {
             try { if (File.Exists(tmpJson)) File.Delete(tmpJson); } catch { }
         }
-
-        // 7. InviteCodec encode/decode & security validation tests
-        string inviteCode = InviteCodec.Encode(new InvitePayload
-        {
-            Name = "Terje-Office",
-            Host = "100.88.12.34",
-            Port = 3389,
-            Username = "CORP\\terje",
-            AdminSession = true
-        });
-        Assert(inviteCode.StartsWith("SRDP1:"), "Invite code uses SRDP1 prefix");
-        string decErr;
-        var decoded = InviteCodec.Decode(inviteCode, out decErr);
-        Assert(decoded != null && decErr == null && decoded.Name == "Terje-Office" && decoded.Host == "100.88.12.34" && decoded.Username == "CORP\\terje",
-            "InviteCodec round-trip decode succeeds");
-
-        string badInviteErr;
-        var badInvite = InviteCodec.Decode("SRDP1:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("{\"Name\":\"Bad\",\"Host\":\"1.2.3.4\\r\\ndrivestoredirect:s:*\",\"Port\":3389}")), out badInviteErr);
-        Assert(badInvite == null && badInviteErr != null, "InviteCodec rejects CRLF host injection inside invite payload");
-
-        string badPrefixErr;
-        Assert(InviteCodec.Decode("NOTVALID:abc", out badPrefixErr) == null, "InviteCodec rejects unknown prefix");
-
-        // 7b. srdp:// share link encode/decode & password-rejection tests
-        string shareLink = InviteCodec.EncodeLink(new InvitePayload
-        {
-            Name = "SERVER",
-            Host = "192.168.50.180",
-            Port = 3389,
-            Username = "SERVER\\terje",
-            AdminSession = true
-        });
-        Assert(shareLink.StartsWith("srdp://connect?"), "Share link uses srdp://connect? scheme");
-        Assert(InviteCodec.IsShareLink(shareLink), "IsShareLink detects srdp:// links");
-        string linkErr;
-        var decodedLink = InviteCodec.Decode(shareLink, out linkErr);
-        Assert(decodedLink != null && linkErr == null && decodedLink.Name == "SERVER" && decodedLink.Host == "192.168.50.180" && decodedLink.Username == "SERVER\\terje" && decodedLink.AdminSession,
-            "srdp:// share link round-trip decode succeeds");
-
-        string pwdLinkErr;
-        Assert(InviteCodec.Decode("srdp://connect?name=PC&host=192.168.50.180&password=secret", out pwdLinkErr) == null && pwdLinkErr != null,
-            "srdp:// share link rejects embedded password parameters");
 
         // 8. PeerDiscoveryService beacon & anti-spoofing tests
         byte[] beaconBytes = PeerDiscoveryService.SerializeBeacon("Alice-WorkPC", 3389, "CORP\\alice", true, true);
@@ -301,7 +262,7 @@ public static class TestRunner
             try { if (File.Exists(tmpShaFile)) File.Delete(tmpShaFile); } catch { }
         }
 
-        // 12. Relay URL validation, token generation, and dual LAN+Internet srdp:// link tests
+        // 12. Relay URL validation and room token generation tests
         string rErr;
         Assert(RelayHelper.NormalizeAndValidateRelayUrl("https://my-relay.fly.dev", out rErr) == "wss://my-relay.fly.dev/ws" && rErr == null,
             "https:// relay URL normalized to wss://.../ws");
@@ -313,57 +274,27 @@ public static class TestRunner
         string genToken = RelayHelper.GenerateRoomToken();
         Assert(RelayHelper.IsValidRoomToken(genToken) && genToken.Length >= 40, "Generated 256-bit room token valid");
 
-        string internetOnlyLink = InviteCodec.EncodeLink(new InvitePayload
-        {
-            Name = "Alex",
-            Host = null,
-            Port = 3389,
-            Username = "GENERALSEKRET\u00C6R\\post",
-            AdminSession = true,
-            RelayUrl = "wss://relay.limadd.com",
-            RoomToken = genToken
-        });
-        string inetErr;
-        var decodedInet = InviteCodec.Decode(internetOnlyLink, out inetErr);
-        Assert(!internetOnlyLink.Contains("192.168") && !internetOnlyLink.Contains("host=") &&
-               decodedInet != null && inetErr == null && decodedInet.RelayUrl == "wss://relay.limadd.com/ws" && decodedInet.RoomToken == genToken,
-            "Pure internet srdp:// link omits local IP and round-trips cleanly");
-
-        string dualLink = InviteCodec.EncodeLink(new InvitePayload
-        {
-            Name = "Alex (\u00D8st)",
-            Host = "192.168.1.16",
-            Port = 3389,
-            Username = "GENERALSEKRET\u00C6R\\post",
-            AdminSession = true,
-            RelayUrl = "wss://my-relay.fly.dev",
-            RoomToken = genToken
-        });
-        string dualErr;
-        var decodedDual = InviteCodec.Decode(dualLink, out dualErr);
-        Assert(decodedDual != null && dualErr == null && decodedDual.Host == "192.168.1.16" &&
-               decodedDual.Username == "GENERALSEKRET\u00C6R\\post" &&
-               decodedDual.RelayUrl == "wss://my-relay.fly.dev/ws" && decodedDual.RoomToken == genToken,
-            "Dual LAN+Internet srdp:// link round-trip decode preserves Unicode username, LAN IP, and WSS relay room");
         Assert(PeerDiscoveryService.ValidateFriendlyName("Generalsekret\u00E6r PC") == null,
             "Unicode Norwegian friendly PC name accepted");
 
-        // 13. Live End-to-End Relay Integration Test (TCP Client -> RelayClientBridge -> Node WS Relay -> RelayHostBridge -> Mock Local RDP TCP)
+        // 13. Live end-to-end relay test: host + viewer over the Node.js WebSocket relay with the Partner ID + PIN cipher
         if (args != null && args.Length >= 2)
         {
             string liveRelayUrl = args[0];
             string liveSecret = args[1];
             bool e2eOk = RunLiveRelayE2ETest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
-            Assert(e2eOk, "Live E2E binary TCP tunnel through Node.js WebSocket relay round-tripped 16KB byte-for-byte");
+            Assert(e2eOk, "Live E2E encrypted packets round-trip host <-> viewer through Node.js WebSocket relay");
 
             bool badSecretRejected = RunBadSecretTest(liveRelayUrl, "wrong-secret").GetAwaiter().GetResult();
             Assert(badSecretRejected, "Relay server rejected unauthorized X-Relay-Secret");
 
-            bool eofPropagated = RunLocalClosedEofTest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
-            Assert(eofPropagated, "Host local_closed cleanly propagates EOF to client TCP socket without hanging");
+            bool peerLeft = RunHostLeftTest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
+            Assert(peerLeft, "Viewer is told peer_left when the host disconnects");
+
+            RunLiveRemoteControlTests(liveRelayUrl, liveSecret);
         }
 
-        // 14. TeamViewer-style Partner ID, PIN, E2E AES-256+HMAC-SHA256 cipher, and PacketCodec tests
+        // 14. TeamViewer-style Partner ID, PIN, SPAKE2 + E2E session cipher, and PacketCodec tests
         string pid = RemoteProtocol.GeneratePartnerId();
         string pin = RemoteProtocol.GenerateSessionPin();
         Assert(RemoteProtocol.IsValidPartnerId(pid) && pid.Length == 11, "Generated 9-digit formatted Partner ID valid");
@@ -377,30 +308,7 @@ public static class TestRunner
                parsedId == "482 915 307" && parsedPin == "739412",
             "Parsed 'ID: ... | PIN: ...' clipboard invite text cleanly");
 
-        using (var cipherOk = new E2ESessionCipher("482 915 307", "739412"))
-        using (var cipherWrong = new E2ESessionCipher("482 915 307", "000000"))
-        {
-            byte[] sampleJpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4 };
-            byte[] framePayload = PacketCodec.EncodeScreenFrame(1920, 1080, sampleJpeg);
-            byte[] encrypted = cipherOk.EncryptPacket(RemotePacketType.ScreenFrame, framePayload);
-
-            RemotePacketType decType;
-            byte[] decPayload;
-            Assert(cipherOk.TryDecryptPacket(encrypted, out decType, out decPayload) && decType == RemotePacketType.ScreenFrame,
-                "E2E AES-256+HMAC-SHA256 decrypts valid ScreenFrame");
-
-            int rw, rh; byte[] rjpg;
-            Assert(PacketCodec.TryDecodeScreenFrame(decPayload, out rw, out rh, out rjpg) && rw == 1920 && rh == 1080 && rjpg.Length == sampleJpeg.Length,
-                "ScreenFrame codec round-trips dimensions and JPEG bytes");
-
-            Assert(!cipherWrong.TryDecryptPacket(encrypted, out decType, out decPayload),
-                "E2E cipher rejects frame encrypted with wrong Session PIN");
-
-            byte[] tampered = (byte[])encrypted.Clone();
-            tampered[20] ^= 0xFF;
-            Assert(!cipherOk.TryDecryptPacket(tampered, out decType, out decPayload),
-                "E2E HMAC-SHA256 rejects tampered ciphertext");
-        }
+        RunRemoteSecurityTests();
 
         byte[] mBytes = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, 32768, 16384, -120);
         RemoteMouseAction mAct; ushort mx, my; int mw;
@@ -413,50 +321,672 @@ public static class TestRunner
         Assert(PacketCodec.TryDecodeKeyEvent(kBytes, out kUp, out kVk) && kUp && kVk == 0x41,
             "KeyEvent codec round-trips key-up and VK code");
 
-        Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
-        return _failed == 0 ? 0 : 1;
-    }
-
-    private static async Task<bool> RunLocalClosedEofTest(string relayUrl, string relaySecret)
-    {
-        var mockRdp = new TcpListener(IPAddress.Loopback, 0);
-        mockRdp.Start();
-        int mockPort = ((IPEndPoint)mockRdp.LocalEndpoint).Port;
-
-        // Immediately accept and close to simulate RDP rejecting/closing connection
-        var closeTask = Task.Run(async () =>
+        // 15. Change-only screen streaming: ScreenUpdate / MonitorList codecs
+        var upd = new ScreenUpdate
         {
-            using (TcpClient accepted = await mockRdp.AcceptTcpClientAsync().ConfigureAwait(false))
-            {
-                await Task.Delay(50).ConfigureAwait(false);
-            }
-        });
+            MonitorIndex = 1, IsKeyframe = true, CursorVisible = true,
+            SourceWidth = 2560, SourceHeight = 1440, CanvasWidth = 1600, CanvasHeight = 900,
+            CursorX = 1234, CursorY = 65535
+        };
+        upd.Regions.Add(new ScreenRegion { X = 0, Y = 0, Width = 64, Height = 64, Jpeg = new byte[] { 0xFF, 0xD8, 1, 2, 3 } });
+        upd.Regions.Add(new ScreenRegion { X = 1536, Y = 836, Width = 64, Height = 64, Jpeg = new byte[] { 0xFF, 0xD8, 9, 9 } });
+        byte[] updBytes = PacketCodec.EncodeScreenUpdate(upd);
+        ScreenUpdate updBack;
+        Assert(PacketCodec.TryDecodeScreenUpdate(updBytes, out updBack) && updBack.MonitorIndex == 1 && updBack.IsKeyframe &&
+               updBack.CursorVisible && updBack.SourceWidth == 2560 && updBack.CanvasHeight == 900 && updBack.CursorX == 1234 &&
+               updBack.CursorY == 65535 && updBack.Regions.Count == 2 && updBack.Regions[1].X == 1536 && updBack.Regions[1].Jpeg.Length == 4,
+            "ScreenUpdate codec round-trips header, cursor and regions");
 
+        byte[] truncated = new byte[updBytes.Length - 1];
+        Buffer.BlockCopy(updBytes, 0, truncated, 0, truncated.Length);
+        Assert(!PacketCodec.TryDecodeScreenUpdate(truncated, out updBack), "ScreenUpdate decoder rejects truncated payload");
+
+        byte[] trailing = new byte[updBytes.Length + 3];
+        Buffer.BlockCopy(updBytes, 0, trailing, 0, updBytes.Length);
+        Assert(!PacketCodec.TryDecodeScreenUpdate(trailing, out updBack), "ScreenUpdate decoder rejects trailing bytes");
+
+        upd.Regions[1].X = 1580; // 1580 + 64 > 1600 canvas width
+        Assert(!PacketCodec.TryDecodeScreenUpdate(PacketCodec.EncodeScreenUpdate(upd), out updBack),
+            "ScreenUpdate decoder rejects regions outside the canvas");
+
+        var cursorOnly = new ScreenUpdate { SourceWidth = 800, SourceHeight = 600, CanvasWidth = 800, CanvasHeight = 600, CursorX = 5, CursorY = 6 };
+        byte[] cursorOnlyBytes = PacketCodec.EncodeScreenUpdate(cursorOnly);
+        Assert(cursorOnlyBytes.Length == 25 && PacketCodec.TryDecodeScreenUpdate(cursorOnlyBytes, out updBack) && updBack.Regions.Count == 0,
+            "Pointer-only ScreenUpdate is a 25-byte header");
+
+        var mons = new List<MonitorDescriptor>
+        {
+            new MonitorDescriptor { Left = 0, Top = 0, Width = 1920, Height = 1080, IsPrimary = true, Name = "DISPLAY1" },
+            new MonitorDescriptor { Left = 1920, Top = -200, Width = 2560, Height = 1440, IsPrimary = false, Name = "DISPLAY2" }
+        };
+        List<MonitorDescriptor> monsBack; int activeBack;
+        Assert(PacketCodec.TryDecodeMonitorList(PacketCodec.EncodeMonitorList(mons, 1), out monsBack, out activeBack) &&
+               activeBack == 1 && monsBack.Count == 2 && monsBack[1].Top == -200 && monsBack[1].Width == 2560 &&
+               monsBack[0].IsPrimary && monsBack[1].Name == "DISPLAY2" && monsBack[1].Index == 1,
+            "MonitorList codec round-trips layout, primary flag and names");
+
+        ushort vX, vY;
+        NativeInputAndScreen.MapMonitorToVirtualDesktop(0, 0, mons[1], mons, out vX, out vY);
+        Assert(Math.Abs(vX - 1920 * 65535.0 / 4479) < 2 && vY == 0,
+            "Monitor-relative mouse position maps onto the virtual desktop");
+
+        // 16. Dirty tile tracking
+        int fw = 200, fh = 130, fstride = fw * 4;
+        byte[] surface = new byte[fstride * fh];
+        var surfHandle = System.Runtime.InteropServices.GCHandle.Alloc(surface, System.Runtime.InteropServices.GCHandleType.Pinned);
         try
         {
-            string room = RelayHelper.GenerateRoomToken();
-            using (var hostBridge = new RelayHostBridge(relayUrl, room, mockPort, relaySecret))
+            IntPtr sp = surfHandle.AddrOfPinnedObject();
+            using (var tracker = new DirtyTileTracker(fw, fh, 64))
             {
-                await hostBridge.StartAsync().ConfigureAwait(false);
-                using (var clientBridge = new RelayClientBridge(relayUrl, room, relaySecret))
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                Assert(tracker.TakeDirtyRects().Count == 0, "Identical frame produces no dirty tiles");
+
+                surface[(70 * fstride) + 130 * 4] = 0xAB; // pixel (130,70) -> tile (2,1)
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                List<PixelRect> d1 = tracker.TakeDirtyRects();
+                Assert(d1.Count == 1 && d1[0].X == 128 && d1[0].Y == 64 && d1[0].Width == 64 && d1[0].Height == 64,
+                    "Single changed pixel marks exactly one tile");
+                Assert(tracker.Pixels[(70 * fstride) + 130 * 4] == 0xAB, "Changed pixels are copied into the frame buffer");
+
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                Assert(tracker.TakeDirtyRects().Count == 0, "Repainting identical pixels costs nothing");
+
+                surface[(10 * fstride) + 199 * 4 + 1] = 1;  // tile (3,0) edge tile, 8px wide
+                surface[(129 * fstride) + 199 * 4 + 2] = 1; // tile (3,2) edge tile, 2px tall
+                surface[(100 * fstride) + 199 * 4] = 1;     // tile (3,1)
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                List<PixelRect> d2 = tracker.TakeDirtyRects();
+                Assert(d2.Count == 1 && d2[0].X == 192 && d2[0].Y == 0 && d2[0].Width == 8 && d2[0].Height == 130,
+                    "Vertically adjacent dirty tiles merge and clip to frame edges");
+
+                surface[5 * fstride + 5 * 4] = 7; surface[5 * fstride + 70 * 4] = 7;
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, 100, 100);
+                List<PixelRect> d3 = tracker.TakeDirtyRects();
+                Assert(d3.Count == 1 && d3[0].X == 0 && d3[0].Width == 128 && d3[0].Height == 64,
+                    "Horizontally adjacent dirty tiles merge into one run");
+
+                surface[120 * fstride + 120 * 4] = 9;
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, 100, 100); // change lies outside the reported rect
+                Assert(tracker.TakeDirtyRects().Count == 0, "Only OS-reported regions are scanned");
+
+                tracker.MarkAllDirty();
+                List<PixelRect> all = tracker.TakeDirtyRects();
+                long allArea = 0; foreach (PixelRect r in all) allArea += r.Area;
+                Assert(allArea == (long)fw * fh && tracker.DirtyTileCount == 0, "MarkAllDirty covers the whole frame once");
+
+                // Encoder: keyframe covers canvas, regions decode to declared sizes
+                var enc = new RegionFrameEncoder();
+                List<ScreenUpdate> kf = enc.Encode(tracker, null, true, StreamQuality.HD, 0, new CursorState { X = 100, Y = 65, Visible = true });
+                long kfArea = 0; bool sizesOk = true;
+                foreach (ScreenRegion r in kf[0].Regions)
                 {
-                    int localPort = await clientBridge.StartAsync().ConfigureAwait(false);
-                    using (var viewerTcp = new TcpClient())
-                    {
-                        await viewerTcp.ConnectAsync(RelayClientBridge.TunnelBindAddress, localPort).ConfigureAwait(false);
-                        NetworkStream ns = viewerTcp.GetStream();
-                        byte[] buf = new byte[64];
-                        Task<int> readTask = ns.ReadAsync(buf, 0, buf.Length);
-                        Task finished = await Task.WhenAny(readTask, Task.Delay(3000)).ConfigureAwait(false);
-                        await Task.WhenAny(closeTask, Task.Delay(1000)).ConfigureAwait(false);
-                        return finished == readTask && readTask.Result == 0;
-                    }
+                    kfArea += (long)r.Width * r.Height;
+                    using (var ms = new MemoryStream(r.Jpeg))
+                    using (var img = System.Drawing.Image.FromStream(ms))
+                        sizesOk &= img.Width == r.Width && img.Height == r.Height;
                 }
+                Assert(kf.Count == 1 && kf[0].IsKeyframe && kfArea == (long)fw * fh && sizesOk && kf[0].CursorVisible,
+                    "Keyframe encodes the whole canvas as valid JPEG bands");
+
+                List<ScreenUpdate> idle = enc.Encode(tracker, new List<PixelRect>(), false, StreamQuality.HD, 0, new CursorState());
+                Assert(idle.Count == 1 && idle[0].Regions.Count == 0 && !idle[0].IsKeyframe, "No changes encode to an empty update");
+
+                List<ScreenUpdate> part = enc.Encode(tracker, new List<PixelRect> { new PixelRect(128, 64, 64, 64) }, false, StreamQuality.HD, 0, new CursorState());
+                Assert(part.Count == 1 && part[0].Regions.Count == 1 && part[0].Regions[0].X == 128 && part[0].Regions[0].Width == 64,
+                    "Partial update sends only the changed rectangle");
             }
         }
         finally
         {
-            try { mockRdp.Stop(); } catch { }
+            surfHandle.Free();
+        }
+
+        int cw2, ch2;
+        RegionFrameEncoder.GetCanvasSize(StreamQuality.Smooth, 2560, 1440, out cw2, out ch2);
+        Assert(cw2 == 1280 && ch2 == 720, "Smooth quality scales 2560x1440 to 1280x720 canvas");
+        List<PixelRect> mapped = RegionFrameEncoder.MapToCanvas(new List<PixelRect> { new PixelRect(2496, 1408, 64, 32) }, 2560, 1440, 1280, 720);
+        Assert(mapped.Count == 1 && mapped[0].Right == 1280 && mapped[0].Bottom == 720 && mapped[0].X == 1247,
+            "Scaled regions get a 1px blend margin and clamp to the canvas");
+
+        // 17. Shared clipboard + file transfer over the E2E channel
+        RunTransferTests();
+
+        Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunTransferTests()
+    {
+        string clip;
+        string unicode = "Hei p\u00E5 deg \u00C6\u00D8\u00C5 \U0001F600";
+        Assert(TransferCodec.TryDecodeClipboardText(TransferCodec.EncodeClipboardText(unicode), out clip) && clip == unicode,
+            "ClipboardText codec round-trips Unicode text");
+        Assert(!TransferCodec.TryDecodeClipboardText(new byte[TransferCodec.MaxClipboardBytes + 1], out clip),
+            "ClipboardText over 1 MB rejected");
+        Assert(!TransferCodec.TryDecodeClipboardText(new byte[] { 0xC3, 0x28 }, out clip),
+            "ClipboardText with invalid UTF-8 rejected");
+
+        uint oid; long osize; string oname;
+        Assert(TransferCodec.TryDecodeFileOffer(TransferCodec.EncodeFileOffer(0xDEADBEEF, 5000000000L, "r\u00E6port.pdf"), out oid, out osize, out oname) &&
+               oid == 0xDEADBEEF && osize == 5000000000L && oname == "r\u00E6port.pdf",
+            "FileOffer codec round-trips id, 64-bit size and Unicode name");
+
+        Assert(FileTransferManager.SanitizeFileName("..\\..\\Windows\\System32\\evil.dll") == "evil.dll", "Sanitize strips backslash path traversal");
+        Assert(FileTransferManager.SanitizeFileName("../../etc/passwd") == "passwd", "Sanitize strips slash path traversal");
+        Assert(FileTransferManager.SanitizeFileName("C:evil.txt") == "C_evil.txt", "Sanitize blocks drive-relative names");
+        Assert(FileTransferManager.SanitizeFileName("file.txt:Zone.Identifier") == "file.txt_Zone.Identifier", "Sanitize blocks alternate data streams");
+        Assert(FileTransferManager.SanitizeFileName("CON.txt") == "_CON.txt" && FileTransferManager.SanitizeFileName("lpt1") == "_lpt1", "Sanitize prefixes reserved device names");
+        Assert(FileTransferManager.SanitizeFileName("..") == "received-file" && FileTransferManager.SanitizeFileName("") == "received-file", "Sanitize replaces empty names");
+        Assert(FileTransferManager.SanitizeFileName("notes. . ") == "notes" && FileTransferManager.SanitizeFileName(".hidden") == "hidden", "Sanitize trims dots and spaces");
+        Assert(FileTransferManager.SanitizeFileName("a\u0001b?.txt") == "a_b_.txt", "Sanitize replaces control and wildcard characters");
+
+        string root = Path.Combine(Path.GetTempPath(), "onelink-xfer-" + Guid.NewGuid().ToString("N"));
+        string srcDir = Path.Combine(root, "src");
+        string recvDir = Path.Combine(root, "recv");
+        Directory.CreateDirectory(srcDir);
+        try
+        {
+            // Two managers wired back to back through the real E2E cipher, like Viewer <-> Host.
+            E2ESessionCipher viewerSide, hostSide;
+            if (!RunHandshake("482 915 307", "739412", "482 915 307", "739412", out hostSide, out viewerSide))
+                throw new InvalidOperationException("Handshake failed in transfer test setup.");
+            FileTransferManager sender = null, receiver = null;
+            var pipeLock = new object();
+            Func<FileTransferManager> getReceiver = () => receiver;
+            Func<FileTransferManager> getSender = () => sender;
+            sender = new FileTransferManager(Path.Combine(root, "unused"), (t, p, ct) => Deliver(viewerSide, hostSide, t, p, getReceiver(), pipeLock));
+            receiver = new FileTransferManager(recvDir, (t, p, ct) => Deliver(hostSide, viewerSide, t, p, getSender(), pipeLock));
+            var results = new List<FileTransferProgress>();
+            receiver.Progress += pr => { lock (results) results.Add(pr); };
+
+            byte[] data = new byte[300 * 1024 + 123];
+            new Random(42).NextBytes(data);
+            string srcFile = Path.Combine(srcDir, "Budsjett \u00C6\u00D8\u00C5.bin");
+            File.WriteAllBytes(srcFile, data);
+
+            sender.SendFileAsync(srcFile, CancellationToken.None).GetAwaiter().GetResult();
+            FileTransferProgress done = null;
+            lock (results) foreach (var r in results) if (r.Completed) done = r;
+            Assert(done != null && done.SavedPath != null && File.Exists(done.SavedPath) &&
+                   Path.GetFileName(done.SavedPath) == "Budsjett \u00C6\u00D8\u00C5.bin" &&
+                   BytesEqual(File.ReadAllBytes(done.SavedPath), data),
+                "300 KB file transferred through E2E cipher byte-for-byte with Unicode name");
+            Assert(Directory.GetFiles(recvDir, "*.onelink-part").Length == 0, "No .part files left after a completed transfer");
+
+            sender.SendFileAsync(srcFile, CancellationToken.None).GetAwaiter().GetResult();
+            Assert(File.Exists(Path.Combine(recvDir, "Budsjett \u00C6\u00D8\u00C5 (1).bin")),
+                "Second copy saved as 'name (1).ext' instead of overwriting");
+
+            // Tampered transfer: correct chunks but wrong checksum -> discarded, no file kept.
+            int before = Directory.GetFiles(recvDir).Length;
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(77, 4, "bad.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(77, 0, new byte[] { 1, 2, 3, 4 }, 0, 4));
+            receiver.HandlePacket(RemotePacketType.FileComplete, TransferCodec.EncodeFileComplete(77, new byte[32]));
+            Assert(Directory.GetFiles(recvDir).Length == before && receiver.ActiveIncomingCount == 0,
+                "File with wrong SHA-256 is discarded and its .part file deleted");
+
+            // Out-of-order / oversized chunk aborts the transfer.
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(78, 4, "short.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(78, 0, new byte[8], 0, 8));
+            Assert(receiver.ActiveIncomingCount == 0 && Directory.GetFiles(recvDir).Length == before,
+                "Chunk larger than the offered size aborts the transfer");
+
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(79, TransferCodec.MaxFileSize + 1, "huge.iso"));
+            Assert(receiver.ActiveIncomingCount == 0, "Offer above 4 GB rejected");
+
+            // Sender abort deletes the partial file on the receiver.
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(80, 10, "partial.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(80, 0, new byte[5], 0, 5));
+            receiver.HandlePacket(RemotePacketType.FileCancel, TransferCodec.EncodeFileCancel(80, TransferCodec.CancelBySender, "stop"));
+            Assert(receiver.ActiveIncomingCount == 0 && Directory.GetFiles(recvDir).Length == before,
+                "Sender cancel removes the partial file");
+
+            // Session end cleans up in-progress transfers.
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(81, 10, "inflight.txt"));
+            receiver.CancelAll("Session ended.");
+            Assert(receiver.ActiveIncomingCount == 0 && Directory.GetFiles(recvDir).Length == before,
+                "CancelAll on session end removes in-progress files");
+
+            // Path traversal in an offered name stays inside the receive folder.
+            byte[] one = new byte[] { 42 };
+            byte[] oneHash;
+            using (var sha = System.Security.Cryptography.SHA256.Create()) oneHash = sha.ComputeHash(one);
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(82, 1, "..\\..\\escape.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(82, 0, one, 0, 1));
+            receiver.HandlePacket(RemotePacketType.FileComplete, TransferCodec.EncodeFileComplete(82, oneHash));
+            Assert(File.Exists(Path.Combine(recvDir, "escape.txt")) && !File.Exists(Path.Combine(root, "escape.txt")),
+                "Path traversal in offered file name is saved inside the receive folder");
+
+            // Packets for unknown transfer ids are ignored without throwing.
+            Assert(receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(999, 0, one, 0, 1)) &&
+                   !receiver.HandlePacket(RemotePacketType.ClipboardText, new byte[0]),
+                "Unknown transfer ids ignored; non-transfer packets passed through");
+
+            // Receiver rejection stops the sender.
+            var rejectingSender = new FileTransferManager(Path.Combine(root, "unused"), (t, p, ct) => Task.Delay(Timeout.Infinite, ct));
+            FileTransferProgress rejected = null;
+            rejectingSender.Progress += pr => { if (pr.Failed) rejected = pr; };
+            byte[] big = new byte[2 * 1024 * 1024];
+            string bigFile = Path.Combine(srcDir, "big.bin");
+            File.WriteAllBytes(bigFile, big);
+            var cts = new CancellationTokenSource();
+            cts.CancelAfter(50);
+            rejectingSender.SendFileAsync(bigFile, cts.Token).GetAwaiter().GetResult();
+            Assert(rejected != null && rejectingSender.ActiveOutgoingCount == 0, "Cancelled outgoing transfer reports failure and cleans up");
+
+            Assert(FileTransferManager.Describe(new FileTransferProgress { Incoming = true, FileName = "a.txt", TotalBytes = 2048, TransferredBytes = 1024 }).Contains("50%"),
+                "Progress text shows percentage");
+            viewerSide.Dispose();
+            hostSide.Dispose();
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    private static Task Deliver(E2ESessionCipher from, E2ESessionCipher to, RemotePacketType type, byte[] payload, FileTransferManager target, object pipeLock)
+    {
+        byte[] wire;
+        RemotePacketType t; byte[] p;
+        bool ok;
+        // Encrypt + decrypt under one lock so sequence numbers stay in order, as the real send lock guarantees.
+        lock (pipeLock)
+        {
+            wire = from.EncryptPacket(type, payload);
+            ok = to.TryDecryptPacket(wire, out t, out p);
+        }
+        if (ok)
+        {
+            lock (pipeLock) target.HandlePacket(t, p);
+        }
+        return Task.FromResult(0);
+    }
+
+    private static bool BytesEqual(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    // 15. SPAKE2 PIN-authenticated key exchange, replay-protected session cipher, and wrong-PIN throttling
+    private static string ToHex(byte[] b) { return BitConverter.ToString(b).Replace("-", "").ToLowerInvariant(); }
+
+    private static bool RunHandshake(string hostId, string hostPin, string viewerId, string viewerPin,
+        out E2ESessionCipher hostCipher, out E2ESessionCipher viewerCipher)
+    {
+        hostCipher = null;
+        viewerCipher = null;
+        var viewer = RemoteHandshake.ForViewer(viewerId, viewerPin);
+        var host = RemoteHandshake.ForHost(hostId, RemoteHandshake.DerivePinScalar(hostId, hostPin));
+        HandshakeMessageType t;
+        byte[] body, hostShare, viewerConfirm, hostConfirm;
+        if (!RemoteHandshake.TryDecode(viewer.CreateViewerShare(), out t, out body) || t != HandshakeMessageType.ViewerShare) return false;
+        if (!host.TryHandleViewerShare(body, out hostShare)) return false;
+        if (!RemoteHandshake.TryDecode(hostShare, out t, out body) || t != HandshakeMessageType.HostShare) return false;
+        if (!viewer.TryHandleHostShare(body, out viewerConfirm)) return false;
+        if (!RemoteHandshake.TryDecode(viewerConfirm, out t, out body) || t != HandshakeMessageType.ViewerConfirm) return false;
+        if (!host.TryHandleViewerConfirm(body, out hostConfirm, out hostCipher)) return false;
+        if (!RemoteHandshake.TryDecode(hostConfirm, out t, out body) || t != HandshakeMessageType.HostConfirm) return false;
+        return viewer.TryHandleHostConfirm(body, out viewerCipher);
+    }
+
+    private static void RunRemoteSecurityTests()
+    {
+        // RFC 9382 Appendix B, SPAKE2-P256-SHA256-HKDF-HMAC test vector 1 (A = "server", B = "client")
+        var w = P256Point.Hex("2ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f");
+        var x = P256Point.Hex("43dd0fd7215bdcb482879fca3220c6a968e66d70b1356cac18bb26c84a78d729");
+        var y = P256Point.Hex("dcb60106f276b02606d8ef0a328c02e4b629f84f89786af5befb0bc75b6e66be");
+        byte[] idA = System.Text.Encoding.ASCII.GetBytes("server");
+        byte[] idB = System.Text.Encoding.ASCII.GetBytes("client");
+        var spA = new Spake2(true, idA, idB, w, x);
+        var spB = new Spake2(false, idA, idB, w, y);
+        bool finished = spA.TryFinish(spB.MyShare) && spB.TryFinish(spA.MyShare);
+        Assert(finished && ToHex(spA.Ke) == "0e0672dc86f8e45565d338b0540abe69" && ToHex(spB.Ke) == ToHex(spA.Ke),
+            "SPAKE2-P256 matches RFC 9382 test vector: Ke");
+        Assert(finished && ToHex(spA.KcA) == "00c12546835755c86d8c0db7851ae86f" && ToHex(spA.KcB) == "a9fa3406c3b781b93d804485430ca27a",
+            "SPAKE2-P256 matches RFC 9382 test vector: KcA / KcB");
+        Assert(finished && ToHex(spA.ConfirmationA()) == "58ad4aa88e0b60d5061eb6b5dd93e80d9c4f00d127c65b3b35b1b5281fee38f0" &&
+               ToHex(spB.ConfirmationB()) == "d3e2e547f1ae04f2dbdbf0fc4b79f8ecff2dff314b5d32fe9fcef2fb26dc459b",
+            "SPAKE2-P256 matches RFC 9382 test vector: A conf / B conf");
+        Assert(finished && spA.VerifyPeerConfirmation(spB.ConfirmationB()) && spB.VerifyPeerConfirmation(spA.ConfirmationA()),
+            "SPAKE2 confirmations verify on both sides");
+
+        Assert(ToHex(P256Point.G.Multiply(x).EncodeUncompressed()) ==
+               "04bd5eec6695a3d78cda026f832d8a65292948f3243bd99c4776308feab14aaba5331d5ab95b812d481af23a9d46722454420ccc70b5d257f248456041e1db30a0",
+            "P-256 scalar multiplication matches OpenSSL");
+        byte[] offCurve = P256Point.G.EncodeUncompressed();
+        offCurve[64] ^= 0x01;
+        Assert(P256Point.Decode(offCurve) == null && P256Point.Decode(new byte[65]) == null && P256Point.Decode(new byte[10]) == null,
+            "P-256 decoder rejects off-curve, zero and malformed points");
+        var vBad = RemoteHandshake.ForViewer("482 915 307", "739412");
+        byte[] ignored;
+        Assert(!vBad.TryHandleHostShare(offCurve, out ignored), "Handshake rejects an invalid peer share (invalid-curve attack)");
+
+        // Full handshake with matching PIN
+        E2ESessionCipher hostC, viewerC;
+        bool okHs = RunHandshake("482 915 307", "739412", "482915307", "739412", out hostC, out viewerC);
+        Assert(okHs && hostC != null && viewerC != null, "SPAKE2 handshake succeeds with matching Partner ID + PIN");
+        if (okHs)
+        {
+            byte[] sampleJpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4 };
+            byte[] frame = hostC.EncryptPacket(RemotePacketType.ScreenFrame, PacketCodec.EncodeScreenFrame(1920, 1080, sampleJpeg));
+            RemotePacketType decType;
+            byte[] decPayload;
+            Assert(viewerC.TryDecryptPacket(frame, out decType, out decPayload) && decType == RemotePacketType.ScreenFrame,
+                "Session cipher decrypts host -> viewer ScreenFrame");
+            int rw, rh; byte[] rjpg;
+            Assert(PacketCodec.TryDecodeScreenFrame(decPayload, out rw, out rh, out rjpg) && rw == 1920 && rh == 1080 && rjpg.Length == sampleJpeg.Length,
+                "ScreenFrame codec round-trips dimensions and JPEG bytes");
+
+            byte[] click0 = viewerC.EncryptPacket(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.LeftDown, 100, 200, 0));
+            byte[] click1 = viewerC.EncryptPacket(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.LeftUp, 100, 200, 0));
+            Assert(!hostC.TryDecryptPacket(click1, out decType, out decPayload), "Out-of-order input packet rejected");
+            Assert(hostC.TryDecryptPacket(click0, out decType, out decPayload) && decType == RemotePacketType.MouseEvent,
+                "In-order input packet 0 accepted");
+            Assert(hostC.TryDecryptPacket(click1, out decType, out decPayload), "In-order input packet 1 accepted");
+            Assert(!hostC.TryDecryptPacket(click0, out decType, out decPayload) && !hostC.TryDecryptPacket(click1, out decType, out decPayload),
+                "Replayed input packets rejected");
+
+            byte[] reflected = hostC.EncryptPacket(RemotePacketType.KeyEvent, PacketCodec.EncodeKeyEvent(false, 0x41));
+            Assert(!hostC.TryDecryptPacket(reflected, out decType, out decPayload),
+                "Host rejects its own packet reflected back (directional keys)");
+
+            byte[] tampered = viewerC.EncryptPacket(RemotePacketType.KeyEvent, PacketCodec.EncodeKeyEvent(false, 0x41));
+            tampered[3] ^= 0x01; // flip a sequence-number bit
+            Assert(!hostC.TryDecryptPacket(tampered, out decType, out decPayload), "Tampered sequence number rejected by HMAC");
+            tampered = viewerC.EncryptPacket(RemotePacketType.KeyEvent, PacketCodec.EncodeKeyEvent(false, 0x41));
+            tampered[30] ^= 0xFF;
+            Assert(!hostC.TryDecryptPacket(tampered, out decType, out decPayload), "Tampered ciphertext rejected by HMAC");
+
+            // A second session with the same PIN gets fresh keys: recorded packets can't be replayed into it.
+            E2ESessionCipher hostC2, viewerC2;
+            byte[] recorded = viewerC.EncryptPacket(RemotePacketType.KeyEvent, PacketCodec.EncodeKeyEvent(false, 0x0D));
+            Assert(RunHandshake("482915307", "739412", "482915307", "739412", out hostC2, out viewerC2) &&
+                   !hostC2.TryDecryptPacket(recorded, out decType, out decPayload),
+                "Packet recorded in one session is rejected in the next session (fresh keys per session)");
+        }
+
+        // Wrong PIN: host refuses the viewer's confirmation and never sends its own
+        {
+            var viewer = RemoteHandshake.ForViewer("482915307", "000000");
+            var host = RemoteHandshake.ForHost("482915307", RemoteHandshake.DerivePinScalar("482915307", "739412"));
+            HandshakeMessageType t; byte[] body, hostShare, viewerConfirm, hostConfirm;
+            E2ESessionCipher c;
+            RemoteHandshake.TryDecode(viewer.CreateViewerShare(), out t, out body);
+            bool shareOk = host.TryHandleViewerShare(body, out hostShare);
+            RemoteHandshake.TryDecode(hostShare, out t, out body);
+            bool confirmBuilt = viewer.TryHandleHostShare(body, out viewerConfirm);
+            RemoteHandshake.TryDecode(viewerConfirm, out t, out body);
+            bool accepted = host.TryHandleViewerConfirm(body, out hostConfirm, out c);
+            Assert(shareOk && confirmBuilt && !accepted && hostConfirm == null && c == null,
+                "Wrong PIN rejected by host, which reveals no confirmation of its own");
+            Assert(!host.TryHandleViewerConfirm(body, out hostConfirm, out c), "Each handshake allows exactly one PIN guess");
+        }
+
+        E2ESessionCipher hx, vx;
+        Assert(!RunHandshake("482915307", "739412", "482915308", "739412", out hx, out vx),
+            "Handshake fails when Partner IDs differ even with the same PIN");
+
+        HandshakeMessageType ht; byte[] hb;
+        Assert(!RemoteHandshake.TryDecode(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, out ht, out hb),
+            "Non-handshake frames (e.g. outdated 0.0.7 viewer) are not parsed as handshake messages");
+        HandshakeErrorCode ec; int retry;
+        Assert(RemoteHandshake.TryDecode(RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, 120), out ht, out hb) &&
+               ht == HandshakeMessageType.Error && RemoteHandshake.TryDecodeError(hb, out ec, out retry) &&
+               ec == HandshakeErrorCode.LockedOut && retry == 120,
+            "Handshake error message round-trips code and retry-after");
+
+        // Host-side wrong-PIN limiter with a fake clock
+        DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var limiter = new PinAttemptLimiter(5, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(30), () => now);
+        TimeSpan rem;
+        TimeSpan last = TimeSpan.Zero;
+        for (int i = 0; i < 4; i++) last = limiter.RecordFailure();
+        Assert(last == TimeSpan.Zero && !limiter.IsLockedOut(out rem), "First 4 wrong PINs do not lock the host");
+        last = limiter.RecordFailure();
+        Assert(last == TimeSpan.FromSeconds(30) && limiter.IsLockedOut(out rem) && rem == TimeSpan.FromSeconds(30),
+            "5th wrong PIN locks new attempts for 30 s");
+        now = now.AddSeconds(31);
+        Assert(!limiter.IsLockedOut(out rem), "Lockout expires");
+        Assert(limiter.RecordFailure() == TimeSpan.FromSeconds(60), "Next wrong PIN doubles the lockout to 60 s");
+        for (int i = 0; i < 20; i++) last = limiter.RecordFailure();
+        Assert(last == TimeSpan.FromMinutes(30), "Lockout is capped at 30 minutes");
+        limiter.RecordSuccess();
+        Assert(!limiter.IsLockedOut(out rem) && limiter.Failures == 0, "Correct PIN resets the limiter");
+    }
+
+    // 16. Live remote-control handshake: real ScreenHostEngine <-> Node relay <-> scripted viewer
+    private sealed class MockViewer : IDisposable
+    {
+        private readonly System.Net.WebSockets.ClientWebSocket _ws = new System.Net.WebSockets.ClientWebSocket();
+        public readonly List<string> Texts = new List<string>();
+
+        public static async Task<MockViewer> ConnectAsync(string relayUrl, string secret, string partnerId)
+        {
+            var v = new MockViewer();
+            if (!string.IsNullOrEmpty(secret)) v._ws.Options.SetRequestHeader("X-Relay-Secret", secret);
+            string err;
+            string norm = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
+            await v._ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, "client", RemoteProtocol.DeriveRelayRoomToken(partnerId)), System.Threading.CancellationToken.None).ConfigureAwait(false);
+            return v;
+        }
+
+        public Task SendAsync(byte[] data)
+        {
+            return _ws.SendAsync(new ArraySegment<byte>(data), System.Net.WebSockets.WebSocketMessageType.Binary, true, System.Threading.CancellationToken.None);
+        }
+
+        /// <summary>Next binary message, or null when the socket closes or times out. Text messages are collected.</summary>
+        public async Task<byte[]> ReceiveBinaryAsync(int timeoutMs)
+        {
+            byte[] buf = new byte[1 << 20];
+            using (var cts = new System.Threading.CancellationTokenSource(timeoutMs))
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var ms = new MemoryStream();
+                        System.Net.WebSockets.WebSocketReceiveResult res;
+                        do
+                        {
+                            res = await _ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).ConfigureAwait(false);
+                            if (res.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) return null;
+                            ms.Write(buf, 0, res.Count);
+                        } while (!res.EndOfMessage);
+                        if (res.MessageType == System.Net.WebSockets.WebSocketMessageType.Text)
+                            Texts.Add(System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+                        else
+                            return ms.ToArray();
+                    }
+                }
+                catch { return null; }
+            }
+        }
+
+        public void Dispose() { try { _ws.Abort(); _ws.Dispose(); } catch { } }
+    }
+
+    private static async Task<string> RunViewerHandshakeAsync(MockViewer v, string partnerId, string pin, Func<E2ESessionCipher, Task> onSession)
+    {
+        var hs = RemoteHandshake.ForViewer(partnerId, pin);
+        await v.SendAsync(hs.CreateViewerShare()).ConfigureAwait(false);
+        HandshakeMessageType t; byte[] body; HandshakeErrorCode code; int retry;
+        byte[] msg = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+        if (msg == null || !RemoteHandshake.TryDecode(msg, out t, out body)) return "no-host-share";
+        if (t == HandshakeMessageType.Error) { RemoteHandshake.TryDecodeError(body, out code, out retry); return "error:" + code; }
+        byte[] confirm;
+        if (t != HandshakeMessageType.HostShare || !hs.TryHandleHostShare(body, out confirm)) return "bad-host-share";
+        await v.SendAsync(confirm).ConfigureAwait(false);
+        msg = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+        if (msg == null || !RemoteHandshake.TryDecode(msg, out t, out body)) return "no-host-confirm";
+        if (t == HandshakeMessageType.Error) { RemoteHandshake.TryDecodeError(body, out code, out retry); return "error:" + code; }
+        E2ESessionCipher cipher;
+        if (t != HandshakeMessageType.HostConfirm || !hs.TryHandleHostConfirm(body, out cipher)) return "bad-host-confirm";
+        await onSession(cipher).ConfigureAwait(false);
+        return "ok";
+    }
+
+    private static void RunLiveRemoteControlTests(string relayUrl, string secret)
+    {
+        string partnerId = RemoteProtocol.GeneratePartnerId();
+        string pin = "739412";
+        var host = new ScreenHostEngine(relayUrl, partnerId, pin, secret, name => Task.FromResult(true));
+        try
+        {
+            host.StartAsync().GetAwaiter().GetResult();
+
+            // Correct PIN: handshake, encrypted AuthHello, host approves
+            string authResult = null;
+            byte[] recordedHello = null;
+            bool replayEndedSession = false;
+            using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+            {
+                string r = RunViewerHandshakeAsync(v, partnerId, pin, async cipher =>
+                {
+                    recordedHello = cipher.EncryptPacket(RemotePacketType.AuthHello, System.Text.Encoding.UTF8.GetBytes("TestViewer"));
+                    await v.SendAsync(recordedHello).ConfigureAwait(false);
+                    byte[] reply = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                    RemotePacketType type; byte[] payload;
+                    if (reply != null && cipher.TryDecryptPacket(reply, out type, out payload) && type == RemotePacketType.AuthResult)
+                        authResult = payload.Length > 0 && payload[0] == 1 ? "accepted" : "declined";
+
+                    // Replay the recorded AuthHello: the host must treat it as tampering and drop the viewer.
+                    await v.SendAsync(recordedHello).ConfigureAwait(false);
+                    for (int i = 0; i < 200; i++)
+                    {
+                        byte[] m = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                        if (m == null) { replayEndedSession = v.Texts.Exists(x => x.Contains("peer_left")); break; }
+                    }
+                }).GetAwaiter().GetResult();
+                Assert(r == "ok", "Live SPAKE2 handshake with host engine over relay succeeds with correct PIN (" + r + ")");
+                Assert(authResult == "accepted", "Host accepts encrypted AuthHello after PIN-authenticated key exchange");
+                Assert(replayEndedSession, "Host ends the session when a captured packet is replayed");
+            }
+
+            // Wrong PIN: host answers WrongPin and the relay drops the viewer
+            using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+            {
+                string r = RunViewerHandshakeAsync(v, partnerId, "000000", c => Task.FromResult(0)).GetAwaiter().GetResult();
+                Assert(r == "error:WrongPin", "Live host rejects wrong PIN with WrongPin error (" + r + ")");
+                bool closed = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult() == null && v.Texts.Exists(x => x.Contains("peer_left"));
+                Assert(closed, "Relay disconnects the viewer after the host reports auth_failed");
+            }
+
+            // Outdated (0.0.7-style) viewer frames are refused without crashing the host
+            using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+            {
+                v.SendAsync(new byte[96]).GetAwaiter().GetResult();
+                byte[] m = v.ReceiveBinaryAsync(15000).GetAwaiter().GetResult();
+                HandshakeMessageType t; byte[] body; HandshakeErrorCode code; int retry;
+                Assert(m != null && RemoteHandshake.TryDecode(m, out t, out body) && t == HandshakeMessageType.Error &&
+                       RemoteHandshake.TryDecodeError(body, out code, out retry) && code == HandshakeErrorCode.Protocol,
+                    "Host refuses frames from an outdated viewer with a Protocol error");
+            }
+            Assert(host.IsRunning, "Host engine keeps running after failed and refused attempts");
+        }
+        catch (Exception ex)
+        {
+            Assert(false, "Live remote-control tests threw: " + ex.Message);
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
+    private static async Task<ClientWebSocket> ConnectRelayAsync(string relayUrl, string role, string room, string secret, string expectText)
+    {
+        string err;
+        string norm = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
+        if (err != null) throw new ArgumentException(err);
+        var ws = new ClientWebSocket();
+        if (!string.IsNullOrEmpty(secret)) ws.Options.SetRequestHeader("X-Relay-Secret", secret);
+        using (var cts = new CancellationTokenSource(10000))
+        {
+            await ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, role, room), cts.Token).ConfigureAwait(false);
+            if (expectText != null)
+            {
+                string txt = await ReceiveTextAsync(ws, cts.Token).ConfigureAwait(false);
+                if (txt == null || !txt.Contains(expectText))
+                {
+                    ws.Dispose();
+                    throw new IOException("Expected '" + expectText + "' from relay, got: " + txt);
+                }
+            }
+        }
+        return ws;
+    }
+
+    private static async Task<string> ReceiveTextAsync(ClientWebSocket ws, CancellationToken token)
+    {
+        byte[] buf = new byte[4096];
+        WebSocketReceiveResult res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), token).ConfigureAwait(false);
+        if (res.MessageType != WebSocketMessageType.Text) return null;
+        return Encoding.UTF8.GetString(buf, 0, res.Count);
+    }
+
+    private static async Task<byte[]> ReceiveBinaryAsync(ClientWebSocket ws, CancellationToken token)
+    {
+        byte[] buf = new byte[65536];
+        using (var ms = new MemoryStream())
+        {
+            while (true)
+            {
+                WebSocketReceiveResult res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), token).ConfigureAwait(false);
+                if (res.MessageType == WebSocketMessageType.Close) return null;
+                if (res.MessageType == WebSocketMessageType.Text) continue; // skip relay control messages
+                ms.Write(buf, 0, res.Count);
+                if (res.EndOfMessage) return ms.ToArray();
+            }
+        }
+    }
+
+    private static async Task<bool> RunLiveRelayE2ETest(string relayUrl, string relaySecret)
+    {
+        string pid = RemoteProtocol.GeneratePartnerId();
+        string pin = RemoteProtocol.GenerateSessionPin();
+        string room = RemoteProtocol.DeriveRelayRoomToken(pid);
+
+        E2ESessionCipher hostCipher, viewerCipher;
+        if (!RunHandshake(pid, pin, pid, pin, out hostCipher, out viewerCipher)) return false;
+        using (hostCipher)
+        using (viewerCipher)
+        using (ClientWebSocket host = await ConnectRelayAsync(relayUrl, "host", room, relaySecret, "registered").ConfigureAwait(false))
+        using (ClientWebSocket viewer = await ConnectRelayAsync(relayUrl, "client", room, relaySecret, "peer_joined").ConfigureAwait(false))
+        using (var cts = new CancellationTokenSource(10000))
+        {
+            string hostJoined = await ReceiveTextAsync(host, cts.Token).ConfigureAwait(false);
+            if (hostJoined == null || !hostJoined.Contains("peer_joined")) return false;
+
+            // Viewer -> host: key event
+            byte[] keyPacket = viewerCipher.EncryptPacket(RemotePacketType.KeyEvent, PacketCodec.EncodeKeyEvent(false, 0x41));
+            await viewer.SendAsync(new ArraySegment<byte>(keyPacket), WebSocketMessageType.Binary, true, cts.Token).ConfigureAwait(false);
+            byte[] gotKey = await ReceiveBinaryAsync(host, cts.Token).ConfigureAwait(false);
+            RemotePacketType type; byte[] payload;
+            bool kUp; ushort kVk;
+            if (gotKey == null || !hostCipher.TryDecryptPacket(gotKey, out type, out payload) || type != RemotePacketType.KeyEvent ||
+                !PacketCodec.TryDecodeKeyEvent(payload, out kUp, out kVk) || kUp || kVk != 0x41)
+                return false;
+
+            // Host -> viewer: 48KB screen frame
+            byte[] jpeg = new byte[49152];
+            for (int i = 0; i < jpeg.Length; i++) jpeg[i] = (byte)((i * 31 + 7) & 0xFF);
+            byte[] framePacket = hostCipher.EncryptPacket(RemotePacketType.ScreenFrame, PacketCodec.EncodeScreenFrame(1280, 720, jpeg));
+            await host.SendAsync(new ArraySegment<byte>(framePacket), WebSocketMessageType.Binary, true, cts.Token).ConfigureAwait(false);
+            byte[] gotFrame = await ReceiveBinaryAsync(viewer, cts.Token).ConfigureAwait(false);
+            int w, h; byte[] rjpg;
+            if (gotFrame == null || !viewerCipher.TryDecryptPacket(gotFrame, out type, out payload) || type != RemotePacketType.ScreenFrame ||
+                !PacketCodec.TryDecodeScreenFrame(payload, out w, out h, out rjpg) || w != 1280 || h != 720 || rjpg.Length != jpeg.Length)
+                return false;
+            for (int i = 0; i < jpeg.Length; i++)
+            {
+                if (rjpg[i] != jpeg[i]) return false;
+            }
+            return true;
         }
     }
 
@@ -464,9 +994,8 @@ public static class TestRunner
     {
         try
         {
-            using (var host = new RelayHostBridge(relayUrl, RelayHelper.GenerateRoomToken(), 3389, badSecret))
+            using (await ConnectRelayAsync(relayUrl, "host", RelayHelper.GenerateRoomToken(), badSecret, "registered").ConfigureAwait(false))
             {
-                await host.StartAsync().ConfigureAwait(false);
                 return false;
             }
         }
@@ -476,73 +1005,27 @@ public static class TestRunner
         }
     }
 
-    private static async Task<bool> RunLiveRelayE2ETest(string relayUrl, string relaySecret)
+    private static async Task<bool> RunHostLeftTest(string relayUrl, string relaySecret)
     {
-        var mockRdp = new TcpListener(IPAddress.Loopback, 0);
-        mockRdp.Start();
-        int mockPort = ((IPEndPoint)mockRdp.LocalEndpoint).Port;
-
-        // Echo server simulating local RDP socket
-        var echoTask = Task.Run(async () =>
+        string room = RelayHelper.GenerateRoomToken();
+        ClientWebSocket host = await ConnectRelayAsync(relayUrl, "host", room, relaySecret, "registered").ConfigureAwait(false);
+        using (ClientWebSocket viewer = await ConnectRelayAsync(relayUrl, "client", room, relaySecret, "peer_joined").ConfigureAwait(false))
+        using (var cts = new CancellationTokenSource(5000))
         {
-            using (TcpClient accepted = await mockRdp.AcceptTcpClientAsync().ConfigureAwait(false))
-            using (NetworkStream ns = accepted.GetStream())
+            // CloseOutputAsync: on .NET Framework, CloseAsync throws if an unread message (the relay's
+            // peer_joined) is still queued on the host socket.
+            try { await host.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", cts.Token).ConfigureAwait(false); }
+            catch (WebSocketException) { }
+            finally { host.Dispose(); }
+            try
             {
-                byte[] buf = new byte[4096];
-                int total = 0;
-                while (total < 16384)
-                {
-                    int n = await ns.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
-                    if (n <= 0) break;
-                    await ns.WriteAsync(buf, 0, n).ConfigureAwait(false);
-                    total += n;
-                }
+                string txt = await ReceiveTextAsync(viewer, cts.Token).ConfigureAwait(false);
+                return txt != null && txt.Contains("peer_left");
             }
-        });
-
-        try
-        {
-            string room = RelayHelper.GenerateRoomToken();
-            using (var hostBridge = new RelayHostBridge(relayUrl, room, mockPort, relaySecret))
+            catch (OperationCanceledException)
             {
-                await hostBridge.StartAsync().ConfigureAwait(false);
-                using (var clientBridge = new RelayClientBridge(relayUrl, room, relaySecret))
-                {
-                    int localPort = await clientBridge.StartAsync().ConfigureAwait(false);
-
-                    byte[] payload = new byte[16384];
-                    for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 31 + 7) & 0xFF);
-
-                    byte[] received = new byte[payload.Length];
-                    using (var viewerTcp = new TcpClient())
-                    {
-                        await viewerTcp.ConnectAsync(RelayClientBridge.TunnelBindAddress, localPort).ConfigureAwait(false);
-                        NetworkStream ns = viewerTcp.GetStream();
-                        await ns.WriteAsync(payload, 0, payload.Length).ConfigureAwait(false);
-
-                        int got = 0;
-                        while (got < received.Length)
-                        {
-                            int n = await ns.ReadAsync(received, got, received.Length - got).ConfigureAwait(false);
-                            if (n <= 0) break;
-                            got += n;
-                        }
-                        if (got != payload.Length) return false;
-                    }
-
-                    for (int i = 0; i < payload.Length; i++)
-                    {
-                        if (received[i] != payload[i]) return false;
-                    }
-
-                    await Task.WhenAny(echoTask, Task.Delay(2000)).ConfigureAwait(false);
-                    return true;
-                }
+                return false;
             }
-        }
-        finally
-        {
-            try { mockRdp.Stop(); } catch { }
         }
     }
 }

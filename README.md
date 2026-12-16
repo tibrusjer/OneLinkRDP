@@ -1,46 +1,57 @@
 # OneLink RDP
 
-A lightweight, zero-dependency native Windows desktop application (`OneLinkRDP.exe`) for **1-Step Share with a Link** and **Connect by Name** over **both LAN and the internet** — backed by hardened Windows Remote Desktop (`/admin`), Network Level Authentication (NLA), strict certificate verification, Windows Credential Manager ("Remember me") auto sign-in, and automatic GitHub Releases update checks.
+A lightweight Windows app (`OneLinkRDP.exe`) for remote control over the internet. Share a **Partner ID** and a temporary **PIN**, and the other person sees and controls your desktop inside OneLink. No install, no router setup, no extra software on either PC.
 
-## Features
+## How it works
 
-- **1-Step Share Link (`srdp://`)**: Open `OneLinkRDP.exe` and click **Copy Share Link**. One link works on both LAN and the internet (auto-tries direct LAN first, falls back seamlessly to your encrypted `wss://` relay when remote).
-- **Zero Extra Software on Either PC**: Includes a tiny, zero-dependency Node.js WebSocket relay (`relay-server/`) you can deploy once to Fly.io, Render, Railway, or a VPS.
-- **Hardened Security by Default**:
-  - Windows RDP `/admin` session + Network Level Authentication (NLA) enforced.
-  - Share links **never** contain passwords (`password=` parameters are rejected).
-  - Check **Remember me** once in Windows Security (or save in **Advanced Profiles & Vault**) for DPAPI-encrypted auto sign-in on future connects.
-  - Least-privilege device redirection (drives, clipboard, printers disabled by default).
-- **Automatic GitHub Releases Updater**: Checks `https://api.github.com/repos/tibrusjer/OneLinkRDP/releases/latest` on startup over HTTPS + TLS 1.2, verifies PE header and SHA-256 checksum, replaces `OneLinkRDP.exe`, and restarts cleanly.
+1. **On the PC that needs help:** open `OneLinkRDP.exe`. The **Allow Remote Control** panel shows **Your ID** (9 digits) and a temporary **PIN** (6 digits). Click **Copy ID & Password** and send them to your helper.
+2. **On the helper's PC:** open `OneLinkRDP.exe`, type the Partner ID and PIN under **Control Remote Computer** (or copy the shared text and click **Paste & Go**), then click **Connect**.
+3. The shared PC asks for permission (unless you turn off **Ask my permission before allowing remote control**), and the helper's live view opens in its own window with mouse and keyboard control. Stop at any time with **Stop Sharing** or by closing the viewer.
 
-## Quick Start
+Both PCs connect outbound to a small relay server, so it works on Windows Home and Pro, behind home routers and on different networks.
 
-1. Download `OneLinkRDP.exe` from [GitHub Releases](https://github.com/tibrusjer/OneLinkRDP/releases/latest) (or build locally with `.\build.ps1`).
-2. **Share a PC (1 Step):** Open `OneLinkRDP.exe` → click **Copy Share Link** (or click **Start Internet + LAN Sharing** after entering your `wss://` relay URL).
-3. **Connect (1 Step):** Paste the link and click **Paste Link & Connect** (or double-click any discovered PC).
+## Security
 
-## Deploying the Self-Hosted Internet Relay (2 Minutes)
+- **End-to-end encrypted:** the two PCs agree on fresh session keys with a SPAKE2 key exchange that is authenticated by the PIN, then encrypt screen frames, mouse and keyboard events, clipboard and files with AES-256 and HMAC-SHA256. The relay only forwards opaque bytes, never sees the PIN, and can't brute-force it from recorded traffic.
+- **Replay-proof:** every packet carries an authenticated counter, so a captured click or keystroke can't be replayed.
+- **Wrong-PIN lockouts:** after 5 wrong PINs the host locks new attempts for 30 seconds, doubling up to 30 minutes, and the relay adds its own per-ID and per-IP lockouts.
+- **The relay never sees your Partner ID:** the relay room name is a one-way hash of it.
+- **Wrong PIN, no session:** packets that don't decrypt and verify are rejected.
+- **Consent prompt** on the shared PC by default.
+- **TLS required:** the app only talks to remote relays over `wss://`.
+- **Verified updates:** the built-in updater checks GitHub Releases over HTTPS, then verifies the download's PE header and SHA-256 before replacing `OneLinkRDP.exe`.
 
-See [`relay-server/README.md`](relay-server/README.md) for Fly.io, Render, Railway, and Docker instructions.
+## Other features
 
-## Publishing to GitHub & Releasing New Versions
+- **Windows RDP tab:** saved Microsoft Remote Desktop profiles (with `/admin`, NLA, RD Gateway and Windows Credential Manager "Remember me") for PCs you can already reach on your network or VPN.
+- **Settings tab:** relay URL and optional relay secret, update feed and update checks.
 
-1. Publish initial repo + release (opens browser OAuth login via GitHub CLI):
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-to-github.ps1 -Tag v0.0.3
-   ```
-2. For any future release (e.g. `v0.0.4`):
-   - Bump `Current` and `AssemblyVersion` in `src\AppVersion.cs`
-   - Commit and push a Git tag:
-     ```powershell
-     git tag v0.0.4
-     git push origin main --tags
-     ```
-   - GitHub Actions (`.github/workflows/release.yml`) automatically builds `OneLinkRDP.exe`, runs all 73+ unit & E2E relay tests, computes SHA-256, and publishes the GitHub Release. Existing users are prompted to update automatically on next launch!
+## Relay server
 
-## Building & Testing Locally
+The app uses `wss://relay.limadd.com` by default, with `wss://onelink-rdp-relay.onrender.com` as a fallback. To run your own relay (Docker, Fly.io, Render or a VPS), see [`relay-server/README.md`](relay-server/README.md) and enter its URL under **Settings**.
 
-Requires only built-in Windows .NET Framework 4.x (`csc.exe`) and Node.js (for the live E2E relay test):
+## Releasing a new version
+
+Pushing a version tag is all a release needs:
+
+```powershell
+git tag v0.0.8
+git push origin v0.0.8
+```
+
+or let the helper script check your working tree, do a local build, and push `main` plus the tag (it uses `v<AppVersion.Current>` unless you pass `-Tag`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-to-github.ps1 -Tag v0.0.8
+```
+
+GitHub Actions (`.github/workflows/release.yml`) then stamps the version from the tag into `src\AppVersion.cs`, builds `OneLinkRDP.exe`, runs the unit, live relay and WPF smoke tests, and publishes the GitHub Release with the SHA-256 the updater checks. Existing users are offered the update on their next launch. To rebuild an existing release, run the workflow manually from the Actions tab with that tag.
+
+Bumping `Current` in `src\AppVersion.cs` is optional, but keeps local builds showing the right version.
+
+## Building and testing locally
+
+Requires only the built-in Windows .NET Framework 4.x compiler (`csc.exe`) and Node.js (for the live relay test):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
