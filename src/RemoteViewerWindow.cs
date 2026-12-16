@@ -101,6 +101,11 @@ namespace SecureRdpManager
         private volatile bool _directSend;
         private bool _directRequested;
         private volatile string _endReason;
+
+        // Controllers on this PC (XInput), forwarded while this window is active
+        private volatile bool _windowActive;
+        private Thread _padThread;
+        private bool _padHintShown;
         private Border _hintBanner;
         private TextBlock _hintText;
         private DispatcherTimer _hintTimer;
@@ -172,7 +177,8 @@ namespace SecureRdpManager
                 _hwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
                 if (_hwndSource != null) _hwndSource.AddHook(WndProc);
             };
-            Deactivated += (s, e) => SetMouseLock(false);
+            Deactivated += (s, e) => { _windowActive = false; SetMouseLock(false); };
+            Activated += (s, e) => _windowActive = true;
         }
 
         private void BuildUi()
@@ -450,6 +456,8 @@ namespace SecureRdpManager
             var token = _cts.Token;
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var unusedPump = Task.Run(() => SendPumpAsync(token), token);
+            _padThread = new Thread(() => GamepadLoop(token)) { IsBackground = true, Name = "OneLink controller" };
+            _padThread.Start();
 
             try
             {
@@ -1197,6 +1205,55 @@ namespace SecureRdpManager
             {
                 _soundRequested = true;
                 SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableAudio });
+            }
+        }
+
+        /// <summary>Polls XInput ~125 times a second and sends each controller's state when it changes.</summary>
+        private void GamepadLoop(CancellationToken token)
+        {
+            var last = new GamepadState[GamepadCodec.MaxPads];
+            var known = new bool[GamepadCodec.MaxPads];
+            var clock = Stopwatch.StartNew();
+            long lastProbe = -10000;
+            while (!token.WaitHandle.WaitOne(8))
+            {
+                if (!_authenticated) continue;
+                bool probe = clock.ElapsedMilliseconds - lastProbe >= 2000;
+                if (probe) lastProbe = clock.ElapsedMilliseconds;
+                bool hostPads = (_hostCaps & HostCapability.Gamepad) != 0;
+                bool any = false;
+                for (int i = 0; i < GamepadCodec.MaxPads; i++)
+                {
+                    // Unplugged pads are slow to query: check them only every ~2 s
+                    if (!known[i] && !probe) continue;
+                    GamepadState st;
+                    bool connected = XInputReader.TryGetState(i, out st);
+                    if (!connected)
+                    {
+                        if (known[i] && hostPads) SendPacketFireAndForget(RemotePacketType.GamepadState, GamepadCodec.Encode(i, new GamepadState()));
+                        known[i] = false;
+                        continue;
+                    }
+                    any = true;
+                    if (!_windowActive) st = new GamepadState(); // never steer the partner PC from another window
+                    if (!hostPads)
+                    {
+                        if (!_padHintShown && _hostCaps != 0 && _windowActive)
+                        {
+                            _padHintShown = true;
+                            var op = Dispatcher.BeginInvoke(new Action(() => ShowHint(
+                                "Controller found. To use it, install the free ViGEmBus driver on the partner PC.", 7)));
+                            if (op == null) return;
+                        }
+                        known[i] = true;
+                        continue;
+                    }
+                    if (!known[i] || !st.SameAs(last[i]))
+                        SendPacketFireAndForget(RemotePacketType.GamepadState, GamepadCodec.Encode(i, st));
+                    last[i] = st;
+                    known[i] = true;
+                }
+                if (!any && token.WaitHandle.WaitOne(100)) break; // nothing plugged in: poll gently
             }
         }
 

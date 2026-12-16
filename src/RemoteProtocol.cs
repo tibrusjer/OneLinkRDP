@@ -29,7 +29,8 @@ namespace SecureRdpManager
         Ping = 17,          // Host -> Viewer: int64 host timestamp (ms); the viewer echoes it back unchanged (round-trip time)
         AudioFrame = 18,    // Host -> Viewer: game sound, one raw AAC-LC frame (see PacketCodec.EncodeAudioFrame)
         DirectOffer = 19,   // Host -> Viewer: token + addresses for a direct TCP link (see DirectLink.EncodeOffer)
-        DirectSwitch = 20   // Either side: last packet over the relay; everything after it uses the direct link
+        DirectSwitch = 20,  // Either side: last packet over the relay; everything after it uses the direct link
+        GamepadState = 21   // Viewer -> Host: one controller's buttons, triggers and sticks (see GamepadCodec)
     }
 
     /// <summary>First byte of a ControlCommand payload.</summary>
@@ -70,6 +71,8 @@ namespace SecureRdpManager
         public const uint Audio = 8;
         /// <summary>Host can offer a direct TCP link that skips the relay.</summary>
         public const uint Direct = 16;
+        /// <summary>Host can create virtual Xbox controllers (ViGEmBus driver installed).</summary>
+        public const uint Gamepad = 32;
     }
 
     /// <summary>Metadata in front of every H.264 game-mode frame.</summary>

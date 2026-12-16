@@ -474,6 +474,11 @@ namespace SecureRdpManager
         private CancellationTokenSource _audioCts;
         private static int _audioAvailable = -1;
 
+        // Controllers: virtual Xbox 360 pads, created when the viewer's first controller report arrives
+        private VirtualGamepads _pads;
+        private bool _padsFailed;
+        private static int _padsAvailable = -1;
+
         // Direct link (skips the relay): listener while waiting, then the accepted connection
         private readonly object _directLock = new object();
         private TcpListener _directListener;
@@ -744,6 +749,22 @@ namespace SecureRdpManager
 
             switch (type)
             {
+                case RemotePacketType.GamepadState:
+                    int pad;
+                    GamepadState gs;
+                    if (GamepadCodec.TryDecode(payload, out pad, out gs) && !_padsFailed)
+                    {
+                        if (_pads == null)
+                        {
+                            string err;
+                            _pads = VirtualGamepads.TryOpen(out err);
+                            if (_pads == null) { _padsFailed = true; RaiseStatus("Controller from the viewer can't be used: " + err); break; }
+                            RaiseStatus("Viewer's controller connected as an Xbox controller.");
+                        }
+                        _pads.Submit(pad, gs);
+                    }
+                    break;
+
                 case RemotePacketType.DirectSwitch:
                     await SwitchToDirectAsync(token).ConfigureAwait(false);
                     break;
@@ -1093,6 +1114,10 @@ namespace SecureRdpManager
         private void ResetViewerSession()
         {
             CloseDirect();
+            var pads = _pads;
+            _pads = null;
+            _padsFailed = false;
+            if (pads != null) { try { pads.Dispose(); } catch { } }
             _handshake = null;
             var old = _session;
             _session = null;
@@ -1107,6 +1132,8 @@ namespace SecureRdpManager
             if (H264Encoder.IsAvailable() && !_videoFailed) flags |= HostCapability.VideoH264;
             if (_videoMode) flags |= HostCapability.VideoActive;
             if (IsAudioAvailable()) flags |= HostCapability.Audio;
+            if (_padsAvailable < 0) _padsAvailable = VirtualGamepads.IsAvailable() ? 1 : 0;
+            if (_padsAvailable == 1) flags |= HostCapability.Gamepad;
             return flags;
         }
 

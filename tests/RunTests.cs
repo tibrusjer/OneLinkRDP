@@ -756,6 +756,40 @@ public static class TestRunner
         Assert(DirectLink.IsPrivate(System.Net.IPAddress.Parse("100.70.1.1")) && !DirectLink.IsPrivate(System.Net.IPAddress.Parse("84.210.1.1")),
             "CGNAT counts as private, public addresses don't");
 
+        // Controllers
+        var gp = new GamepadState { Buttons = 0x1001, LeftTrigger = 7, RightTrigger = 255, ThumbLX = -32768, ThumbLY = 32767, ThumbRX = -1, ThumbRY = 12 };
+        int padIdx; GamepadState gp2;
+        Assert(GamepadCodec.TryDecode(GamepadCodec.Encode(3, gp), out padIdx, out gp2) && padIdx == 3 && gp2.SameAs(gp), "Controller state round-trips");
+        Assert(!GamepadCodec.TryDecode(GamepadCodec.Encode(4, gp), out padIdx, out gp2), "Controller index above 3 rejected");
+        if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+        {
+            bool vigem = VirtualGamepads.IsAvailable();
+            Console.WriteLine("  [INFO] ViGEmBus controller driver " + (vigem ? "installed" : "not installed") + " on this PC");
+            if (vigem)
+            {
+                string perr;
+                VirtualGamepads vp = VirtualGamepads.TryOpen(out perr);
+                Assert(vp != null, "Virtual controller bus opens (" + perr + ")");
+                if (vp != null)
+                {
+                    var probe = new GamepadState { Buttons = 0x5000, LeftTrigger = 200, ThumbLX = 12345 }; // A + X
+                    bool seen = false;
+                    for (int t2 = 0; t2 < 30 && !seen; t2++)
+                    {
+                        vp.Submit(0, probe);
+                        Thread.Sleep(100);
+                        for (int i = 0; i < 4 && !seen; i++)
+                        {
+                            GamepadState got;
+                            if (XInputReader.TryGetState(i, out got) && got.Buttons == probe.Buttons && got.ThumbLX == probe.ThumbLX) seen = true;
+                        }
+                    }
+                    vp.Dispose();
+                    Assert(seen, "Virtual Xbox controller shows up in XInput with the sent buttons and stick");
+                }
+            }
+        }
+
         // Game sound
         int ar, aoff, alen;
         byte[] afr = PacketCodec.EncodeAudioFrame(48000, new byte[] { 1, 2, 3 });

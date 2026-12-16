@@ -34,6 +34,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "VideoCodec.cs") `
     (Join-Path $srcDir "AudioStream.cs") `
     (Join-Path $srcDir "DirectConnection.cs") `
+    (Join-Path $srcDir "Gamepad.cs") `
     (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "RemoteTransfer.cs") `
