@@ -236,6 +236,37 @@ public static class TestRunner
         Assert(updGhBody.Success && updGhBody.UpdateAvailable && updGhBody.LatestVersion == "1.4.0" &&
                updGhBody.DownloadUrl.EndsWith("OneLinkRDP.exe") && updGhBody.ExpectedSha256 == validSha,
             "GitHub Releases parser extracts OneLinkRDP.exe asset and SHA256 from release notes");
+        // Releases carry both the app and its installer; the updater must always swap in the app.
+        string otherSha = "0000000000000000000000000000000000000000000000000000000000000001";
+        string ghWithInstaller = @"{
+            ""tag_name"": ""v1.5.0"",
+            ""body"": ""SHA256: " + validSha + @"\nInstaller SHA256 (OneLinkSetup-1.5.0.exe): " + otherSha + @""",
+            ""assets"": [
+                { ""name"": ""OneLinkSetup-1.5.0.exe"", ""browser_download_url"": ""https://github.com/tibrusjer/OneLinkRDP/releases/download/v1.5.0/OneLinkSetup-1.5.0.exe"", ""digest"": ""sha256:" + otherSha + @""" },
+                { ""name"": ""OneLinkRDP.exe"", ""browser_download_url"": ""https://github.com/tibrusjer/OneLinkRDP/releases/download/v1.5.0/OneLinkRDP.exe"", ""digest"": ""sha256:" + validSha + @""" },
+                { ""name"": ""OneLinkRDP.exe.sha256.txt"", ""browser_download_url"": ""https://github.com/tibrusjer/OneLinkRDP/releases/download/v1.5.0/OneLinkRDP.exe.sha256.txt"" }
+            ]
+        }";
+        var updInst = UpdateChecker.ParseManifestJson(ghWithInstaller, "1.0.0");
+        Assert(updInst.Success && updInst.DownloadUrl != null && updInst.DownloadUrl.EndsWith("/OneLinkRDP.exe") && updInst.ExpectedSha256 == validSha,
+            "Updater picks OneLinkRDP.exe and its digest even when the installer is listed first");
+        string ghInstallerOnly = ghWithInstaller.Replace(@"{ ""name"": ""OneLinkRDP.exe"", ""browser_download_url"": ""https://github.com/tibrusjer/OneLinkRDP/releases/download/v1.5.0/OneLinkRDP.exe"", ""digest"": ""sha256:" + validSha + @""" },", "");
+        var updInstOnly = UpdateChecker.ParseManifestJson(ghInstallerOnly, "1.0.0");
+        Assert(updInstOnly.Success && updInstOnly.DownloadUrl == null,
+            "Updater never offers the installer as a replacement for the app exe");
+        Assert(UpdateChecker.IsInstallerAssetName("OneLinkSetup-0.0.9.exe") && !UpdateChecker.IsInstallerAssetName("OneLinkRDP.exe"),
+            "Installer asset names recognised");
+        Assert(string.CompareOrdinal(UpdateChecker.AppExeAssetName, "OneLinkSetup-0.0.9.exe") < 0,
+            "Installer asset sorts after OneLinkRDP.exe, so updaters up to 0.0.8 still pick the app");
+
+        // Installed vs portable detection
+        string lad = @"C:\Users\kari\AppData\Local";
+        Assert(InstallInfo.IsInstalledPath(@"C:\Users\kari\AppData\Local\Programs\OneLink\OneLinkRDP.exe", lad) ||
+               Path.DirectorySeparatorChar != '\\',
+            "Exe in %LocalAppData%\\Programs\\OneLink detected as installed");
+        Assert(!InstallInfo.IsInstalledPath(@"C:\Users\kari\Downloads\OneLinkRDP.exe", lad), "Exe in Downloads detected as portable");
+        Assert(!InstallInfo.IsInstalledPath(null, lad), "Missing exe path is not treated as installed");
+
         Assert(AppVersion.DefaultUpdateFeedUrl == "https://api.github.com/repos/tibrusjer/OneLinkRDP/releases/latest",
             "Built-in DefaultUpdateFeedUrl points to tibrusjer/OneLinkRDP GitHub Releases API");
         Assert(AppVersion.DefaultRelayUrl == "wss://relay.limadd.com",

@@ -10,7 +10,7 @@ using System.Windows.Media;
 
 namespace SecureRdpManager
 {
-    public class MainWindow : Window
+    public partial class MainWindow : Window
     {
         private readonly ProfileStore _store;
         private readonly AppSettingsStore _settingsStore;
@@ -134,6 +134,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             if (!RemoteProtocol.IsValidPartnerId(_settings.PartnerId))
             {
                 _settings.PartnerId = RemoteProtocol.GeneratePartnerId();
+                // A brand-new Partner ID means OneLink has never run for this user: welcome them.
+                if (_settings.WelcomeCompleted != true)
+                    _settings.WelcomeCompleted = false;
                 _settingsStore.Save(_settings);
             }
             _myPartnerId = RemoteProtocol.FormatPartnerId(_settings.PartnerId);
@@ -153,6 +156,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             RdpConfigBuilder.CleanupStaleTempFiles();
             BuildLayout();
             SwitchView(0);
+            if (_smokeTestMode) ShowWelcome(); // lay out the welcome screen in the smoke test too
             RefreshRdpReadiness();
             BindProfileList(0);
             UpdateHostPills(false, "Connecting...");
@@ -181,6 +185,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 Loaded += (s, e) =>
                 {
+                    InstallInfo.SyncInstalledVersion(AppVersion.Current);
+                    if (_settings.WelcomeCompleted == false)
+                        ShowWelcome();
+
                     if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl()))
                         CheckForUpdatesAsync(false);
 
@@ -283,6 +291,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _topNetPill.Margin = new Thickness(0, 0, 8, 0);
             rightTools.Children.Add(_topNetPill);
 
+            var helpBtn = UiTheme.CreateGhostButton("Help");
+            helpBtn.ToolTip = "Show the welcome guide again";
+            helpBtn.Click += (s, e) => ShowWelcome();
+            rightTools.Children.Add(helpBtn);
+
             var updBtn = UiTheme.CreateGhostButton("Updates");
             updBtn.Click += (s, e) => CheckForUpdatesAsync(true);
             rightTools.Children.Add(updBtn);
@@ -363,6 +376,12 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             Grid.SetRow(footer, 3);
             root.Children.Add(footer);
 
+            // ---- FIRST-RUN WELCOME (covers everything while shown) ----
+            _welcomeOverlay = BuildWelcomeOverlay();
+            Grid.SetRow(_welcomeOverlay, 0);
+            Grid.SetRowSpan(_welcomeOverlay, 4);
+            root.Children.Add(_welcomeOverlay);
+
             Content = root;
         }
 
@@ -415,7 +434,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             hStack.Children.Add(new TextBlock
             {
-                Text = "Give your Partner ID and temporary PIN to the person connecting to this PC.",
+                Text = "Give these two numbers to someone you trust so they can see and control this PC. The PIN changes every time OneLink starts.",
                 FontSize = 12.5,
                 Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
@@ -458,6 +477,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             var pinWrap = UiTheme.WrapField("Session Password (PIN)", pinRow);
             pinWrap.Margin = new Thickness(0, 12, 0, 0);
             hStack.Children.Add(pinWrap);
+
+            _hostGuide = BuildHostGuide();
+            _hostGuide.Margin = new Thickness(0, 14, 0, 0);
+            hStack.Children.Add(_hostGuide);
 
             // Big Copy ID & PIN button
             _copyIdPinBtn = UiTheme.CreatePrimaryButton("Copy ID & Password");
@@ -511,12 +534,15 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             });
             cStack.Children.Add(new TextBlock
             {
-                Text = "Enter your partner's 9-digit ID and PIN — opens their live desktop directly inside OneLink over the internet.",
+                Text = "Enter your partner's 9-digit ID and PIN to see and control their screen.",
                 FontSize = 12.5,
                 Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 16)
             });
+
+            _viewerGuide = BuildViewerGuide();
+            cStack.Children.Add(_viewerGuide);
 
             _partnerIdInput = UiTheme.CreateTextBox(18);
             _partnerIdInput.FontFamily = new FontFamily("Consolas");
@@ -537,7 +563,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             _connectHintText = new TextBlock
             {
-                Text = "Works on Windows Home & Pro • No 127.x • No 192.168 • No router setup.",
+                Text = "Works over the internet on any Windows 10 or 11 PC. No router or network setup needed.",
                 FontSize = 12,
                 Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,

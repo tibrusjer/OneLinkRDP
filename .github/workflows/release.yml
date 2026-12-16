@@ -1,7 +1,8 @@
 name: Build & Release OneLink RDP
 
 # Pushing a version tag (e.g. v0.0.8) is all a release needs:
-# this workflow stamps the version from the tag, builds, tests and publishes the GitHub Release.
+# this workflow stamps the version from the tag, builds, tests, builds the installer and
+# publishes the GitHub Release with OneLinkRDP.exe and OneLinkSetup-<version>.exe.
 on:
   push:
     tags:
@@ -57,34 +58,58 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Compute SHA-256 checksum
+      - name: Build and test the installer
+        shell: powershell
+        run: |
+          $version = $env:TAG_NAME -replace '^v', ''
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build-installer.ps1 -Version $version -Test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compute SHA-256 checksums
         id: hash
         shell: powershell
         run: |
+          $version = $env:TAG_NAME -replace '^v', ''
+          $setupName = "OneLinkSetup-$version.exe"
           $sha = (Get-FileHash -LiteralPath .\dist\OneLinkRDP.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupSha = (Get-FileHash -LiteralPath (Join-Path .\dist $setupName) -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "sha256=$sha" >> $env:GITHUB_OUTPUT
+          Write-Output "setup_sha256=$setupSha" >> $env:GITHUB_OUTPUT
+          Write-Output "setup_name=$setupName" >> $env:GITHUB_OUTPUT
           "$sha  OneLinkRDP.exe" | Set-Content -LiteralPath .\dist\OneLinkRDP.exe.sha256.txt -Encoding ASCII
+          "$setupSha  $setupName" | Set-Content -LiteralPath (Join-Path .\dist "$setupName.sha256.txt") -Encoding ASCII
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA256: ${{ steps.hash.outputs.sha256 }}
+          SETUP_SHA256: ${{ steps.hash.outputs.setup_sha256 }}
+          SETUP_NAME: ${{ steps.hash.outputs.setup_name }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          # The in-app updater reads "SHA256: <hex>" from the release notes, so they must
-          # always match the binary attached below.
+          # The in-app updater reads "SHA256: <hex>" from the release notes, so that line must
+          # always match OneLinkRDP.exe and must come before any other SHA-256 in the notes.
+          # The updater downloads OneLinkRDP.exe by name; versions up to 0.0.8 take the first
+          # .exe asset, and GitHub lists assets by name, so the installer's name must sort
+          # after "OneLinkRDP.exe" (OneLinkSetup-... does).
           $notes = @"
           ## OneLink RDP $env:TAG_NAME
 
-          Standalone Windows x64 app (``OneLinkRDP.exe``), no install or extra software needed.
-          Share your Partner ID and PIN, or enter a partner's to control their PC over the internet.
+          **New to OneLink?** Download **``$env:SETUP_NAME``** and run it. It installs in a few seconds without admin rights, adds OneLink to the Start menu, and opens it.
+
+          Prefer no install? ``OneLinkRDP.exe`` is the same app as a single file you can run from anywhere.
+
+          Share your Partner ID and PIN, or enter a partner's to control their PC over the internet. Existing users are offered this update inside the app.
+
+          Windows may show a "Windows protected your PC" warning because OneLink isn't code-signed yet. Click **More info**, then **Run anyway**.
 
           SHA256: $env:SHA256
+          Installer SHA256 (``$env:SETUP_NAME``): $env:SETUP_SHA256
           "@
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
-          $assets = @('.\dist\OneLinkRDP.exe', '.\dist\OneLinkRDP.exe.sha256.txt')
+          $assets = @('.\dist\OneLinkRDP.exe', '.\dist\OneLinkRDP.exe.sha256.txt', ".\dist\$env:SETUP_NAME", ".\dist\$env:SETUP_NAME.sha256.txt")
 
           gh release view $env:TAG_NAME *> $null
           if ($LASTEXITCODE -eq 0) {

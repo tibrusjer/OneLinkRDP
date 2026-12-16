@@ -1,11 +1,22 @@
 # OneLink RDP
 
-A lightweight Windows app (`OneLinkRDP.exe`) for remote control over the internet. Share a **Partner ID** and a temporary **PIN**, and the other person sees and controls your desktop inside OneLink. No install, no router setup, no extra software on either PC.
+A lightweight Windows app for remote control over the internet. Share a **Partner ID** and a temporary **PIN**, and the other person sees and controls your desktop inside OneLink. No router setup, no admin rights, no extra software on either PC.
+
+## Download
+
+Get the latest release from the [Releases page](https://github.com/tibrusjer/OneLinkRDP/releases/latest):
+
+- **`OneLinkSetup-<version>.exe` (recommended):** installs OneLink for your Windows user in a few seconds, without admin rights, adds it to the Start menu (and the desktop if you like) and opens it. Uninstall from **Settings → Apps**.
+- **`OneLinkRDP.exe`:** the same app as a single file you can run from anywhere, for example a USB stick.
+
+Both update themselves from inside the app. OneLink isn't code-signed yet, so Windows may show **"Windows protected your PC"**: click **More info → Run anyway**. See [`docs/code-signing.md`](docs/code-signing.md) for what removing that warning would take.
+
+The first time OneLink opens it asks one question, **"Get help on this PC"** or **"Help someone else"**, and then shows the steps for that choice. The **Help** button at the top brings this back.
 
 ## How it works
 
-1. **On the PC that needs help:** open `OneLinkRDP.exe`. The **Allow Remote Control** panel shows **Your ID** (9 digits) and a temporary **PIN** (6 digits). Click **Copy ID & Password** and send them to your helper.
-2. **On the helper's PC:** open `OneLinkRDP.exe`, type the Partner ID and PIN under **Control Remote Computer** (or copy the shared text and click **Paste & Go**), then click **Connect**.
+1. **On the PC that needs help:** open OneLink. The **Allow Remote Control** panel shows **Your ID** (9 digits) and a temporary **PIN** (6 digits). Click **Copy ID & Password** and send them to your helper.
+2. **On the helper's PC:** open OneLink, type the Partner ID and PIN under **Control Remote Computer** (or copy the shared text and click **Paste & Go**), then click **Connect**.
 3. The shared PC asks for permission (unless you turn off **Ask my permission before allowing remote control**), and the helper's live view opens in its own window with mouse and keyboard control. Stop at any time with **Stop Sharing** or by closing the viewer.
 
 Both PCs connect outbound to a small relay server, so it works on Windows Home and Pro, behind home routers and on different networks.
@@ -19,7 +30,7 @@ Both PCs connect outbound to a small relay server, so it works on Windows Home a
 - **Wrong PIN, no session:** packets that don't decrypt and verify are rejected.
 - **Consent prompt** on the shared PC by default.
 - **TLS required:** the app only talks to remote relays over `wss://`.
-- **Verified updates:** the built-in updater checks GitHub Releases over HTTPS, then verifies the download's PE header and SHA-256 before replacing `OneLinkRDP.exe`.
+- **Verified updates:** the built-in updater checks GitHub Releases over HTTPS, then verifies the download's PE header and SHA-256 before replacing `OneLinkRDP.exe` (it always downloads the app itself, never the installer).
 
 ## Other features
 
@@ -45,7 +56,7 @@ or let the helper script check your working tree, do a local build, and push `ma
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-to-github.ps1 -Tag v0.0.8
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) then stamps the version from the tag into `src\AppVersion.cs`, builds `OneLinkRDP.exe`, runs the unit, live relay and WPF smoke tests, and publishes the GitHub Release with the SHA-256 the updater checks. Existing users are offered the update on their next launch. To rebuild an existing release, run the workflow manually from the Actions tab with that tag.
+GitHub Actions (`.github/workflows/release.yml`) then stamps the version from the tag into `src\AppVersion.cs`, builds `OneLinkRDP.exe`, runs the unit, live relay and WPF smoke tests, builds `OneLinkSetup-<version>.exe` with Inno Setup and checks that it installs, starts and uninstalls cleanly, and publishes the GitHub Release with both files and the SHA-256 the updater checks. Existing users are offered the update on their next launch. To rebuild an existing release, run the workflow manually from the Actions tab with that tag.
 
 Bumping `Current` in `src\AppVersion.cs` is optional, but keeps local builds showing the right version.
 
@@ -57,3 +68,11 @@ Requires only the built-in Windows .NET Framework 4.x compiler (`csc.exe`) and N
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
+
+To build the installer too, install [Inno Setup](https://jrsoftware.org/isdl.php) 6.3 or newer and run (add `-Test` to also install, launch and uninstall it):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build-installer.ps1
+```
+
+Every pull request and push to `main` runs the same build, tests and installer check (`.github/workflows/build.yml`).
