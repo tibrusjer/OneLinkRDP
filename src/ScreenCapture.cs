@@ -766,6 +766,9 @@ namespace SecureRdpManager
         private int _width;
         private int _height;
         private bool _needFullCopy = true;
+        private int _monitorIndex;
+        private readonly System.Diagnostics.Stopwatch _sinceCreate = System.Diagnostics.Stopwatch.StartNew();
+        private long _lastSeedMs = -1;
 
         private DxgiInterop.AcquireNextFrameFn _acquire;
         private DxgiInterop.NoArgFn _releaseFrame;
@@ -792,6 +795,7 @@ namespace SecureRdpManager
             try
             {
                 cap.Init(monitorIndex);
+                cap._monitorIndex = monitorIndex;
                 return cap;
             }
             catch (Exception ex)
@@ -872,6 +876,27 @@ namespace SecureRdpManager
             if (hr < 0) throw new InvalidOperationException(what + " failed (0x" + hr.ToString("X8") + ").");
         }
 
+        /// <summary>
+        /// Desktop Duplication only hands out an image once something is presented, so a completely still
+        /// screen (or one that is powered down) can leave a new duplicator with no picture at all. Until the
+        /// first real frame arrives, fill the tracker with a one-off GDI grab so the viewer has something to show.
+        /// </summary>
+        private CaptureStatus SeedFromGdi(DirtyTileTracker tracker, ref CursorState cursor)
+        {
+            long now = _sinceCreate.ElapsedMilliseconds;
+            if (now < 200 || (_lastSeedMs >= 0 && now - _lastSeedMs < 1000)) return CaptureStatus.NoChange;
+            _lastSeedMs = now;
+            try
+            {
+                using (var gdi = new GdiScreenCapturer(_monitorIndex))
+                {
+                    if (gdi.Width != _width || gdi.Height != _height) return CaptureStatus.NoChange;
+                    return gdi.Capture(tracker, 0, ref cursor) == CaptureStatus.Frame ? CaptureStatus.Frame : CaptureStatus.NoChange;
+                }
+            }
+            catch { return CaptureStatus.NoChange; }
+        }
+
         public CaptureStatus Capture(DirtyTileTracker tracker, int timeoutMs, ref CursorState cursor)
         {
             if (_duplication == IntPtr.Zero) return CaptureStatus.Failed;
@@ -880,7 +905,7 @@ namespace SecureRdpManager
             DxgiInterop.DXGI_OUTDUPL_FRAME_INFO info;
             IntPtr resource;
             int hr = _acquire(_duplication, (uint)Math.Max(0, timeoutMs), out info, out resource);
-            if (hr == DxgiInterop.DXGI_ERROR_WAIT_TIMEOUT) return CaptureStatus.NoChange;
+            if (hr == DxgiInterop.DXGI_ERROR_WAIT_TIMEOUT) return _needFullCopy ? SeedFromGdi(tracker, ref cursor) : CaptureStatus.NoChange;
             if (hr == DxgiInterop.DXGI_ERROR_ACCESS_LOST) return CaptureStatus.AccessLost;
             if (hr < 0) return CaptureStatus.Failed;
 
