@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Repo = "Varizo/OneLinkRDP",
+    [string]$Repo = "tibrusjer/OneLinkRDP",
     [string]$Tag = "v1.0.0"
 )
 

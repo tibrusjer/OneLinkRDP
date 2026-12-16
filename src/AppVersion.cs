@@ -17,7 +17,7 @@ namespace SecureRdpManager
         /// Built-in GitHub Releases API feed for automatic update checks.
         /// Users can override this in the app's Updates &amp; Setup Guide tab.
         /// </summary>
-        public const string DefaultUpdateFeedUrl = "https://api.github.com/repos/Varizo/OneLinkRDP/releases/latest";
+        public const string DefaultUpdateFeedUrl = "https://api.github.com/repos/tibrusjer/OneLinkRDP/releases/latest";
 
         /// <summary>
         /// Optional baked-in WSS relay server URL (e.g. wss://your-relay.fly.dev) so users don't

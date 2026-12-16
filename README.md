@@ -11,11 +11,11 @@ A lightweight, zero-dependency native Windows desktop application (`OneLinkRDP.e
   - Share links **never** contain passwords (`password=` parameters are rejected).
   - Check **Remember me** once in Windows Security (or save in **Advanced Profiles & Vault**) for DPAPI-encrypted auto sign-in on future connects.
   - Least-privilege device redirection (drives, clipboard, printers disabled by default).
-- **Automatic GitHub Releases Updater**: Checks `https://api.github.com/repos/Varizo/OneLinkRDP/releases/latest` on startup over HTTPS + TLS 1.2, verifies PE header and SHA-256 checksum, replaces `OneLinkRDP.exe`, and restarts cleanly.
+- **Automatic GitHub Releases Updater**: Checks `https://api.github.com/repos/tibrusjer/OneLinkRDP/releases/latest` on startup over HTTPS + TLS 1.2, verifies PE header and SHA-256 checksum, replaces `OneLinkRDP.exe`, and restarts cleanly.
 
 ## Quick Start
 
-1. Download `OneLinkRDP.exe` from [GitHub Releases](https://github.com/Varizo/OneLinkRDP/releases/latest) (or build locally with `.\build.ps1`).
+1. Download `OneLinkRDP.exe` from [GitHub Releases](https://github.com/tibrusjer/OneLinkRDP/releases/latest) (or build locally with `.\build.ps1`).
 2. **Share a PC (1 Step):** Open `OneLinkRDP.exe` → click **Copy Share Link** (or click **Start Internet + LAN Sharing** after entering your `wss://` relay URL).
 3. **Connect (1 Step):** Paste the link and click **Paste Link & Connect** (or double-click any discovered PC).
 

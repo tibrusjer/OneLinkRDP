@@ -261,18 +261,18 @@ public static class TestRunner
 
         string ghBodyShaManifest = @"{
             ""tag_name"": ""v1.4.0"",
-            ""html_url"": ""https://github.com/Varizo/OneLinkRDP/releases/tag/v1.4.0"",
+            ""html_url"": ""https://github.com/tibrusjer/OneLinkRDP/releases/tag/v1.4.0"",
             ""body"": ""## OneLink RDP v1.4.0\n\nSHA256: " + validSha + @""",
             ""assets"": [
-                { ""name"": ""OneLinkRDP.exe"", ""browser_download_url"": ""https://github.com/Varizo/OneLinkRDP/releases/download/v1.4.0/OneLinkRDP.exe"" }
+                { ""name"": ""OneLinkRDP.exe"", ""browser_download_url"": ""https://github.com/tibrusjer/OneLinkRDP/releases/download/v1.4.0/OneLinkRDP.exe"" }
             ]
         }";
         var updGhBody = UpdateChecker.ParseManifestJson(ghBodyShaManifest, "1.0.0");
         Assert(updGhBody.Success && updGhBody.UpdateAvailable && updGhBody.LatestVersion == "1.4.0" &&
                updGhBody.DownloadUrl.EndsWith("OneLinkRDP.exe") && updGhBody.ExpectedSha256 == validSha,
             "GitHub Releases parser extracts OneLinkRDP.exe asset and SHA256 from release notes");
-        Assert(AppVersion.DefaultUpdateFeedUrl == "https://api.github.com/repos/Varizo/OneLinkRDP/releases/latest",
-            "Built-in DefaultUpdateFeedUrl points to Varizo/OneLinkRDP GitHub Releases API");
+        Assert(AppVersion.DefaultUpdateFeedUrl == "https://api.github.com/repos/tibrusjer/OneLinkRDP/releases/latest",
+            "Built-in DefaultUpdateFeedUrl points to tibrusjer/OneLinkRDP GitHub Releases API");
 
         string httpDowngradeManifest = @"{ ""version"": ""2.0.0"", ""downloadUrl"": ""http://evil.example.com/app.exe"", ""releaseUrl"": ""https://example.com/v2"" }";
         var updHttp = UpdateChecker.ParseManifestJson(httpDowngradeManifest, "1.0.0");
