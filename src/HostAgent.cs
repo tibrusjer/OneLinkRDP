@@ -511,6 +511,13 @@ namespace SecureRdpManager
                     if (e != null && text != null) e.SendChat(text);
                     break;
                 }
+                case "notice":
+                {
+                    var e = _engine;
+                    string text = AgentProtocol.Str(m, "text");
+                    if (e != null && text != null) e.SendNotice(text);
+                    break;
+                }
                 case "pauseInput":
                 {
                     var e = _engine;
@@ -647,6 +654,12 @@ namespace SecureRdpManager
                 s["text"] = text;
                 Send(s);
             };
+            Action<bool> privacy = on =>
+            {
+                var s = AgentProtocol.Msg("privacy");
+                s["on"] = on;
+                Send(s);
+            };
 
             engine.StatusChanged += status;
             engine.ViewerConnected += connected;
@@ -654,6 +667,7 @@ namespace SecureRdpManager
             engine.ClipboardTextReceived += clipboard;
             engine.TransferProgress += progress;
             engine.ChatReceived += chat;
+            engine.PrivacyModeRequested += privacy;
             return () =>
             {
                 engine.StatusChanged -= status;
@@ -662,6 +676,7 @@ namespace SecureRdpManager
                 engine.ClipboardTextReceived -= clipboard;
                 engine.TransferProgress -= progress;
                 engine.ChatReceived -= chat;
+                engine.PrivacyModeRequested -= privacy;
             };
         }
 
@@ -751,6 +766,7 @@ namespace SecureRdpManager
         public event Action<string> ClipboardTextReceived;
         public event Action<FileTransferProgress> TransferProgress;
         public event Action<string> ChatReceived;
+        public event Action<bool> PrivacyModeRequested;
 
         public bool IsRunning { get { return _running && !_disposed; } }
         public bool IsViewerConnected { get { return _viewerConnected; } }
@@ -871,6 +887,14 @@ namespace SecureRdpManager
             try { Send(m); } catch { }
         }
 
+        public void SendNotice(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            var m = AgentProtocol.Msg("notice");
+            m["text"] = text;
+            try { Send(m); } catch { }
+        }
+
         public void SetInputPaused(bool paused)
         {
             var m = AgentProtocol.Msg("pauseInput");
@@ -966,6 +990,12 @@ namespace SecureRdpManager
                     string text = AgentProtocol.Str(m, "text");
                     var h = ClipboardTextReceived;
                     if (h != null && !string.IsNullOrEmpty(text)) h(text);
+                    break;
+                }
+                case "privacy":
+                {
+                    var h = PrivacyModeRequested;
+                    if (h != null) h(AgentProtocol.Bool(m, "on"));
                     break;
                 }
                 case "chat":

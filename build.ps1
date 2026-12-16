@@ -46,6 +46,7 @@ $sources = @(
     (Join-Path $srcDir "SafeClipboard.cs"),
     (Join-Path $srcDir "UiTheme.cs"),
     (Join-Path $srcDir "ChatPanel.cs"),
+    (Join-Path $srcDir "PrivacyMode.cs"),
     (Join-Path $srcDir "MainWindow.cs"),
     (Join-Path $srcDir "WelcomeScreen.cs"),
     (Join-Path $srcDir "App.cs")

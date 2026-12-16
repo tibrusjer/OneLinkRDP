@@ -1257,6 +1257,35 @@ public static class TestRunner
                 resetOnNewSession = !host.InputPaused;
             });
             Assert(resetOnNewSession, "A new session starts with control (pause doesn't carry over)");
+
+            // Privacy mode requests reach the window only for unattended sessions
+            bool? privacyAsked = null;
+            Action<bool> onPrivacy = on => privacyAsked = on;
+            host.PrivacyModeRequested += onPrivacy;
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            Func<string, string> askPrivacy = cred =>
+            {
+                string notice = null;
+                RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
+                {
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.PrivacyOn })).GetAwaiter().GetResult();
+                    for (int i = 0; i < 100 && notice == null && privacyAsked == null; i++)
+                    {
+                        byte[] m = v.ReceiveBinaryAsync(300).GetAwaiter().GetResult();
+                        RemotePacketType type; byte[] payload;
+                        if (m != null && c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.HostNotice)
+                            notice = Encoding.UTF8.GetString(payload);
+                    }
+                });
+                return notice;
+            };
+            string privacyNotice = askPrivacy("739412");
+            Assert(privacyAsked == null && privacyNotice != null && privacyNotice.Contains("unattended"),
+                "A PIN session can't turn on privacy mode (" + (privacyNotice ?? "null") + ")");
+            askPrivacy("Garden#2026");
+            Assert(privacyAsked == true, "An unattended session's privacy request reaches the OneLink window");
+            host.PrivacyModeRequested -= onPrivacy;
+            host.ClearSessionPin();
             Assert(host.IsRunning, "Unattended host keeps running");
         }
         catch (Exception ex)

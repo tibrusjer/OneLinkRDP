@@ -57,8 +57,8 @@ namespace SecureRdpManager
         private TextBlock _overlaySub;
         private Button _clipboardBtn;
         private Button _chatBtn;
-        private Button _viewOnlyBtn;
         private volatile bool _viewOnly;
+        private bool _privacyOn;
         private ChatPanel _chatPanel;
         private int _unreadChats;
         private Border _transferBar;
@@ -196,37 +196,49 @@ namespace SecureRdpManager
             _chatBtn.Click += (s, e) => ToggleChat(_chatPanel.Visibility != Visibility.Visible);
             rightBtns.Children.Add(_chatBtn);
 
-            _viewOnlyBtn = UiTheme.CreateSecondaryButton("View only: Off");
-            _viewOnlyBtn.Padding = new Thickness(10, 5, 10, 5);
-            _viewOnlyBtn.FontSize = 12;
-            _viewOnlyBtn.Margin = new Thickness(0, 0, 6, 0);
-            _viewOnlyBtn.ToolTip = "Watch without sending any mouse or keyboard input";
-            _viewOnlyBtn.Click += (s, e) =>
-            {
-                _viewOnly = !_viewOnly;
-                _viewOnlyBtn.Content = _viewOnly ? "View only: On" : "View only: Off";
-            };
-            rightBtns.Children.Add(_viewOnlyBtn);
-
-            var winKeyBtn = UiTheme.CreateSecondaryButton("Win Key");
-            winKeyBtn.Padding = new Thickness(10, 5, 10, 5);
-            winKeyBtn.FontSize = 12;
-            winKeyBtn.Margin = new Thickness(0, 0, 6, 0);
-            winKeyBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
-            rightBtns.Children.Add(winKeyBtn);
-
-            var restartBtn = UiTheme.CreateSecondaryButton("Restart PC");
-            restartBtn.Padding = new Thickness(10, 5, 10, 5);
-            restartBtn.FontSize = 12;
-            restartBtn.Margin = new Thickness(0, 0, 6, 0);
+            // Less common actions live in a "More" menu to keep the toolbar short
             bool unattendedSession = RemoteProtocol.ClassifyCredential(_credential) == CredentialKind.UnattendedPassword;
-            restartBtn.IsEnabled = unattendedSession;
-            ToolTipService.SetShowOnDisabled(restartBtn, true);
-            restartBtn.ToolTip = unattendedSession
-                ? "Restart the partner PC and reconnect automatically when it's back"
-                : "Only available when you connect with the PC's unattended access password";
-            restartBtn.Click += (s, e) => RequestRemoteRestart();
-            rightBtns.Children.Add(restartBtn);
+            var moreMenu = new ContextMenu();
+
+            var viewOnlyItem = new MenuItem { Header = "View only (send no mouse or keyboard)", IsCheckable = true };
+            viewOnlyItem.Click += (s, e) => { _viewOnly = viewOnlyItem.IsChecked; };
+            moreMenu.Items.Add(viewOnlyItem);
+
+            var winKeyItem = new MenuItem { Header = "Press the Windows key" };
+            winKeyItem.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
+            moreMenu.Items.Add(winKeyItem);
+
+            moreMenu.Items.Add(new Separator());
+
+            var privacyItem = new MenuItem
+            {
+                Header = unattendedSession ? "Privacy mode (black out the partner's screen)" : "Privacy mode (needs the unattended password)",
+                IsCheckable = true,
+                IsEnabled = unattendedSession
+            };
+            privacyItem.Click += (s, e) =>
+            {
+                _privacyOn = privacyItem.IsChecked;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand,
+                    new byte[] { _privacyOn ? RemoteControlCommand.PrivacyOn : RemoteControlCommand.PrivacyOff });
+            };
+            moreMenu.Items.Add(privacyItem);
+
+            var restartItem = new MenuItem
+            {
+                Header = unattendedSession ? "Restart the partner PC and reconnect" : "Restart the partner PC (needs the unattended password)",
+                IsEnabled = unattendedSession
+            };
+            restartItem.Click += (s, e) => RequestRemoteRestart();
+            moreMenu.Items.Add(restartItem);
+
+            var moreBtn = UiTheme.CreateSecondaryButton("More ▾");
+            moreBtn.Padding = new Thickness(10, 5, 10, 5);
+            moreBtn.FontSize = 12;
+            moreBtn.Margin = new Thickness(0, 0, 6, 0);
+            moreBtn.ContextMenu = moreMenu;
+            moreBtn.Click += (s, e) => { moreMenu.PlacementTarget = moreBtn; moreMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; moreMenu.IsOpen = true; };
+            rightBtns.Children.Add(moreBtn);
 
             var casBtn = UiTheme.CreateSecondaryButton("Ctrl+Alt+Del");
             casBtn.Padding = new Thickness(10, 5, 10, 5);

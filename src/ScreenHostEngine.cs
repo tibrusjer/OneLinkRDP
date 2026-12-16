@@ -45,6 +45,10 @@ namespace SecureRdpManager
         void SendChat(string text);
         /// <summary>Pauses (or resumes) the viewer's mouse and keyboard. The viewer keeps seeing the screen.</summary>
         void SetInputPaused(bool paused);
+        /// <summary>The viewer asked for privacy mode on (true) or off. Only raised for unattended sessions.</summary>
+        event Action<bool> PrivacyModeRequested;
+        /// <summary>Shows a one-line notice in the viewer.</summary>
+        void SendNotice(string text);
     }
 
     public static class NativeInputAndScreen
@@ -410,6 +414,7 @@ namespace SecureRdpManager
         /// <summary>File transfer progress in either direction. Raised on a background thread.</summary>
         public event Action<FileTransferProgress> TransferProgress;
         public event Action<string> ChatReceived;
+        public event Action<bool> PrivacyModeRequested;
 
         public bool IsRunning { get; private set; }
         public string ActiveRelayUrl { get { return _relayWsUrl; } }
@@ -536,6 +541,18 @@ namespace SecureRdpManager
             var unused = Task.Run(async () =>
             {
                 try { await SendEncryptedAsync(RemotePacketType.ClipboardText, payload, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        public void SendNotice(string text)
+        {
+            if (!_viewerAuthenticated || _cts == null || string.IsNullOrEmpty(text)) return;
+            byte[] payload = Encoding.UTF8.GetBytes(text.Length > 300 ? text.Substring(0, 300) : text);
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.HostNotice, payload, token).ConfigureAwait(false); }
                 catch { }
             });
         }
@@ -822,6 +839,17 @@ namespace SecureRdpManager
                                 RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.PrivacyOn || cmd == RemoteControlCommand.PrivacyOff)
+                        {
+                            bool on = cmd == RemoteControlCommand.PrivacyOn;
+                            var privacy = PrivacyModeRequested;
+                            if (on && _sessionKind != CredentialKind.UnattendedPassword)
+                                SendNotice("Privacy mode is only available in sessions opened with the PC's unattended access password.");
+                            else if (privacy == null)
+                                SendNotice(on ? "Privacy mode needs OneLink to be open on the partner PC." : null);
+                            else
+                                privacy(on);
                         }
                         else if (cmd == RemoteControlCommand.EnableRegionUpdates && !_regionMode)
                         {

@@ -82,6 +82,9 @@ namespace SecureRdpManager
         // 0x13-0x1F are used by game mode.
         /// <summary>Restart the remote PC. Hosts only do it for unattended-password sessions, so the viewer can reconnect.</summary>
         public const byte RestartHost = 0x20;
+        /// <summary>Privacy mode: black out the remote PC's own screen and ignore its local mouse/keyboard (unattended sessions only).</summary>
+        public const byte PrivacyOn = 0x21;
+        public const byte PrivacyOff = 0x22;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>

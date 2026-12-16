@@ -68,6 +68,7 @@ namespace SecureRdpManager
         private TextBox _partnerPinInput;
         private TextBlock _connectHintText;
         private HostChatWindow _hostChat;
+        private PrivacyMode _privacy;
         private string _hostViewerName;
         private readonly AddressBookStore _addressBookStore = new AddressBookStore();
         private List<AddressBookEntry> _addressBook;
@@ -882,6 +883,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 }));
                 if (op == null) return;
             };
+            active.PrivacyModeRequested += on =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() => SetPrivacyMode(active, on)));
+                if (op == null) return;
+            };
             active.ChatReceived += text =>
             {
                 var op = Dispatcher.BeginInvoke(new Action(() =>
@@ -1058,6 +1064,28 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             RefreshElevatedHelperUi();
         }
 
+        private void SetPrivacyMode(IRemoteHost host, bool on)
+        {
+            if (!on)
+            {
+                if (_privacy != null)
+                {
+                    _privacy.Dispose();
+                    _privacy = null;
+                    host.SendNotice("Privacy mode is off. The screen on the partner PC is visible again.");
+                    SetStatus("Privacy mode off.");
+                }
+                return;
+            }
+            if (_privacy != null || !host.IsViewerConnected) return;
+            string error;
+            _privacy = PrivacyMode.TryStart(out error);
+            host.SendNotice(_privacy != null
+                ? "Privacy mode is on: the partner PC's screen is black and its own mouse and keyboard are ignored."
+                : error);
+            SetStatus(_privacy != null ? "Privacy mode on (requested by the remote viewer)." : "Privacy mode refused: " + error);
+        }
+
         private void ShowHostChat(bool activate)
         {
             if (_hostChat == null)
@@ -1141,6 +1169,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
         private void CloseSessionBar()
         {
+            if (_privacy != null) { _privacy.Dispose(); _privacy = null; } // never outlive the session
             if (_hostChat != null)
             {
                 try { _hostChat.Panel.AddNotice("Session ended."); } catch { }
