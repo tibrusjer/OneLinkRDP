@@ -553,6 +553,7 @@ namespace SecureRdpManager
             _session = null;
             if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
             _handshake = RemoteHandshake.ForViewer(_partnerId, _credential);
+            _strayPreHandshakeFrames = 0;
         }
 
         private async Task<string> ConnectWithFallbackAsync(CancellationToken token)
@@ -871,12 +872,21 @@ namespace SecureRdpManager
             }
         }
 
+        private const int MaxStrayPreHandshakeFrames = 32;
+        private int _strayPreHandshakeFrames;
+
         private async Task HandleHandshakeFrameAsync(byte[] raw, CancellationToken token)
         {
             HandshakeMessageType hsType;
             byte[] body;
             if (!RemoteHandshake.TryDecode(raw, out hsType, out body))
+            {
+                // A leftover encrypted packet meant for the viewer before us (it left just as we joined): skip a
+                // few of those. A real handshake frame we can't read means an incompatible version.
+                if (!RemoteHandshake.HasHandshakeMagic(raw) && ++_strayPreHandshakeFrames <= MaxStrayPreHandshakeFrames)
+                    return;
                 throw new IOException("The partner PC runs an incompatible OneLink version. Update both PCs to the latest version.");
+            }
 
             if (hsType == HandshakeMessageType.Error)
             {

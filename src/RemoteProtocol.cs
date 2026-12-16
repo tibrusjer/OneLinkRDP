@@ -685,6 +685,18 @@ namespace SecureRdpManager
         }
 
         /// <summary>
+        /// True when the frame starts with the handshake magic, whatever its version. A binary frame without it
+        /// that reaches a viewer before the handshake is an encrypted packet the host sent to the previous viewer
+        /// just before that viewer left (the relay forwards it to whoever is in the room): skip it.
+        /// </summary>
+        public static bool HasHandshakeMagic(byte[] frame)
+        {
+            if (frame == null || frame.Length < 4) return false;
+            for (int i = 0; i < 4; i++) if (frame[i] != Magic[i]) return false;
+            return true;
+        }
+
+        /// <summary>
         /// Parses a handshake frame. Returns false for anything that isn't a version-2 OneLink
         /// handshake frame (e.g. a packet from an older 0.0.7 client).
         /// </summary>

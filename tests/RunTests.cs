@@ -829,6 +829,18 @@ public static class TestRunner
                ht == HandshakeMessageType.Error && RemoteHandshake.TryDecodeError(hb, out ec, out retry) &&
                ec == HandshakeErrorCode.LockedOut && retry == 120,
             "Handshake error message round-trips code and retry-after");
+        {
+            var k = new byte[32]; new Random(7).NextBytes(k);
+            byte[] stale;
+            using (var c = new E2ESessionCipher(k, new byte[32], true))
+                stale = c.EncryptPacket(RemotePacketType.HostMacAddresses, WakeOnLan.EncodeList(new[] { "00-1A-2B-3C-4D-5E" }));
+            byte[] futureVersion = RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, 1);
+            futureVersion[4] = 99;
+            Assert(!RemoteHandshake.HasHandshakeMagic(stale) && RemoteHandshake.HasHandshakeMagic(futureVersion) &&
+                   RemoteHandshake.HasHandshakeMagic(RemoteHandshake.EncodeError(HandshakeErrorCode.WrongPin, 0)) &&
+                   !RemoteHandshake.HasHandshakeMagic(null) && !RemoteHandshake.HasHandshakeMagic(new byte[] { 0x4F, 0x4C }),
+                "Viewer tells a leftover encrypted packet from a handshake frame of any version");
+        }
 
         // Host-side wrong-PIN limiter with a fake clock
         DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -854,6 +866,7 @@ public static class TestRunner
     {
         private readonly System.Net.WebSockets.ClientWebSocket _ws = new System.Net.WebSockets.ClientWebSocket();
         public readonly List<string> Texts = new List<string>();
+        public int StrayFramesSkipped;
 
         public static async Task<MockViewer> ConnectAsync(string relayUrl, string secret, string partnerId)
         {
@@ -907,6 +920,12 @@ public static class TestRunner
         await v.SendAsync(hs.CreateViewerShare()).ConfigureAwait(false);
         HandshakeMessageType t; byte[] body; HandshakeErrorCode code; int retry;
         byte[] msg = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+        // Like the real viewer: skip leftover encrypted packets meant for the viewer before us.
+        for (int stray = 0; msg != null && !RemoteHandshake.HasHandshakeMagic(msg) && stray < 32; stray++)
+        {
+            v.StrayFramesSkipped++;
+            msg = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+        }
         if (msg == null || !RemoteHandshake.TryDecode(msg, out t, out body)) return "no-host-share";
         if (t == HandshakeMessageType.Error) { RemoteHandshake.TryDecodeError(body, out code, out retry); return "error:" + code; }
         byte[] confirm;

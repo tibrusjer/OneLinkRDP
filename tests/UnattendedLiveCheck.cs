@@ -167,6 +167,8 @@ public static class UnattendedLiveCheck
             await SendRaw(hs.CreateViewerShare());
             HandshakeMessageType t; byte[] body; byte[] confirm; HandshakeErrorCode code; int retry;
             byte[] m = await ReceiveBinary();
+            // Like the real viewer: skip leftover encrypted packets meant for the viewer before us.
+            for (int stray = 0; m != null && !RemoteHandshake.HasHandshakeMagic(m) && stray < 32; stray++) m = await ReceiveBinary();
             if (m == null || !RemoteHandshake.TryDecode(m, out t, out body)) return "no-host-share";
             if (t == HandshakeMessageType.Error) { RemoteHandshake.TryDecodeError(body, out code, out retry); return "error:" + code; }
             if (t != HandshakeMessageType.HostShare || !hs.TryHandleHostShare(body, out confirm)) return "bad-host-share";
