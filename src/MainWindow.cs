@@ -1150,7 +1150,11 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             string link = (_shareLinkBox.Text ?? "").Trim();
             if (!InviteCodec.IsShareLink(link))
             {
-                MessageBox.Show("Enter a valid PC Name first.", "Cannot Copy Link", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(
+                    string.IsNullOrWhiteSpace(link) ? "Share link is not ready yet." : link,
+                    "Cannot Copy Link",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
                 return;
             }
 

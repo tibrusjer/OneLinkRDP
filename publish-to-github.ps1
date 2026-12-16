@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Repo = "tibrusjer/OneLinkRDP",
-    [string]$Tag = "v0.0.4"
+    [string]$Tag = "v0.0.5"
 )
 
 $ErrorActionPreference = "Stop"

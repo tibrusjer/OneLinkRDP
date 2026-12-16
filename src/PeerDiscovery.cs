@@ -85,7 +85,7 @@ namespace SecureRdpManager
     {
         public const int DiscoveryPort = 41893;
         private const string MagicHeader = "SRDP_HELLO_V1";
-        private static readonly Regex SafeFriendlyName = new Regex(@"^[A-Za-z0-9 ._\-()]{1,64}$", RegexOptions.Compiled);
+        private static readonly Regex SafeFriendlyName = new Regex(@"^[\p{L}\p{N} ._\-()]{1,64}$", RegexOptions.Compiled);
 
         private CancellationTokenSource _listenCts;
         private CancellationTokenSource _announceCts;

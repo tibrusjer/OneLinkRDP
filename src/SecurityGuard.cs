@@ -43,7 +43,7 @@ namespace SecureRdpManager
             RegexOptions.Compiled);
 
         private static readonly Regex SafeUsernamePattern = new Regex(
-            @"^[A-Za-z0-9._\-\\@ ]+$",
+            @"^[\p{L}\p{N}._\-\\@ ]+$",
             RegexOptions.Compiled);
 
         private static readonly string[] VpnKeywords = new[]

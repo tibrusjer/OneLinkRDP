@@ -39,6 +39,7 @@ public static class TestRunner
         Assert(SecurityGuard.ValidatePort(3389) == null, "Standard RDP port accepted");
         Assert(SecurityGuard.ValidatePort(0) != null && SecurityGuard.ValidatePort(70000) != null, "Out-of-range ports rejected");
         Assert(SecurityGuard.ValidateUsername("CORP\\alice.admin") == null, "DOMAIN\\user format accepted");
+        Assert(SecurityGuard.ValidateUsername("GENERALSEKRET\u00C6R\\post") == null, "Unicode Norwegian username (ÆØÅ) accepted");
         Assert(SecurityGuard.ValidateUsername("user\nmalicious") != null, "Newline in username rejected");
 
         // 2. Network / Risk classification tests
@@ -314,19 +315,22 @@ public static class TestRunner
 
         string dualLink = InviteCodec.EncodeLink(new InvitePayload
         {
-            Name = "WorkPC",
-            Host = "192.168.50.180",
+            Name = "Alex (\u00D8st)",
+            Host = "192.168.1.16",
             Port = 3389,
-            Username = "SERVER\\terje",
+            Username = "GENERALSEKRET\u00C6R\\post",
             AdminSession = true,
             RelayUrl = "wss://my-relay.fly.dev",
             RoomToken = genToken
         });
         string dualErr;
         var decodedDual = InviteCodec.Decode(dualLink, out dualErr);
-        Assert(decodedDual != null && dualErr == null && decodedDual.Host == "192.168.50.180" &&
+        Assert(decodedDual != null && dualErr == null && decodedDual.Host == "192.168.1.16" &&
+               decodedDual.Username == "GENERALSEKRET\u00C6R\\post" &&
                decodedDual.RelayUrl == "wss://my-relay.fly.dev/ws" && decodedDual.RoomToken == genToken,
-            "Dual LAN+Internet srdp:// link round-trip decode preserves both LAN IP and WSS relay room");
+            "Dual LAN+Internet srdp:// link round-trip decode preserves Unicode username, LAN IP, and WSS relay room");
+        Assert(PeerDiscoveryService.ValidateFriendlyName("Generalsekret\u00E6r PC") == null,
+            "Unicode Norwegian friendly PC name accepted");
 
         // 13. Live End-to-End Relay Integration Test (TCP Client -> RelayClientBridge -> Node WS Relay -> RelayHostBridge -> Mock Local RDP TCP)
         if (args != null && args.Length >= 2)
