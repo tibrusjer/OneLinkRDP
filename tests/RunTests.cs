@@ -1063,7 +1063,9 @@ public static class TestRunner
                     {
                         RemotePacketType type; byte[] payload;
                         await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, System.Text.Encoding.UTF8.GetBytes("GameViewer"))).ConfigureAwait(false);
-                        await v.ReceiveBinaryAsync(15000).ConfigureAwait(false); // AuthResult
+                        byte[] auth = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                        // The cipher checks sequence numbers, so the AuthResult must be decrypted too
+                        if (auth == null || !cipher.TryDecryptPacket(auth, out type, out payload) || type != RemotePacketType.AuthResult) { exitReason = "no AuthResult"; return; }
                         await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates })).ConfigureAwait(false);
                         bool videoRequested = false;
                         string decErr;
