@@ -1210,6 +1210,7 @@ public static class TestRunner
         string pin = "739412";
         var host = new ScreenHostEngine(relayUrl, partnerId, pin, secret, name => Task.FromResult(true));
         if (Environment.OSVersion.Platform != PlatformID.Win32NT) host.StreamScreen = false; // no desktop to capture
+        host.AllowUpnp = false; // tests never touch the router
         try
         {
             host.StartAsync().GetAwaiter().GetResult();

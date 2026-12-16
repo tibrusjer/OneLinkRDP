@@ -492,6 +492,8 @@ namespace SecureRdpManager
         public bool AllowDirect { get; set; }
         /// <summary>Tests without a desktop turn screen capture off; everything else still runs.</summary>
         public bool StreamScreen { get; set; }
+        /// <summary>Ask the router (UPnP) to forward the direct-link port for viewers outside this network.</summary>
+        public bool AllowUpnp { get; set; }
         /// <summary>True while packets go over the direct link instead of the relay.</summary>
         public bool IsDirect { get { return _directSend; } }
 
@@ -542,6 +544,7 @@ namespace SecureRdpManager
             _consentCallback = consentCallback;
             AllowDirect = true;
             StreamScreen = true;
+            AllowUpnp = true;
             _transfers = new FileTransferManager(string.IsNullOrEmpty(receiveFolder) ? FileTransferManager.DefaultReceiveFolder() : receiveFolder, SendEncryptedAsync);
             _transfers.FileAccessScope = fileAccessScope;
             _transfers.Progress += p => { var h = TransferProgress; if (h != null) h(p); };
@@ -1001,7 +1004,7 @@ namespace SecureRdpManager
 
                     var candidates = new List<IPEndPoint>();
                     foreach (IPAddress a in DirectLink.LocalAddresses()) candidates.Add(new IPEndPoint(a, port));
-                    upnp = await UpnpPortMapper.TryMapAsync(port, 3600, 2500).ConfigureAwait(false);
+                    if (AllowUpnp) upnp = await UpnpPortMapper.TryMapAsync(port, 3600, 2500).ConfigureAwait(false);
                     if (upnp != null)
                     {
                         candidates.Insert(0, new IPEndPoint(upnp.ExternalIp, port));
