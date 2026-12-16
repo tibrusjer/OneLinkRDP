@@ -1,0 +1,68 @@
+$ErrorActionPreference = "Stop"
+
+$netDir = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+$csc    = Join-Path $netDir "csc.exe"
+$srcDir = Join-Path $PSScriptRoot "src"
+$outExe = Join-Path $PSScriptRoot "dist\RunTests.exe"
+
+if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
+    New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "dist") -Force | Out-Null
+}
+
+& $csc /nologo /target:exe /platform:x64 /warn:4 `
+    "/r:$netDir\System.Runtime.Serialization.dll" `
+    "/r:$netDir\System.Web.Extensions.dll" `
+    "/r:$netDir\System.Xml.dll" `
+    "/out:$outExe" `
+    (Join-Path $srcDir "AppVersion.cs") `
+    (Join-Path $srcDir "Models.cs") `
+    (Join-Path $srcDir "SecurityGuard.cs") `
+    (Join-Path $srcDir "CredentialVault.cs") `
+    (Join-Path $srcDir "RdpConfigBuilder.cs") `
+    (Join-Path $srcDir "ProfileStore.cs") `
+    (Join-Path $srcDir "InviteCodec.cs") `
+    (Join-Path $srcDir "PeerDiscovery.cs") `
+    (Join-Path $srcDir "HostDiscoveryHelper.cs") `
+    (Join-Path $srcDir "UpdateChecker.cs") `
+    (Join-Path $srcDir "RelayBridge.cs") `
+    (Join-Path $PSScriptRoot "tests\RunTests.cs")
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Test compilation failed."
+}
+
+# Spin up local relay-server for live end-to-end WebSocket tunnel integration test in the same session
+$relayPort = 18945
+$relaySecret = "e2e-test-secret-9988"
+$env:PORT = "$relayPort"
+$env:HOST = "127.0.0.1"
+$env:RELAY_SECRET = $relaySecret
+$relayServerJs = Join-Path $PSScriptRoot "relay-server\server.js"
+$relayProc = Start-Process -FilePath "node" -ArgumentList "`"$relayServerJs`"" -NoNewWindow -PassThru
+Start-Sleep -Milliseconds 600
+
+try {
+    & $outExe "ws://127.0.0.1:$relayPort" $relaySecret
+    $testExit = $LASTEXITCODE
+}
+finally {
+    if ($relayProc -and -not $relayProc.HasExited) {
+        Stop-Process -Id $relayProc.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($testExit -ne 0) {
+    throw "Unit/E2E tests failed with exit code $testExit"
+}
+
+Write-Host ""
+Write-Host "Running WPF UI smoke test on OneLinkRDP.exe ..."
+$appExe = Join-Path $PSScriptRoot "dist\OneLinkRDP.exe"
+$proc = Start-Process -FilePath $appExe -ArgumentList "--smoke-test" -Wait -PassThru
+if ($proc.ExitCode -ne 0) {
+    throw "WPF smoke test failed with exit code $($proc.ExitCode)"
+}
+Write-Host "  [PASS] OneLinkRDP.exe WPF startup & layout smoke test passed (exit code 0)"
+
+# Remove temporary test binary so dist/ stays clean
+Remove-Item $outExe -Force -ErrorAction SilentlyContinue

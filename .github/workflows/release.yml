@@ -1,0 +1,60 @@
+name: Build & Release OneLink RDP
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build OneLinkRDP.exe
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+
+      - name: Run unit tests, live E2E relay tests, and WPF smoke test
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
+
+      - name: Compute SHA-256 checksum
+        id: hash
+        shell: powershell
+        run: |
+          $sha = (Get-FileHash -LiteralPath .\dist\OneLinkRDP.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "sha256=$sha" >> $env:GITHUB_OUTPUT
+          "$sha  OneLinkRDP.exe" | Set-Content -LiteralPath .\dist\OneLinkRDP.exe.sha256.txt -Encoding UTF8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA256: ${{ steps.hash.outputs.sha256 }}
+          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: powershell
+        run: |
+          $notes = @"
+          ## OneLink RDP $env:TAG_NAME
+
+          Standalone native Windows x64 binary (`OneLinkRDP.exe`) — zero dependencies required.
+
+          SHA256: $env:SHA256
+          "@
+          gh release create $env:TAG_NAME `
+            .\dist\OneLinkRDP.exe `
+            .\dist\OneLinkRDP.exe.sha256.txt `
+            --title "OneLink RDP $env:TAG_NAME" `
+            --notes $notes

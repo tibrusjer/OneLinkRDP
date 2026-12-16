@@ -1,0 +1,14 @@
+# Compiled binaries and release artifacts (published via GitHub Releases)
+dist/
+*.exe
+*.exe.bak
+*.pdb
+*.tmp
+
+# Local editor / OS files
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
+*.user
+*.log
