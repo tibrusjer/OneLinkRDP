@@ -59,6 +59,11 @@ namespace SecureRdpManager
         private Button _clipboardBtn;
         private Button _chatBtn;
         private volatile bool _viewOnly;
+        private bool _drawMode;
+        private bool _drawing;
+        private long _lastDrawFlush;
+        private readonly List<ushort> _pendingDraw = new List<ushort>();
+        private MenuItem _drawItem;
         private bool _privacyOn;
         private ChatPanel _chatPanel;
         private int _unreadChats;
@@ -216,6 +221,13 @@ namespace SecureRdpManager
             var winKeyItem = new MenuItem { Header = "Press the Windows key" };
             winKeyItem.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
             moreMenu.Items.Add(winKeyItem);
+
+            _drawItem = new MenuItem { Header = "Draw on the partner's screen", IsCheckable = true };
+            _drawItem.Click += (s, e) => SetDrawMode(_drawItem.IsChecked);
+            moreMenu.Items.Add(_drawItem);
+            var clearDrawItem = new MenuItem { Header = "Clear drawings" };
+            clearDrawItem.Click += (s, e) => SendDrawing(AnnotationOp.Clear, null);
+            moreMenu.Items.Add(clearDrawItem);
 
             var infoItem = new MenuItem { Header = "System info of the partner PC..." };
             infoItem.Click += (s, e) =>
@@ -1096,8 +1108,48 @@ namespace SecureRdpManager
             return true;
         }
 
+        // ---- DRAWING ON THE PARTNER'S SCREEN ----
+        private void SetDrawMode(bool on)
+        {
+            if (on && !_authenticated) on = false;
+            _drawMode = on;
+            if (_drawItem != null) _drawItem.IsChecked = on;
+            _screenImage.Cursor = on ? Cursors.Pen : Cursors.Arrow;
+            if (!on)
+            {
+                _drawing = false;
+                if (_screenImage.IsMouseCaptured) _screenImage.ReleaseMouseCapture();
+                SendDrawing(AnnotationOp.Clear, null);
+            }
+            else ShowHostNotice("Drawing: hold the left mouse button and draw. Your mouse doesn't control the partner PC until you turn drawing off (More \u25BE).");
+        }
+
+        private void SendDrawing(AnnotationOp op, List<ushort> points)
+        {
+            if (!_authenticated) return;
+            SendPacketFireAndForget(RemotePacketType.Annotation, AnnotationCodec.Encode(op, AnnotationCodec.DefaultColor, points));
+        }
+
+        private void FlushDrawing(AnnotationOp op)
+        {
+            if (_pendingDraw.Count == 0 && op != AnnotationOp.StrokeStart) return;
+            SendDrawing(op, new List<ushort>(_pendingDraw));
+            _pendingDraw.Clear();
+            _lastDrawFlush = Stopwatch.GetTimestamp();
+        }
+
         private void OnImageMouseMove(object sender, MouseEventArgs e)
         {
+            if (_drawMode)
+            {
+                ushort dx, dy;
+                if (!_drawing || !TryGetNormalizedMouse(e, out dx, out dy)) return;
+                _pendingDraw.Add(dx);
+                _pendingDraw.Add(dy);
+                if ((Stopwatch.GetTimestamp() - _lastDrawFlush) * 1000 / Stopwatch.Frequency >= 32 || _pendingDraw.Count >= AnnotationCodec.MaxPoints * 2)
+                    FlushDrawing(AnnotationOp.StrokePoints);
+                return;
+            }
             long now = Stopwatch.GetTimestamp();
             // Throttle move events to ~30/sec to keep internet latency snappy
             if ((now - _lastMoveTicks) * 1000 / Stopwatch.Frequency < 32) return;
@@ -1113,6 +1165,17 @@ namespace SecureRdpManager
             Focus();
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
+            if (_drawMode)
+            {
+                if (e.ChangedButton != MouseButton.Left) return;
+                _drawing = true;
+                _screenImage.CaptureMouse();
+                _pendingDraw.Clear();
+                _pendingDraw.Add(nx);
+                _pendingDraw.Add(ny);
+                FlushDrawing(AnnotationOp.StrokeStart);
+                return;
+            }
 
             RemoteMouseAction act;
             if (e.ChangedButton == MouseButton.Left) act = RemoteMouseAction.LeftDown;
@@ -1125,6 +1188,14 @@ namespace SecureRdpManager
 
         private void OnImageMouseUp(object sender, MouseButtonEventArgs e)
         {
+            if (_drawMode)
+            {
+                if (e.ChangedButton != MouseButton.Left || !_drawing) return;
+                _drawing = false;
+                FlushDrawing(AnnotationOp.StrokePoints);
+                if (_screenImage.IsMouseCaptured) _screenImage.ReleaseMouseCapture();
+                return;
+            }
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
 
@@ -1139,6 +1210,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            if (_drawMode) return;
             ushort nx, ny;
             if (TryGetNormalizedMouse(e, out nx, out ny))
                 SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, nx, ny, e.Delta));

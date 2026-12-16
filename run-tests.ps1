@@ -40,6 +40,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "Totp.cs") `
     (Join-Path $srcDir "WakeOnLan.cs") `
     (Join-Path $srcDir "SystemInfo.cs") `
+    (Join-Path $srcDir "Annotation.cs") `
     (Join-Path $srcDir "SessionRecording.cs") `
     (Join-Path $srcDir "RemoteTransfer.cs") `
     (Join-Path $PSScriptRoot "tests\RunTests.cs")

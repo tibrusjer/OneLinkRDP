@@ -53,6 +53,8 @@ namespace SecureRdpManager
         event Action<bool> PrivacyModeRequested;
         /// <summary>The viewer started (true) or stopped recording the session on their PC.</summary>
         event Action<bool> ViewerRecordingChanged;
+        /// <summary>The viewer draws on this PC's screen (desktop pixel coordinates).</summary>
+        event Action<AnnotationEvent> AnnotationReceived;
         /// <summary>Shows a one-line notice in the viewer.</summary>
         void SendNotice(string text);
     }
@@ -422,6 +424,8 @@ namespace SecureRdpManager
         public event Action<string> ChatReceived;
         public event Action<bool> PrivacyModeRequested;
         public event Action<bool> ViewerRecordingChanged;
+        public event Action<AnnotationEvent> AnnotationReceived;
+        private bool _annotationUnsupportedSent;
         /// <summary>A viewer used a wrong PIN or password. Raised on a background thread.</summary>
         public event Action<CredentialKind> WrongCredential;
 
@@ -839,6 +843,42 @@ namespace SecureRdpManager
                     }
                     break;
 
+                case RemotePacketType.Annotation:
+                {
+                    AnnotationOp aop; uint color; List<ushort> pts;
+                    if (!AnnotationCodec.TryDecode(payload, out aop, out color, out pts)) break;
+                    var draw = AnnotationReceived;
+                    if (draw == null)
+                    {
+                        if (!_annotationUnsupportedSent)
+                        {
+                            _annotationUnsupportedSent = true;
+                            SendNotice("Drawing needs OneLink to be open on the partner PC.");
+                        }
+                        break;
+                    }
+                    List<MonitorDescriptor> mons = _monitors;
+                    if (mons == null) { try { mons = ScreenCapturerFactory.ListMonitors(); } catch { mons = null; } }
+                    int sel = _selectedMonitor;
+                    MonitorDescriptor mon = null;
+                    if (mons != null && mons.Count > 0)
+                    {
+                        mon = sel >= 0 && sel < mons.Count ? mons[sel] : mons[0];
+                        if (!_regionMode) foreach (var m in mons) if (m.IsPrimary) mon = m;
+                    }
+                    if (mon == null) break;
+                    var evt = new AnnotationEvent { Op = aop, Color = color };
+                    for (int i = 0; i + 1 < pts.Count; i += 2)
+                    {
+                        int px, py;
+                        AnnotationCodec.ToPixels(pts[i], pts[i + 1], mon, out px, out py);
+                        evt.Points.Add(px);
+                        evt.Points.Add(py);
+                    }
+                    try { draw(evt); } catch { }
+                    break;
+                }
+
                 case RemotePacketType.ClipboardText:
                     if (_clipboardBlocked) break;
                     string clipText;
@@ -1074,6 +1114,7 @@ namespace SecureRdpManager
             _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
             _clipboardBlocked = false;
             _filesBlocked = false;
+            _annotationUnsupportedSent = false;
             _viewerAuthenticated = true;
             byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
             await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);

@@ -1146,6 +1146,20 @@ public static class TestRunner
             try { SessionRecordingReader.Open(p3).Dispose(); } catch (InvalidDataException) { refused = true; }
             Assert(refused, "Files that aren't recordings are refused");
 
+            // Annotation packet
+            AnnotationOp aop; uint acol; List<ushort> apts;
+            byte[] apkt = AnnotationCodec.Encode(AnnotationOp.StrokePoints, 0x0000FF00, new ushort[] { 1, 2, 65535, 4, 9 });
+            Assert(AnnotationCodec.TryDecode(apkt, out aop, out acol, out apts) && aop == AnnotationOp.StrokePoints && acol == 0xFF00FF00 &&
+                   apts.Count == 4 && apts[2] == 65535, "Drawing packet round-trips (odd trailing value dropped, colour opaque)");
+            Assert(!AnnotationCodec.TryDecode(new byte[] { 9, 0, 0, 0, 0 }, out aop, out acol, out apts) &&
+                   !AnnotationCodec.TryDecode(new byte[] { 1, 0, 0, 0, 0, 1 }, out aop, out acol, out apts), "Malformed drawing packets are refused");
+            int apx, apy;
+            AnnotationCodec.ToPixels(65535, 0, new MonitorDescriptor { Left = 2560, Top = 0, Width = 1920, Height = 1080 }, out apx, out apy);
+            Assert(apx == 2560 + 1919 && apy == 0, "Drawing lands on the monitor the viewer is looking at");
+            var aw = AnnotationEvent.FromWire(new AnnotationEvent { Op = AnnotationOp.StrokeStart, Color = 0xFFEF4444, Points = new List<int> { -1920, 5, 10, 20 } }.ToWire());
+            Assert(aw != null && aw.Op == AnnotationOp.StrokeStart && aw.Color == 0xFFEF4444 && aw.Points.Count == 4 && aw.Points[0] == -1920 &&
+                   AnnotationEvent.FromWire("4;0;") == null && AnnotationEvent.FromWire("1;0;1,2,3") == null, "Drawing crosses the helper pipe intact");
+
             // System info packet
             var si = SystemInfo.Decode(SystemInfo.Encode(new List<KeyValuePair<string, string>>
             {
@@ -1503,6 +1517,25 @@ public static class TestRunner
                 for (int i = 0; i < 100; i++) { lock (recEvents) if (recEvents.Count >= 2) break; Thread.Sleep(20); }
             });
             host.ViewerRecordingChanged -= onRec;
+
+            // Drawing on the host's screen
+            var drawn = new List<AnnotationEvent>();
+            Action<AnnotationEvent> onDraw = ev => { lock (drawn) drawn.Add(ev); };
+            host.AnnotationReceived += onDraw;
+            RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                v.SendAsync(c.EncryptPacket(RemotePacketType.Annotation, AnnotationCodec.Encode(AnnotationOp.StrokeStart, AnnotationCodec.DefaultColor, new ushort[] { 0, 0 }))).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.Annotation, AnnotationCodec.Encode(AnnotationOp.StrokePoints, 0, new ushort[] { 65535, 65535, 32768, 32768 }))).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.Annotation, AnnotationCodec.Encode(AnnotationOp.Clear, 0, null))).GetAwaiter().GetResult();
+                for (int i = 0; i < 100; i++) { lock (drawn) if (drawn.Count >= 3) break; Thread.Sleep(20); }
+            });
+            host.AnnotationReceived -= onDraw;
+            // Needs real monitors to map onto, so this one only runs on Windows.
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            lock (drawn)
+                Assert(drawn.Count == 3 && drawn[0].Op == AnnotationOp.StrokeStart && drawn[0].Points.Count == 2 &&
+                       drawn[1].Points.Count == 4 && drawn[1].Points[0] > drawn[0].Points[0] && drawn[2].Op == AnnotationOp.Clear,
+                    "Viewer's drawing reaches the host in screen pixels (" + drawn.Count + " events)");
 
             // System info on request
             List<KeyValuePair<string, string>> sysInfo = null;

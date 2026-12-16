@@ -30,7 +30,8 @@ namespace SecureRdpManager
         TotpRequired = 34,  // Host -> Viewer: unattended access also needs an authenticator code (answer with TotpCode)
         TotpCode = 35,      // Viewer -> Host: 6-digit authenticator code, ASCII
         HostMacAddresses = 36, // Host -> Viewer after login: comma-separated MACs for Wake-on-LAN
-        SystemInfo = 37     // Host -> Viewer, answer to RequestSystemInfo: "label TAB value" lines (see SystemInfo.cs)
+        SystemInfo = 37,    // Host -> Viewer, answer to RequestSystemInfo: "label TAB value" lines (see SystemInfo.cs)
+        Annotation = 38     // Viewer -> Host: drawing on the host's screen (see AnnotationCodec)
     }
 
     /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>

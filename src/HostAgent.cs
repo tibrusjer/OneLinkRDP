@@ -681,6 +681,13 @@ namespace SecureRdpManager
                 Send(s);
             };
             engine.ViewerRecordingChanged += recording;
+            Action<AnnotationEvent> annotation = a =>
+            {
+                var s = AgentProtocol.Msg("annotation");
+                s["wire"] = a.ToWire();
+                Send(s);
+            };
+            engine.AnnotationReceived += annotation;
             return () =>
             {
                 engine.StatusChanged -= status;
@@ -691,6 +698,7 @@ namespace SecureRdpManager
                 engine.ChatReceived -= chat;
                 engine.PrivacyModeRequested -= privacy;
                 engine.ViewerRecordingChanged -= recording;
+                engine.AnnotationReceived -= annotation;
             };
         }
 
@@ -783,6 +791,7 @@ namespace SecureRdpManager
         public event Action<string> ChatReceived;
         public event Action<bool> PrivacyModeRequested;
         public event Action<bool> ViewerRecordingChanged;
+        public event Action<AnnotationEvent> AnnotationReceived;
 
         public bool IsRunning { get { return _running && !_disposed; } }
         public bool IsViewerConnected { get { return _viewerConnected; } }
@@ -1017,6 +1026,13 @@ namespace SecureRdpManager
                     string text = AgentProtocol.Str(m, "text");
                     var h = ClipboardTextReceived;
                     if (h != null && !string.IsNullOrEmpty(text)) h(text);
+                    break;
+                }
+                case "annotation":
+                {
+                    var h = AnnotationReceived;
+                    AnnotationEvent a = AnnotationEvent.FromWire(AgentProtocol.Str(m, "wire"));
+                    if (h != null && a != null) h(a);
                     break;
                 }
                 case "recording":

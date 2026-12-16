@@ -69,6 +69,7 @@ namespace SecureRdpManager
         private TextBlock _connectHintText;
         private HostChatWindow _hostChat;
         private PrivacyMode _privacy;
+        private AnnotationOverlay _annotation;
         private DateTime _hostSessionStartUtc;
         private bool _hostSessionLogged;
         private string _hostViewerName;
@@ -911,6 +912,20 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 }));
                 if (op == null) return;
             };
+            active.AnnotationReceived += a =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_annotation == null)
+                    {
+                        if (a.Op == AnnotationOp.Clear) return;
+                        _annotation = new AnnotationOverlay();
+                        _annotation.Show();
+                    }
+                    _annotation.Apply(a);
+                }));
+                if (op == null) return;
+            };
             active.ViewerRecordingChanged += on =>
             {
                 var op = Dispatcher.BeginInvoke(new Action(() =>
@@ -1225,6 +1240,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
         private void CloseSessionBar()
         {
             if (_privacy != null) { _privacy.Dispose(); _privacy = null; } // never outlive the session
+            if (_annotation != null) { _annotation.Close(); _annotation = null; }
             if (_hostChat != null)
             {
                 try { _hostChat.Panel.AddNotice("Session ended."); } catch { }
