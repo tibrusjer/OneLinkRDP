@@ -56,7 +56,19 @@ $env:RELAY_SECRET = $relaySecret
 $env:CLIENT_JOINS_PER_MIN = "0"
 $relayServerJs = Join-Path $PSScriptRoot "relay-server\server.js"
 $relayProc = Start-Process -FilePath "node" -ArgumentList "`"$relayServerJs`"" -NoNewWindow -PassThru
-Start-Sleep -Milliseconds 600
+# Wait until the relay accepts connections (a fixed sleep was too short on busy CI runners)
+$relayReady = $false
+for ($i = 0; $i -lt 75 -and -not $relayReady; $i++) {
+    try {
+        $probe = New-Object System.Net.Sockets.TcpClient
+        $probe.Connect("127.0.0.1", $relayPort)
+        $probe.Close()
+        $relayReady = $true
+    } catch {
+        Start-Sleep -Milliseconds 200
+    }
+}
+if (-not $relayReady) { Write-Warning "Local relay did not start listening on port $relayPort within 15 s" }
 
 try {
     & $outExe "ws://127.0.0.1:$relayPort" $relaySecret
