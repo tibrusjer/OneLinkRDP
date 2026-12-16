@@ -732,6 +732,19 @@ public static class TestRunner
         YuvConverter.Nv12ToBgra(small, w, w * h, w, h, back);
         Assert(Psnr(bgra, back) > 24, "Downscaled NV12 conversion matches the smaller picture");
 
+        // Adaptive bitrate
+        var abr = new AdaptiveBitrate(8000000, 1500000);
+        long t = 0;
+        for (int i = 0; i < 70; i++) { t += 16; abr.OnRtt(i < 10 ? 40 : 300, t); abr.OnFrameSent(2, t); }
+        Assert(abr.Bitrate < 8000000, "Rising round-trip time lowers the game-mode bitrate (" + abr.Bitrate + ")");
+        for (int i = 0; i < 400; i++) { t += 16; abr.OnFrameSent(400, t); }
+        Assert(abr.Bitrate == 1500000 && abr.FrameIntervalMs == AdaptiveBitrate.SlowIntervalMs, "A saturated link hits the floor bitrate and 30 fps");
+        for (int i = 0; i < 4000; i++) { t += 16; abr.OnRtt(41, t); abr.OnFrameSent(0.5, t); }
+        Assert(abr.Bitrate == 8000000 && abr.FrameIntervalMs == AdaptiveBitrate.NormalIntervalMs, "A calm link climbs back to full bitrate and 60 fps");
+        var abr2 = new AdaptiveBitrate(8000000, 1500000);
+        abr2.OnFrameSent(300, 1000);
+        Assert(abr2.Bitrate < 8000000, "One very slow send reacts immediately");
+
         RunH264Loopback();
     }
 

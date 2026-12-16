@@ -457,6 +457,10 @@ namespace SecureRdpManager
         // Game mode: H.264 video instead of JPEG regions. Only on when the viewer asks and this PC can encode.
         private volatile bool _videoMode;
         private volatile bool _videoFailed;
+        private static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+        // Last round-trip time from a Ping echo (ms) and a counter so the video loop sees each one once
+        private double _lastRttMs;
+        private int _rttSeq;
 
         /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
         private const int MinUpdateIntervalMs = 33;
@@ -710,6 +714,19 @@ namespace SecureRdpManager
 
             switch (type)
             {
+                case RemotePacketType.Ping:
+                    if (payload.Length >= 8)
+                    {
+                        long sent = BitConverter.ToInt64(payload, 0);
+                        long now = Clock.ElapsedMilliseconds;
+                        if (sent > 0 && sent <= now && now - sent < 60000)
+                        {
+                            Interlocked.Exchange(ref _lastRttMs, now - sent);
+                            Interlocked.Increment(ref _rttSeq);
+                        }
+                    }
+                    break;
+
                 case RemotePacketType.ClipboardText:
                     string clipText;
                     if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
@@ -1136,6 +1153,9 @@ namespace SecureRdpManager
             int settleFrames = 0;
             byte[] nv12 = null;
             int vw = 0, vh = 0;
+            AdaptiveBitrate abr = null;
+            int seenRtt = _rttSeq;
+            long lastPing = 0;
             var sinceSend = System.Diagnostics.Stopwatch.StartNew();
             bool timerRaised = false;
 
@@ -1169,11 +1189,13 @@ namespace SecureRdpManager
                         haveImage = false;
                     }
 
-                    if (_quality != activeQuality) { activeQuality = _quality; if (encoder != null) { encoder.Dispose(); encoder = null; } }
+                    if (_quality != activeQuality) { activeQuality = _quality; abr = null; if (encoder != null) { encoder.Dispose(); encoder = null; } }
                     if (_keyframeRequested) { _keyframeRequested = false; keyframe = true; }
 
                     int maxWidth, bitrate;
                     GetVideoSettings(activeQuality, out maxWidth, out bitrate);
+                    if (abr == null) abr = new AdaptiveBitrate(bitrate, 1500000);
+                    bitrate = encoder != null ? encoder.Bitrate : abr.Bitrate;
                     int wantW, wantH;
                     YuvConverter.GetVideoSize(capturer.Width, capturer.Height, maxWidth, out wantW, out wantH);
                     if (encoder == null || wantW != vw || wantH != vh)
@@ -1196,10 +1218,25 @@ namespace SecureRdpManager
                         keyframe = true; // a new encoder starts with an IDR
                     }
 
-                    long waitMs = VideoFrameIntervalMs - sinceSend.ElapsedMilliseconds;
+                    // Round-trip probe twice a second (viewers that understand game mode echo it)
+                    long nowMs = Clock.ElapsedMilliseconds;
+                    if (nowMs - lastPing >= 500)
+                    {
+                        lastPing = nowMs;
+                        SendEncryptedAsync(RemotePacketType.Ping, BitConverter.GetBytes(nowMs), sessionToken).GetAwaiter().GetResult();
+                    }
+                    int rttSeq = _rttSeq;
+                    if (rttSeq != seenRtt)
+                    {
+                        seenRtt = rttSeq;
+                        abr.OnRtt(Interlocked.CompareExchange(ref _lastRttMs, 0, 0), nowMs);
+                    }
+
+                    int interval = abr.FrameIntervalMs;
+                    long waitMs = interval - sinceSend.ElapsedMilliseconds;
                     if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
 
-                    CaptureStatus st = capturer.Capture(tracker, settleFrames > 0 || keyframe ? VideoFrameIntervalMs : 100, ref cursor);
+                    CaptureStatus st = capturer.Capture(tracker, settleFrames > 0 || keyframe ? interval : 100, ref cursor);
                     if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
                     {
                         capturer.Dispose();
@@ -1266,8 +1303,20 @@ namespace SecureRdpManager
                         continue;
                     }
                     header.IsKeyframe = H264Bitstream.ContainsIdr(h264, 0, h264.Length);
+                    long sendStart = Clock.ElapsedTicks;
                     SendEncryptedAsync(RemotePacketType.VideoFrame, PacketCodec.EncodeVideoFrame(header, h264, 0, h264.Length), sessionToken).GetAwaiter().GetResult();
+                    double sendMs = (Clock.ElapsedTicks - sendStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     sentCursor = cursor;
+                    if (abr.OnFrameSent(sendMs, Clock.ElapsedMilliseconds) && abr.Bitrate != encoder.Bitrate)
+                    {
+                        if (!encoder.SetBitrate(abr.Bitrate))
+                        {
+                            encoder.Dispose(); // recreated at the new bitrate on the next pass
+                            encoder = null;
+                        }
+                        RaiseStatus("Game mode: connection " + (abr.Bitrate < bitrate ? "busy" : "clear") + ", now " +
+                            (abr.Bitrate / 100000) / 10.0 + " Mbit/s at " + (1000 / abr.FrameIntervalMs) + " fps.");
+                    }
                     if (header.IsKeyframe) keyframe = false;
                 }
             }

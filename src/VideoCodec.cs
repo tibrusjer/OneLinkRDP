@@ -160,6 +160,105 @@ namespace SecureRdpManager
         }
     }
 
+    /// <summary>
+    /// Picks the game-mode bitrate from how the connection behaves: round-trip time above the best seen
+    /// (packets queueing somewhere) or sends that block mean the link is full, so the bitrate drops; a
+    /// calm link lets it climb back to the quality preset's ceiling. At the floor it also halves the frame rate.
+    /// </summary>
+    public sealed class AdaptiveBitrate
+    {
+        public const int NormalIntervalMs = 16;
+        public const int SlowIntervalMs = 33;
+        private readonly int _max, _min;
+        private int _bitrate;
+        private int _interval = NormalIntervalMs;
+        private long _windowStart = -1;
+        private double _sendMs;
+        private double _maxSendMs;
+        private double _rttSum;
+        private int _rttCount;
+        private double _minRtt = double.MaxValue;
+        private double _windowMinRtt = double.MaxValue;
+        private long _minRttReset;
+        private int _goodWindows;
+
+        public AdaptiveBitrate(int maxBitrate, int minBitrate)
+        {
+            _max = maxBitrate;
+            _min = Math.Min(minBitrate, maxBitrate);
+            _bitrate = maxBitrate;
+        }
+
+        public int Bitrate { get { return _bitrate; } }
+        public int FrameIntervalMs { get { return _interval; } }
+        public double MinRttMs { get { return _minRtt == double.MaxValue ? 0 : _minRtt; } }
+
+        public void OnRtt(double rttMs, long nowMs)
+        {
+            if (rttMs < 0) return;
+            _rttSum += rttMs;
+            _rttCount++;
+            if (rttMs < _windowMinRtt) _windowMinRtt = rttMs;
+            if (rttMs < _minRtt) _minRtt = rttMs;
+            if (_minRttReset == 0) _minRttReset = nowMs;
+            if (nowMs - _minRttReset > 10000 && _windowMinRtt != double.MaxValue)
+            {
+                // Routes change: let the baseline rise again, slowly
+                _minRtt = Math.Max(_minRtt, _windowMinRtt * 0.9);
+                _minRttReset = nowMs;
+            }
+        }
+
+        /// <summary>Call after each frame is handed to the network. Returns true when Bitrate or FrameIntervalMs changed.</summary>
+        public bool OnFrameSent(double sendMs, long nowMs)
+        {
+            if (_windowStart < 0) _windowStart = nowMs;
+            _sendMs += sendMs;
+            if (sendMs > _maxSendMs) _maxSendMs = sendMs;
+            if (sendMs > 250) return Decide(nowMs, true);
+            if (nowMs - _windowStart < 1000) return false;
+            return Decide(nowMs, false);
+        }
+
+        private bool Decide(long nowMs, bool forceCongested)
+        {
+            double window = Math.Max(1, nowMs - _windowStart);
+            double busy = _sendMs / window;
+            double queueDelay = _rttCount > 0 && _minRtt != double.MaxValue ? _rttSum / _rttCount - _minRtt : 0;
+            bool congested = forceCongested || busy > 0.35 || _maxSendMs > 120 || queueDelay > 120;
+            bool calm = !congested && busy < 0.10 && queueDelay < 40;
+
+            int oldRate = _bitrate, oldInterval = _interval;
+            if (congested)
+            {
+                _goodWindows = 0;
+                if (_bitrate <= _min) _interval = SlowIntervalMs;
+                _bitrate = Math.Max(_min, (int)(_bitrate * 0.7));
+            }
+            else if (calm)
+            {
+                if (++_goodWindows >= 3)
+                {
+                    _goodWindows = 0;
+                    if (_interval != NormalIntervalMs) _interval = NormalIntervalMs;
+                    else _bitrate = Math.Min(_max, (int)(_bitrate * 1.2));
+                }
+            }
+            else
+            {
+                _goodWindows = 0;
+            }
+
+            _windowStart = nowMs;
+            _sendMs = 0;
+            _maxSendMs = 0;
+            _rttSum = 0;
+            _rttCount = 0;
+            _windowMinRtt = double.MaxValue;
+            return _bitrate != oldRate || _interval != oldInterval;
+        }
+    }
+
     /// <summary>Annex B H.264 helpers.</summary>
     public static class H264Bitstream
     {
@@ -971,6 +1070,15 @@ namespace SecureRdpManager
                 MfInterop.SetOutputType(Mft, OutId, t);
                 MfInterop.Release(ref t);
             }
+        }
+
+        /// <summary>Changes the target bitrate while streaming. Returns false if the encoder can't (recreate it instead).</summary>
+        public bool SetBitrate(int bitrate)
+        {
+            if (bitrate == _bitrate) return true;
+            if (MfInterop.SetCodecUInt32(_codecApi, MfInterop.CODECAPI_AVEncCommonMeanBitRate, (uint)bitrate) < 0) return false;
+            _bitrate = bitrate;
+            return true;
         }
 
         /// <summary>Asks for an IDR on the next frame. Returns false if the encoder can't (caller should recreate it).</summary>

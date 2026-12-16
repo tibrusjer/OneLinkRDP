@@ -675,6 +675,11 @@ namespace SecureRdpManager
                                 if (op == null) return;
                             }
                         }
+                        else if (type == RemotePacketType.Ping)
+                        {
+                            // Echo straight away (not through the input queue) so the host measures the network, not us
+                            await SendEncryptedAsync(RemotePacketType.Ping, payload, token).ConfigureAwait(false);
+                        }
                         else if (type == RemotePacketType.VideoFrame)
                         {
                             HandleVideoFrame(payload, raw.Length);

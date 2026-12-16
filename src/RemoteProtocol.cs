@@ -25,7 +25,8 @@ namespace SecureRdpManager
         ScreenUpdate = 13,  // Host -> Viewer: changed regions only (see ScreenUpdate / PacketCodec.EncodeScreenUpdate)
         MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
         HostCapabilities = 15, // Host -> Viewer: uint32 HostCapability flags (sent after EnableRegionUpdates and on change)
-        VideoFrame = 16     // Host -> Viewer: H.264 game-mode frame (see VideoFrameHeader / PacketCodec.EncodeVideoFrame)
+        VideoFrame = 16,    // Host -> Viewer: H.264 game-mode frame (see VideoFrameHeader / PacketCodec.EncodeVideoFrame)
+        Ping = 17           // Host -> Viewer: int64 host timestamp (ms); the viewer echoes it back unchanged (round-trip time)
     }
 
     /// <summary>First byte of a ControlCommand payload.</summary>
