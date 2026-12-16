@@ -41,6 +41,7 @@ if (-not (Test-NativeCommand { gh auth status })) {
 
 Write-Host "2/4 Building latest OneLinkRDP.exe..."
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build.ps1")
+if ($LASTEXITCODE -ne 0) { throw "Build failed; aborting publish." }
 
 $exePath = Join-Path $PSScriptRoot "dist\OneLinkRDP.exe"
 $sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()

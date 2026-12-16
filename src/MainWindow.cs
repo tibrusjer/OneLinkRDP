@@ -2071,11 +2071,12 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             {
                 if (userInitiated)
                 {
-                    await Dispatcher.InvokeAsync(() =>
+                    var op = Dispatcher.BeginInvoke(new Action(() =>
                     {
                         SetStatus("Update check failed.");
                         MessageBox.Show("Could not check for updates:\n\n" + ex.Message, "Update Check Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    });
+                    }));
+                    if (op == null) return;
                 }
             }
         }
