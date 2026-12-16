@@ -1012,7 +1012,10 @@ public static class TestRunner
         using (ClientWebSocket viewer = await ConnectRelayAsync(relayUrl, "client", room, relaySecret, "peer_joined").ConfigureAwait(false))
         using (var cts = new CancellationTokenSource(5000))
         {
-            try { await host.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", cts.Token).ConfigureAwait(false); }
+            // CloseOutputAsync: on .NET Framework, CloseAsync throws if an unread message (the relay's
+            // peer_joined) is still queued on the host socket.
+            try { await host.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", cts.Token).ConfigureAwait(false); }
+            catch (WebSocketException) { }
             finally { host.Dispose(); }
             try
             {
