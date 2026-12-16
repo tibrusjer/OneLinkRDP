@@ -40,6 +40,7 @@ $sources = @(
     (Join-Path $srcDir "HostAgent.cs"),
     (Join-Path $srcDir "UnattendedAccess.cs"),
     (Join-Path $srcDir "ConnectionLog.cs"),
+    (Join-Path $srcDir "Totp.cs"),
     (Join-Path $srcDir "UnattendedSetupWindow.cs"),
     (Join-Path $srcDir "HostService.cs"),
     (Join-Path $srcDir "HostSessionBar.cs"),

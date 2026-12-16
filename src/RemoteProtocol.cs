@@ -26,7 +26,9 @@ namespace SecureRdpManager
         MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
         // 15-31 are used by game mode (video, sound, direct link, controllers).
         ChatMessage = 32,   // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
-        HostNotice = 33     // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
+        HostNotice = 33,    // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
+        TotpRequired = 34,  // Host -> Viewer: unattended access also needs an authenticator code (answer with TotpCode)
+        TotpCode = 35       // Viewer -> Host: 6-digit authenticator code, ASCII
     }
 
     /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>

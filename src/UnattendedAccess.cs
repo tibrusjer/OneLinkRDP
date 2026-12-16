@@ -38,6 +38,8 @@ namespace SecureRdpManager
         public string RelayUrl;
         public string RelaySecret;
         public BigInteger Scalar;
+        /// <summary>Optional authenticator-app secret (RFC 6238). Null = password only.</summary>
+        public byte[] TotpSecret;
 
         public const string FileName = "unattended.json";
 
@@ -84,6 +86,7 @@ namespace SecureRdpManager
             d["relayUrl"] = RelayUrl;
             d["relaySecret"] = RelaySecret ?? "";
             d["scalar"] = Scalar.ToString("x", CultureInfo.InvariantCulture);
+            if (TotpSecret != null) d["totp"] = Totp.ToBase32(TotpSecret);
             return new JavaScriptSerializer().Serialize(d);
         }
 
@@ -102,12 +105,20 @@ namespace SecureRdpManager
                 // Leading 0 keeps BigInteger.Parse from reading the hex as negative.
                 BigInteger scalar = BigInteger.Parse("0" + hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 if (scalar.Sign <= 0) return null;
+                byte[] totp = null;
+                string totpText = AgentProtocol.Str(d, "totp");
+                if (!string.IsNullOrEmpty(totpText))
+                {
+                    totp = Totp.FromBase32(totpText);
+                    if (totp == null || totp.Length < 10) return null; // corrupt second factor: fail closed
+                }
                 return new UnattendedConfig
                 {
                     PartnerId = id,
                     RelayUrl = relay,
                     RelaySecret = AgentProtocol.Str(d, "relaySecret") ?? "",
-                    Scalar = scalar
+                    Scalar = scalar,
+                    TotpSecret = totp
                 };
             }
             catch { return null; }
@@ -179,6 +190,7 @@ namespace SecureRdpManager
                 Path.Combine(Path.GetTempPath(), "OneLink Received"), BeginFileAccess, config.Scalar);
             _engine.SecureAttentionHandler = secureAttention;
             _engine.RestartHandler = RestartPc;
+            _engine.UnattendedTotpSecret = config.TotpSecret;
             _engine.StatusChanged += text => { var h = StatusChanged; if (h != null) h(text); };
 
             // Audit trail of unattended sessions, readable by users, written only by SYSTEM

@@ -218,12 +218,18 @@ namespace SecureRdpManager
             }
             catch { return ExitBadArguments; }
 
-            string password = UnattendedSetupWindow.Ask(partnerId, UnattendedConfig.Exists());
+            UnattendedConfig existing = UnattendedConfig.TryLoad();
+            byte[] totp;
+            string password = UnattendedSetupWindow.Ask(partnerId, existing != null,
+                existing != null && RemoteProtocol.NormalizeDigits(existing.PartnerId) == RemoteProtocol.NormalizeDigits(partnerId) ? existing.TotpSecret : null,
+                out totp);
             if (password == null) return ExitCancelled;
 
             try
             {
-                UnattendedConfig.Create(partnerId, relayUrl, relaySecret, password).Save();
+                UnattendedConfig cfg = UnattendedConfig.Create(partnerId, relayUrl, relaySecret, password);
+                cfg.TotpSecret = totp;
+                cfg.Save();
             }
             catch (ArgumentException) { return ExitBadArguments; }
             catch { return ExitConfigFailed; }

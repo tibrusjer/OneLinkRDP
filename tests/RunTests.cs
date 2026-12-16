@@ -1111,6 +1111,35 @@ public static class TestRunner
         bool threw = false;
         try { UnattendedConfig.Create(id, "wss://relay.example.com", "", "short"); } catch (ArgumentException) { threw = true; }
         Assert(threw, "Unattended config refuses a weak password");
+
+        // RFC 6238 appendix B (SHA-1 secret "12345678901234567890"), last 6 digits
+        byte[] rfc = Encoding.ASCII.GetBytes("12345678901234567890");
+        Assert(Totp.Code(rfc, 59 / 30) == "287082" && Totp.Code(rfc, 1111111109 / 30) == "081804" &&
+               Totp.Code(rfc, 1234567890 / 30) == "005924" && Totp.Code(rfc, 20000000000L / 30) == "353130",
+            "TOTP codes match the RFC 6238 test vectors");
+        DateTime t0 = new DateTime(2026, 12, 16, 12, 0, 10, DateTimeKind.Utc);
+        long st = Totp.StepFor(t0);
+        Assert(Totp.Verify(rfc, Totp.Code(rfc, st), t0) == st && Totp.Verify(rfc, Totp.Code(rfc, st - 1), t0) == st - 1 &&
+               Totp.Verify(rfc, Totp.Code(rfc, st + 1), t0) == st + 1 && Totp.Verify(rfc, Totp.Code(rfc, st + 3), t0) == -1 &&
+               Totp.Verify(rfc, "12345", t0) == -1 && Totp.Verify(null, "123456", t0) == -1,
+            "TOTP accepts one step of clock drift and nothing more");
+        Assert(Totp.Normalize("123 456") == "123456" && Totp.Normalize("123-456") == "123456" &&
+               Totp.Normalize("12345") == null && Totp.Normalize("1234a56") == null && Totp.Normalize(null) == null,
+            "Typed authenticator codes are normalised");
+        byte[] sec = Totp.NewSecret();
+        string b32 = Totp.ToBase32(sec);
+        byte[] secBack = Totp.FromBase32(Totp.Grouped(sec).ToLowerInvariant());
+        Assert(sec.Length == 20 && b32.Length == 32 && secBack != null && Convert.ToBase64String(secBack) == Convert.ToBase64String(sec),
+            "TOTP secret round-trips through base32 (grouped, lower case)");
+        Assert(Totp.ToBase32(Encoding.ASCII.GetBytes("foobar")) == "MZXW6YTBOI", "Base32 matches RFC 4648");
+        string uri = Totp.OtpAuthUri(sec, id);
+        Assert(uri.StartsWith("otpauth://totp/", StringComparison.Ordinal) && uri.Contains("secret=" + b32), "otpauth link carries the secret");
+
+        cfg.TotpSecret = sec;
+        back = UnattendedConfig.FromJson(cfg.ToJson());
+        Assert(back != null && back.TotpSecret != null && Convert.ToBase64String(back.TotpSecret) == Convert.ToBase64String(sec),
+            "Unattended config keeps the authenticator secret");
+        Assert(UnattendedConfig.FromJson(cfg.ToJson().Replace(b32, "!!!")) == null, "A corrupt authenticator secret fails closed");
     }
 
     /// <summary>Handshake + AuthHello. Returns "accepted", "declined", "error:Code" or a failure tag.</summary>
@@ -1134,6 +1163,41 @@ public static class TestRunner
                 if (auth == "accepted" && whileConnected != null) whileConnected(v, cipher);
             }).GetAwaiter().GetResult();
             return r == "ok" ? (auth ?? "no-auth-result") : r;
+        }
+    }
+
+    /// <summary>
+    /// Login that answers a TotpRequired with <paramref name="code"/>. Returns "accepted", "declined",
+    /// "accepted-without-totp" (when code != null), "totp-asked-without-code" or a failure tag.
+    /// </summary>
+    private static string RunViewerLoginTotp(string relayUrl, string secret, string partnerId, string credential, string code)
+    {
+        using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+        {
+            string auth = null;
+            bool asked = false;
+            string r = RunViewerHandshakeAsync(v, partnerId, credential, async cipher =>
+            {
+                await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, Encoding.UTF8.GetBytes("TestViewer"))).ConfigureAwait(false);
+                for (int i = 0; i < 50 && auth == null; i++)
+                {
+                    byte[] reply = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                    if (reply == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (!cipher.TryDecryptPacket(reply, out type, out payload)) continue;
+                    if (type == RemotePacketType.TotpRequired)
+                    {
+                        asked = true;
+                        if (code == null) { auth = "totp-asked-without-code"; break; }
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.TotpCode, Encoding.ASCII.GetBytes(code))).ConfigureAwait(false);
+                    }
+                    else if (type == RemotePacketType.AuthResult)
+                        auth = payload.Length > 0 && payload[0] == 1 ? "accepted" : "declined";
+                }
+            }).GetAwaiter().GetResult();
+            if (r != "ok") return r;
+            if (auth == "accepted" && code != null && !asked) return "accepted-without-totp";
+            return auth ?? "no-auth-result";
         }
     }
 
@@ -1302,6 +1366,28 @@ public static class TestRunner
             askPrivacy("Garden#2026");
             Assert(privacyAsked == true, "An unattended session's privacy request reaches the OneLink window");
             host.PrivacyModeRequested -= onPrivacy;
+
+            // Optional authenticator code (TOTP) after the unattended password
+            byte[] totp = Totp.NewSecret();
+            host.UnattendedTotpSecret = totp;
+            long nowStep = Totp.StepFor(DateTime.UtcNow);
+            string good = Totp.Code(totp, nowStep);
+            string bad = "000000";
+            while (bad == good || bad == Totp.Code(totp, nowStep - 1) || bad == Totp.Code(totp, nowStep + 1) || bad == Totp.Code(totp, nowStep + 2))
+                bad = ((int.Parse(bad) + 137) % 1000000).ToString("D6");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", bad);
+            Assert(r == "declined", "A wrong authenticator code is rejected (" + r + ")");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", good);
+            Assert(r == "accepted", "Password + right authenticator code gets in (" + r + ")");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", good);
+            Assert(r == "declined", "An authenticator code can't be used twice (" + r + ")");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", Totp.Code(totp, Totp.StepFor(DateTime.UtcNow) + 1));
+            Assert(r == "accepted", "The next code still works (" + r + ")");
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "accepted", "PIN sessions are not asked for an authenticator code (" + r + ")");
+            host.UnattendedTotpSecret = null;
+
             host.ClearSessionPin();
             Assert(host.IsRunning, "Unattended host keeps running");
         }

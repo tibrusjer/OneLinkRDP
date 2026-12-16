@@ -54,6 +54,24 @@ OneLink Remote Access Helper (service, SYSTEM)
 - **No SYSTEM file access.** File transfer runs as the signed-in user. At the sign-in screen nobody is signed
   in, so file transfer is refused until someone signs in.
 
+## Authenticator code (optional second factor)
+
+In the setup dialog, tick **Also ask for a code from an authenticator app (recommended)**. The next page shows a key (and a
+**Copy as otpauth:// link** button) to add to Google Authenticator, Microsoft Authenticator,
+1Password or any other RFC 6238 app, and asks for one code to prove it was added. From then on the viewer
+asks for the 6-digit code after the password is accepted.
+
+- The code is checked on the host after SPAKE2 and the password: packets `TotpRequired` (34, host to viewer)
+  and `TotpCode` (35, viewer to host, ASCII digits), both encrypted. HMAC-SHA1, 6 digits, 30 s steps, one
+  step of clock drift either way (`src/Totp.cs`).
+- A code can't be used twice: the host remembers the last accepted step and only accepts later ones.
+- A wrong code counts as a failed attempt in the same limiter as a wrong password, and the limiter is only
+  reset once the code is right, so the code can't be guessed by repeating the (known) password.
+- PIN sessions are never asked for a code.
+- The secret is stored base32 in `unattended.json` next to the scalar, under the same SYSTEM/Administrators
+  ACL. Changing the password keeps the authenticator that is already set up unless the box is unticked.
+  A corrupt secret makes the whole config invalid (fail closed).
+
 ## Not covered yet
 
 - **Clipboard and the session bar** need the OneLink window: with OneLink closed, an unattended session has
@@ -62,7 +80,6 @@ OneLink Remote Access Helper (service, SYSTEM)
 - **Fallback relay.** The unattended host uses the relay that was set when it was turned on. After changing
   the relay under Settings, click **Change password** to move it.
 - **Proxies.** The agent runs as SYSTEM and doesn't see the user's proxy settings.
-- **Two-factor codes** (TOTP) are planned.
 
 ## Restart and reconnect
 

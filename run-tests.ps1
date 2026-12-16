@@ -37,6 +37,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "UnattendedAccess.cs") `
     (Join-Path $srcDir "ConnectionLog.cs") `
+    (Join-Path $srcDir "Totp.cs") `
     (Join-Path $srcDir "RemoteTransfer.cs") `
     (Join-Path $PSScriptRoot "tests\RunTests.cs")
 

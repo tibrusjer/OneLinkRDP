@@ -737,6 +737,18 @@ namespace SecureRdpManager
                         {
                             throw new IOException("Partner PC stopped the remote control session.");
                         }
+                        else if (type == RemotePacketType.TotpRequired && !_authenticated)
+                        {
+                            // Unattended access with a second factor: ask for the code from the authenticator app.
+                            string code = await Dispatcher.InvokeAsync(() =>
+                            {
+                                UpdateOverlay("Authenticator code needed", "Enter the 6-digit code from your authenticator app.");
+                                return PromptForTotpCode();
+                            });
+                            if (code == null) throw new IOException("Connection cancelled.");
+                            await Dispatcher.InvokeAsync(() => UpdateOverlay("Checking code...", "Verifying the authenticator code with the partner PC."));
+                            await SendEncryptedAsync(RemotePacketType.TotpCode, Encoding.ASCII.GetBytes(code), token).ConfigureAwait(false);
+                        }
                         else if (!_authenticated)
                         {
                             // Clipboard and files are only accepted once the host has approved the session.
@@ -1138,6 +1150,45 @@ namespace SecureRdpManager
         }
 
         /// <summary>One-line notice from the host in the bottom bar (no dialog, so it never interrupts).</summary>
+        /// <summary>Modal prompt for a 6-digit authenticator code. Returns null when cancelled.</summary>
+        private string PromptForTotpCode()
+        {
+            var w = new Window
+            {
+                Title = "Authenticator code",
+                Width = 360,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var stack = new StackPanel { Margin = new Thickness(20) };
+            var box = UiTheme.CreateTextBox();
+            box.MaxLength = 7;
+            stack.Children.Add(UiTheme.WrapField("Code from the authenticator app for " + _partnerId + ":", box));
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = UiTheme.CreateSecondaryButton("Cancel");
+            cancel.Padding = new Thickness(12, 6, 12, 6);
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            cancel.IsCancel = true;
+            var ok = UiTheme.CreatePrimaryButton("Connect");
+            ok.Padding = new Thickness(12, 6, 12, 6);
+            ok.IsDefault = true;
+            ok.IsEnabled = false;
+            box.TextChanged += (s, e) => { ok.IsEnabled = Totp.Normalize(box.Text) != null; };
+            string result = null;
+            ok.Click += (s, e) => { result = Totp.Normalize(box.Text); if (result != null) w.Close(); };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(ok);
+            stack.Children.Add(buttons);
+            w.Content = stack;
+            w.Loaded += (s, e) => box.Focus();
+            w.ShowDialog();
+            return result;
+        }
+
         private void ShowHostNotice(string text)
         {
             _transferText.Text = "Partner PC: " + text;

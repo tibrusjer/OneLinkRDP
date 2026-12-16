@@ -437,6 +437,12 @@ namespace SecureRdpManager
 
         private volatile bool _inputPaused;
 
+        /// <summary>Optional second factor for unattended-password sessions (RFC 6238 secret). Null = off.</summary>
+        public byte[] UnattendedTotpSecret { get; set; }
+        private bool _awaitingTotp;
+        private string _pendingViewerName;
+        private long _lastTotpStep = -1;
+
         public bool InputPaused { get { return _inputPaused; } }
 
         public void SetInputPaused(bool paused)
@@ -729,6 +735,15 @@ namespace SecureRdpManager
 
                 // PIN sessions ask the person at this PC (if they turned that on). Unattended-password sessions
                 // don't: nobody may be there, which is the point of unattended access.
+                if (_awaitingTotp) return; // already asked for the code
+                if (_sessionKind == CredentialKind.UnattendedPassword && UnattendedTotpSecret != null)
+                {
+                    _awaitingTotp = true;
+                    _pendingViewerName = viewerName;
+                    await SendEncryptedAsync(RemotePacketType.TotpRequired, new byte[0], token).ConfigureAwait(false);
+                    return;
+                }
+
                 bool approved = true;
                 PinCredential pinCred = _sessionPin;
                 if (_sessionKind == CredentialKind.SessionPin)
@@ -749,13 +764,30 @@ namespace SecureRdpManager
                     return;
                 }
 
-                _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
-                _viewerAuthenticated = true;
-                byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
-                await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
-                RaiseStatus("Remote control active (" + viewerName + (_sessionKind == CredentialKind.UnattendedPassword ? ", unattended" : "") + ")");
-                RaiseViewerConnected(viewerName);
-                StartStreaming(token);
+                await CompleteLoginAsync(viewerName, token).ConfigureAwait(false);
+                return;
+            }
+
+            if (type == RemotePacketType.TotpCode && _awaitingTotp && !_viewerAuthenticated)
+            {
+                _awaitingTotp = false;
+                string code = payload.Length <= 16 ? Encoding.ASCII.GetString(payload) : "";
+                byte[] secret = UnattendedTotpSecret;
+                long step = secret == null ? -1 : Totp.Verify(secret, code, DateTime.UtcNow);
+                if (step < 0 || step <= _lastTotpStep) // wrong, or a code that was already used
+                {
+                    TimeSpan lockout = _unattendedLimiter.RecordFailure();
+                    var wrong = WrongCredential;
+                    if (wrong != null) { try { wrong(CredentialKind.UnattendedPassword); } catch { } }
+                    RaiseStatus("Blocked connection attempt (wrong authenticator code)" +
+                        (lockout > TimeSpan.Zero ? ". New attempts locked for " + (int)Math.Ceiling(lockout.TotalSeconds) + " s." : "."));
+                    await SendEncryptedAsync(RemotePacketType.AuthResult, BuildAuthResultPayload(false, "Wrong authenticator code."), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"auth_failed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+                _lastTotpStep = step;
+                _unattendedLimiter.RecordSuccess();
+                await CompleteLoginAsync(_pendingViewerName ?? "Remote Viewer", token).ConfigureAwait(false);
                 return;
             }
 
@@ -966,7 +998,9 @@ namespace SecureRdpManager
                     return;
                 }
 
-                limiter.RecordSuccess();
+                // With an authenticator code still to come, the password alone doesn't clear earlier failures,
+                // or someone who knows the password could guess codes forever.
+                if (!(unattended && UnattendedTotpSecret != null)) limiter.RecordSuccess();
                 _sessionKind = hs.Kind;
                 _sessionPin = unattended ? null : _handshakePin;
                 _handshakePin = null;
@@ -991,8 +1025,21 @@ namespace SecureRdpManager
             await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
         }
 
+        private async Task CompleteLoginAsync(string viewerName, CancellationToken token)
+        {
+            _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
+            _viewerAuthenticated = true;
+            byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
+            await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
+            RaiseStatus("Remote control active (" + viewerName + (_sessionKind == CredentialKind.UnattendedPassword ? ", unattended" : "") + ")");
+            RaiseViewerConnected(viewerName);
+            StartStreaming(token);
+        }
+
         private void ResetViewerSession()
         {
+            _awaitingTotp = false;
+            _pendingViewerName = null;
             _handshake = null;
             _handshakePin = null;
             _sessionPin = null;
