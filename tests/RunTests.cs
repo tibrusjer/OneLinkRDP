@@ -321,8 +321,166 @@ public static class TestRunner
         Assert(PacketCodec.TryDecodeKeyEvent(kBytes, out kUp, out kVk) && kUp && kVk == 0x41,
             "KeyEvent codec round-trips key-up and VK code");
 
+        // 17. Shared clipboard + file transfer over the E2E channel
+        RunTransferTests();
+
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunTransferTests()
+    {
+        string clip;
+        string unicode = "Hei p\u00E5 deg \u00C6\u00D8\u00C5 \U0001F600";
+        Assert(TransferCodec.TryDecodeClipboardText(TransferCodec.EncodeClipboardText(unicode), out clip) && clip == unicode,
+            "ClipboardText codec round-trips Unicode text");
+        Assert(!TransferCodec.TryDecodeClipboardText(new byte[TransferCodec.MaxClipboardBytes + 1], out clip),
+            "ClipboardText over 1 MB rejected");
+        Assert(!TransferCodec.TryDecodeClipboardText(new byte[] { 0xC3, 0x28 }, out clip),
+            "ClipboardText with invalid UTF-8 rejected");
+
+        uint oid; long osize; string oname;
+        Assert(TransferCodec.TryDecodeFileOffer(TransferCodec.EncodeFileOffer(0xDEADBEEF, 5000000000L, "r\u00E6port.pdf"), out oid, out osize, out oname) &&
+               oid == 0xDEADBEEF && osize == 5000000000L && oname == "r\u00E6port.pdf",
+            "FileOffer codec round-trips id, 64-bit size and Unicode name");
+
+        Assert(FileTransferManager.SanitizeFileName("..\\..\\Windows\\System32\\evil.dll") == "evil.dll", "Sanitize strips backslash path traversal");
+        Assert(FileTransferManager.SanitizeFileName("../../etc/passwd") == "passwd", "Sanitize strips slash path traversal");
+        Assert(FileTransferManager.SanitizeFileName("C:evil.txt") == "C_evil.txt", "Sanitize blocks drive-relative names");
+        Assert(FileTransferManager.SanitizeFileName("file.txt:Zone.Identifier") == "file.txt_Zone.Identifier", "Sanitize blocks alternate data streams");
+        Assert(FileTransferManager.SanitizeFileName("CON.txt") == "_CON.txt" && FileTransferManager.SanitizeFileName("lpt1") == "_lpt1", "Sanitize prefixes reserved device names");
+        Assert(FileTransferManager.SanitizeFileName("..") == "received-file" && FileTransferManager.SanitizeFileName("") == "received-file", "Sanitize replaces empty names");
+        Assert(FileTransferManager.SanitizeFileName("notes. . ") == "notes" && FileTransferManager.SanitizeFileName(".hidden") == "hidden", "Sanitize trims dots and spaces");
+        Assert(FileTransferManager.SanitizeFileName("a\u0001b?.txt") == "a_b_.txt", "Sanitize replaces control and wildcard characters");
+
+        string root = Path.Combine(Path.GetTempPath(), "onelink-xfer-" + Guid.NewGuid().ToString("N"));
+        string srcDir = Path.Combine(root, "src");
+        string recvDir = Path.Combine(root, "recv");
+        Directory.CreateDirectory(srcDir);
+        try
+        {
+            // Two managers wired back to back through the real E2E cipher, like Viewer <-> Host.
+            E2ESessionCipher viewerSide, hostSide;
+            if (!RunHandshake("482 915 307", "739412", "482 915 307", "739412", out hostSide, out viewerSide))
+                throw new InvalidOperationException("Handshake failed in transfer test setup.");
+            FileTransferManager sender = null, receiver = null;
+            var pipeLock = new object();
+            Func<FileTransferManager> getReceiver = () => receiver;
+            Func<FileTransferManager> getSender = () => sender;
+            sender = new FileTransferManager(Path.Combine(root, "unused"), (t, p, ct) => Deliver(viewerSide, hostSide, t, p, getReceiver(), pipeLock));
+            receiver = new FileTransferManager(recvDir, (t, p, ct) => Deliver(hostSide, viewerSide, t, p, getSender(), pipeLock));
+            var results = new List<FileTransferProgress>();
+            receiver.Progress += pr => { lock (results) results.Add(pr); };
+
+            byte[] data = new byte[300 * 1024 + 123];
+            new Random(42).NextBytes(data);
+            string srcFile = Path.Combine(srcDir, "Budsjett \u00C6\u00D8\u00C5.bin");
+            File.WriteAllBytes(srcFile, data);
+
+            sender.SendFileAsync(srcFile, CancellationToken.None).GetAwaiter().GetResult();
+            FileTransferProgress done = null;
+            lock (results) foreach (var r in results) if (r.Completed) done = r;
+            Assert(done != null && done.SavedPath != null && File.Exists(done.SavedPath) &&
+                   Path.GetFileName(done.SavedPath) == "Budsjett \u00C6\u00D8\u00C5.bin" &&
+                   BytesEqual(File.ReadAllBytes(done.SavedPath), data),
+                "300 KB file transferred through E2E cipher byte-for-byte with Unicode name");
+            Assert(Directory.GetFiles(recvDir, "*.onelink-part").Length == 0, "No .part files left after a completed transfer");
+
+            sender.SendFileAsync(srcFile, CancellationToken.None).GetAwaiter().GetResult();
+            Assert(File.Exists(Path.Combine(recvDir, "Budsjett \u00C6\u00D8\u00C5 (1).bin")),
+                "Second copy saved as 'name (1).ext' instead of overwriting");
+
+            // Tampered transfer: correct chunks but wrong checksum -> discarded, no file kept.
+            int before = Directory.GetFiles(recvDir).Length;
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(77, 4, "bad.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(77, 0, new byte[] { 1, 2, 3, 4 }, 0, 4));
+            receiver.HandlePacket(RemotePacketType.FileComplete, TransferCodec.EncodeFileComplete(77, new byte[32]));
+            Assert(Directory.GetFiles(recvDir).Length == before && receiver.ActiveIncomingCount == 0,
+                "File with wrong SHA-256 is discarded and its .part file deleted");
+
+            // Out-of-order / oversized chunk aborts the transfer.
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(78, 4, "short.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(78, 0, new byte[8], 0, 8));
+            Assert(receiver.ActiveIncomingCount == 0 && Directory.GetFiles(recvDir).Length == before,
+                "Chunk larger than the offered size aborts the transfer");
+
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(79, TransferCodec.MaxFileSize + 1, "huge.iso"));
+            Assert(receiver.ActiveIncomingCount == 0, "Offer above 4 GB rejected");
+
+            // Sender abort deletes the partial file on the receiver.
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(80, 10, "partial.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(80, 0, new byte[5], 0, 5));
+            receiver.HandlePacket(RemotePacketType.FileCancel, TransferCodec.EncodeFileCancel(80, TransferCodec.CancelBySender, "stop"));
+            Assert(receiver.ActiveIncomingCount == 0 && Directory.GetFiles(recvDir).Length == before,
+                "Sender cancel removes the partial file");
+
+            // Session end cleans up in-progress transfers.
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(81, 10, "inflight.txt"));
+            receiver.CancelAll("Session ended.");
+            Assert(receiver.ActiveIncomingCount == 0 && Directory.GetFiles(recvDir).Length == before,
+                "CancelAll on session end removes in-progress files");
+
+            // Path traversal in an offered name stays inside the receive folder.
+            byte[] one = new byte[] { 42 };
+            byte[] oneHash;
+            using (var sha = System.Security.Cryptography.SHA256.Create()) oneHash = sha.ComputeHash(one);
+            receiver.HandlePacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(82, 1, "..\\..\\escape.txt"));
+            receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(82, 0, one, 0, 1));
+            receiver.HandlePacket(RemotePacketType.FileComplete, TransferCodec.EncodeFileComplete(82, oneHash));
+            Assert(File.Exists(Path.Combine(recvDir, "escape.txt")) && !File.Exists(Path.Combine(root, "escape.txt")),
+                "Path traversal in offered file name is saved inside the receive folder");
+
+            // Packets for unknown transfer ids are ignored without throwing.
+            Assert(receiver.HandlePacket(RemotePacketType.FileChunk, TransferCodec.EncodeFileChunk(999, 0, one, 0, 1)) &&
+                   !receiver.HandlePacket(RemotePacketType.ClipboardText, new byte[0]),
+                "Unknown transfer ids ignored; non-transfer packets passed through");
+
+            // Receiver rejection stops the sender.
+            var rejectingSender = new FileTransferManager(Path.Combine(root, "unused"), (t, p, ct) => Task.Delay(Timeout.Infinite, ct));
+            FileTransferProgress rejected = null;
+            rejectingSender.Progress += pr => { if (pr.Failed) rejected = pr; };
+            byte[] big = new byte[2 * 1024 * 1024];
+            string bigFile = Path.Combine(srcDir, "big.bin");
+            File.WriteAllBytes(bigFile, big);
+            var cts = new CancellationTokenSource();
+            cts.CancelAfter(50);
+            rejectingSender.SendFileAsync(bigFile, cts.Token).GetAwaiter().GetResult();
+            Assert(rejected != null && rejectingSender.ActiveOutgoingCount == 0, "Cancelled outgoing transfer reports failure and cleans up");
+
+            Assert(FileTransferManager.Describe(new FileTransferProgress { Incoming = true, FileName = "a.txt", TotalBytes = 2048, TransferredBytes = 1024 }).Contains("50%"),
+                "Progress text shows percentage");
+            viewerSide.Dispose();
+            hostSide.Dispose();
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    private static Task Deliver(E2ESessionCipher from, E2ESessionCipher to, RemotePacketType type, byte[] payload, FileTransferManager target, object pipeLock)
+    {
+        byte[] wire;
+        RemotePacketType t; byte[] p;
+        bool ok;
+        // Encrypt + decrypt under one lock so sequence numbers stay in order, as the real send lock guarantees.
+        lock (pipeLock)
+        {
+            wire = from.EncryptPacket(type, payload);
+            ok = to.TryDecryptPacket(wire, out t, out p);
+        }
+        if (ok)
+        {
+            lock (pipeLock) target.HandlePacket(t, p);
+        }
+        return Task.FromResult(0);
+    }
+
+    private static bool BytesEqual(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
     }
 
     // 15. SPAKE2 PIN-authenticated key exchange, replay-protected session cipher, and wrong-PIN throttling

@@ -139,4 +139,93 @@ namespace SecureRdpManager
             }
         }
     }
+    /// <summary>
+    /// Raises TextCopied when the local user copies text (WM_CLIPBOARDUPDATE via
+    /// AddClipboardFormatListener on the given window). Text that we put on the clipboard ourselves
+    /// with SetFromRemote is not echoed back, so the two PCs never ping-pong the same text.
+    /// </summary>
+    public sealed class ClipboardWatcher : IDisposable
+    {
+        private const int WM_CLIPBOARDUPDATE = 0x031D;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+        private readonly Window _window;
+        private HwndSource _source;
+        private IntPtr _hwnd;
+        private string _lastRemoteText;
+        private string _lastSentText;
+
+        public event Action<string> TextCopied;
+
+        /// <summary>When false, local copies are ignored and SetFromRemote does nothing.</summary>
+        public bool Enabled { get; set; }
+
+        public ClipboardWatcher(Window window)
+        {
+            _window = window;
+            Enabled = true;
+            if (new WindowInteropHelper(window).Handle != IntPtr.Zero)
+                Attach();
+            else
+                window.SourceInitialized += (s, e) => Attach();
+        }
+
+        private void Attach()
+        {
+            _hwnd = new WindowInteropHelper(_window).Handle;
+            _source = HwndSource.FromHwnd(_hwnd);
+            if (_source == null) return;
+            _source.AddHook(WndProc);
+            AddClipboardFormatListener(_hwnd);
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_CLIPBOARDUPDATE && Enabled)
+            {
+                // Read after the current message so the owner has finished writing the clipboard.
+                _window.Dispatcher.BeginInvoke(new Action(ReadAndRaise));
+            }
+            return IntPtr.Zero;
+        }
+
+        private void ReadAndRaise()
+        {
+            if (!Enabled) return;
+            string text;
+            if (!SafeClipboard.TryGetText(out text) || string.IsNullOrEmpty(text)) return;
+            if (text == _lastRemoteText || text == _lastSentText) return;
+            _lastSentText = text;
+            var h = TextCopied;
+            if (h != null) h(text);
+        }
+
+        /// <summary>Puts text that came from the other PC on the local clipboard. Call on the UI thread.</summary>
+        public bool SetFromRemote(string text)
+        {
+            if (!Enabled || text == null) return false;
+            _lastRemoteText = text;
+            _lastSentText = text;
+            return SafeClipboard.TrySetText(text, _window);
+        }
+
+        public void Dispose()
+        {
+            if (_hwnd != IntPtr.Zero)
+            {
+                try { RemoveClipboardFormatListener(_hwnd); } catch { }
+            }
+            if (_source != null)
+            {
+                try { _source.RemoveHook(WndProc); } catch { }
+                _source = null;
+            }
+            _hwnd = IntPtr.Zero;
+        }
+    }
 }

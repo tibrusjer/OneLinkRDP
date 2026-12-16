@@ -21,6 +21,7 @@ namespace SecureRdpManager
         // TeamViewer-style Host Engine & Session Bar
         private ScreenHostEngine _screenHost;
         private HostSessionBar _sessionBar;
+        private ClipboardWatcher _hostClipboard;
         private CancellationTokenSource _hostAutoRetryCts;
         private string _myPartnerId;
         private string _mySessionPin;
@@ -156,8 +157,18 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             BindProfileList(0);
             UpdateHostPills(false, "Connecting...");
 
+            // Shared clipboard (host side): text copied on this PC goes to the connected viewer.
+            _hostClipboard = new ClipboardWatcher(this);
+            _hostClipboard.TextCopied += text =>
+            {
+                var host = _screenHost;
+                if (host != null && host.IsViewerConnected)
+                    host.SendClipboardText(text);
+            };
+
             Closed += (s, e) =>
             {
+                if (_hostClipboard != null) _hostClipboard.Dispose();
                 if (_passwordBox != null) _passwordBox.Clear();
                 StopHostAutoLoop();
                 CloseSessionBar();
@@ -735,6 +746,25 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 var op = Dispatcher.BeginInvoke(new Action(CloseSessionBar));
                 if (op == null) return;
             };
+            active.ClipboardTextReceived += text =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_hostClipboard != null) _hostClipboard.SetFromRemote(text);
+                }));
+                if (op == null) return;
+            };
+            active.TransferProgress += p =>
+            {
+                string line = FileTransferManager.Describe(p);
+                bool important = p.Completed || p.Failed;
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_sessionBar != null) _sessionBar.SetTransferStatus(line);
+                    if (important) SetStatus(line);
+                }));
+                if (op == null) return;
+            };
 
             _screenHost = active;
             string hostDomain = "";
@@ -757,7 +787,46 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     await _screenHost.DisconnectViewerAsync();
                 CloseSessionBar();
             };
+            _sessionBar.SendFileRequested += SendFilesToViewer;
+            _sessionBar.OpenReceivedFolderRequested += () =>
+            {
+                if (_screenHost != null) OpenFolder(_screenHost.ReceiveFolder);
+            };
             _sessionBar.Show();
+        }
+
+        private async void SendFilesToViewer()
+        {
+            var host = _screenHost;
+            if (host == null || !host.IsViewerConnected) return;
+
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Send files to the remote viewer",
+                Multiselect = true,
+                CheckFileExists = true
+            };
+            if (dlg.ShowDialog(_sessionBar) != true) return;
+
+            foreach (string path in dlg.FileNames)
+            {
+                try { await host.SendFileAsync(path); }
+                catch (Exception ex)
+                {
+                    SetStatus("Could not send file: " + ex.Message);
+                    break;
+                }
+            }
+        }
+
+        internal static void OpenFolder(string folder)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(folder);
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + folder + "\"") { UseShellExecute = true });
+            }
+            catch { }
         }
 
         private void CloseSessionBar()

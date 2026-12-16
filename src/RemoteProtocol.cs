@@ -15,7 +15,12 @@ namespace SecureRdpManager
         MouseEvent = 4,     // Viewer -> Host: byte action, ushort normX (0..65535), ushort normY, int32 wheelDelta
         KeyEvent = 5,       // Viewer -> Host: byte isUp (0=down,1=up), ushort vkCode
         ControlCommand = 6, // Viewer -> Host: byte cmd (1=RequestFrame, 2=QualitySmooth, 3=QualityBalanced, 4=QualityHD, 5=WinKey)
-        Disconnect = 7      // Either side: clean session end
+        Disconnect = 7,     // Either side: clean session end
+        ClipboardText = 8,  // Either side: UTF-8 text copied on that PC (shared clipboard)
+        FileOffer = 9,      // Either side: uint32 id, int64 size, UTF-8 file name (see TransferCodec)
+        FileChunk = 10,     // Either side: uint32 id, int64 offset, data (<= 64 KB)
+        FileComplete = 11,  // Either side: uint32 id, 32-byte SHA-256 of the whole file
+        FileCancel = 12     // Either side: uint32 id, byte direction, UTF-8 reason
     }
 
     public enum RemoteMouseAction : byte

@@ -315,10 +315,15 @@ namespace SecureRdpManager
         private volatile bool _viewerAuthenticated;
         private volatile StreamQuality _quality = StreamQuality.Balanced;
         private CancellationTokenSource _streamCts;
+        private readonly FileTransferManager _transfers;
 
         public event Action<string> StatusChanged;
         public event Action<string> ViewerConnected;
         public event Action ViewerDisconnected;
+        /// <summary>Text the viewer copied on their PC. Raised on a background thread.</summary>
+        public event Action<string> ClipboardTextReceived;
+        /// <summary>File transfer progress in either direction. Raised on a background thread.</summary>
+        public event Action<FileTransferProgress> TransferProgress;
 
         public bool IsRunning { get; private set; }
         public string ActiveRelayUrl { get { return _relayWsUrl; } }
@@ -335,6 +340,33 @@ namespace SecureRdpManager
             _pinScalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin);
             _pinLimiter = new PinAttemptLimiter();
             _consentCallback = consentCallback;
+            _transfers = new FileTransferManager(FileTransferManager.DefaultReceiveFolder(), SendEncryptedAsync);
+            _transfers.Progress += p => { var h = TransferProgress; if (h != null) h(p); };
+        }
+
+        public bool IsViewerConnected { get { return _viewerAuthenticated; } }
+        public string ReceiveFolder { get { return _transfers.ReceiveFolder; } }
+
+        /// <summary>Sends text copied on this PC to the connected viewer's clipboard.</summary>
+        public void SendClipboardText(string text)
+        {
+            if (!_viewerAuthenticated || string.IsNullOrEmpty(text) || _cts == null) return;
+            byte[] payload = TransferCodec.EncodeClipboardText(text);
+            if (payload.Length > TransferCodec.MaxClipboardBytes) return;
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.ClipboardText, payload, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        /// <summary>Sends a file from this PC to the connected viewer.</summary>
+        public Task SendFileAsync(string path)
+        {
+            if (!_viewerAuthenticated || _cts == null)
+                throw new InvalidOperationException("No viewer is connected.");
+            return _transfers.SendFileAsync(path, _cts.Token);
         }
 
         public async Task StartAsync()
@@ -374,6 +406,7 @@ namespace SecureRdpManager
         public async Task DisconnectViewerAsync()
         {
             StopStreaming();
+            _transfers.CancelAll("Session ended.");
             if (_viewerAuthenticated)
             {
                 _viewerAuthenticated = false;
@@ -408,6 +441,7 @@ namespace SecureRdpManager
                             if (txt.Contains("peer_joined"))
                             {
                                 StopStreaming();
+                                _transfers.CancelAll("A new viewer connected.");
                                 _viewerAuthenticated = false;
                                 ResetViewerSession();
                                 RaiseStatus("Viewer connecting — verifying PIN...");
@@ -415,6 +449,7 @@ namespace SecureRdpManager
                             else if (txt.Contains("peer_left"))
                             {
                                 StopStreaming();
+                                _transfers.CancelAll("Viewer disconnected.");
                                 bool wasAuth = _viewerAuthenticated;
                                 _viewerAuthenticated = false;
                                 ResetViewerSession();
@@ -433,6 +468,7 @@ namespace SecureRdpManager
             finally
             {
                 StopStreaming();
+                _transfers.CancelAll("Connection to relay lost.");
                 if (_viewerAuthenticated)
                 {
                     _viewerAuthenticated = false;
@@ -461,6 +497,7 @@ namespace SecureRdpManager
                 bool wasAuth = _viewerAuthenticated;
                 _viewerAuthenticated = false;
                 ResetViewerSession();
+                _transfers.CancelAll("Session ended (tampered or replayed packet).");
                 if (wasAuth) RaiseViewerDisconnected();
                 RaiseStatus("Blocked a tampered or replayed packet — session ended.");
                 await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
@@ -501,8 +538,20 @@ namespace SecureRdpManager
             if (!_viewerAuthenticated)
                 return;
 
+            if (_transfers.HandlePacket(type, payload))
+                return;
+
             switch (type)
             {
+                case RemotePacketType.ClipboardText:
+                    string clipText;
+                    if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
+                    {
+                        var ch = ClipboardTextReceived;
+                        if (ch != null) ch(clipText);
+                    }
+                    break;
+
                 case RemotePacketType.MouseEvent:
                     RemoteMouseAction act;
                     ushort nx, ny;
@@ -535,6 +584,7 @@ namespace SecureRdpManager
 
                 case RemotePacketType.Disconnect:
                     StopStreaming();
+                    _transfers.CancelAll("Viewer ended the session.");
                     _viewerAuthenticated = false;
                     ResetViewerSession();
                     RaiseViewerDisconnected();
@@ -767,6 +817,7 @@ namespace SecureRdpManager
             IsRunning = false;
             _viewerAuthenticated = false;
             StopStreaming();
+            if (_transfers != null) _transfers.CancelAll("Sharing stopped.");
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
         }
@@ -774,6 +825,7 @@ namespace SecureRdpManager
         public void Dispose()
         {
             Stop();
+            _transfers.Dispose();
             ResetViewerSession();
             _sendLock.Dispose();
         }
