@@ -86,6 +86,13 @@ namespace SecureRdpManager
         private bool _gameModeRequested;
         private Button _gameModeBtn;
         private Button _lockMouseBtn;
+        private Button _soundBtn;
+        private bool _soundWanted = true;
+        private bool _soundRequested;
+        private AacDecoder _aacDecoder;
+        private int _aacRate;
+        private WaveOutPlayer _player;
+        private bool _soundFailed;
         private Border _hintBanner;
         private TextBlock _hintText;
         private DispatcherTimer _hintTimer;
@@ -222,6 +229,23 @@ namespace SecureRdpManager
             _lockMouseBtn.Visibility = Visibility.Collapsed;
             _lockMouseBtn.Click += (s, e) => SetMouseLock(!_mouseLocked);
             rightBtns.Children.Add(_lockMouseBtn);
+
+            // Shown once the partner PC can send its sound
+            _soundBtn = UiTheme.CreateSecondaryButton("Sound: On");
+            _soundBtn.Padding = new Thickness(10, 5, 10, 5);
+            _soundBtn.FontSize = 12;
+            _soundBtn.Margin = new Thickness(0, 0, 6, 0);
+            _soundBtn.ToolTip = "Play the partner PC's sound on this PC";
+            _soundBtn.Visibility = Visibility.Collapsed;
+            _soundBtn.Click += (s, e) =>
+            {
+                _soundWanted = !_soundWanted;
+                _soundBtn.Content = _soundWanted ? "Sound: On" : "Sound: Off";
+                _soundRequested = _soundWanted;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand,
+                    new byte[] { _soundWanted ? RemoteControlCommand.EnableAudio : RemoteControlCommand.DisableAudio });
+            };
+            rightBtns.Children.Add(_soundBtn);
 
             _clipboardBtn = UiTheme.CreateSecondaryButton("Clipboard: On");
             _clipboardBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -447,11 +471,16 @@ namespace SecureRdpManager
             {
                 _authenticated = false;
                 _transfers.CancelAll("Session ended.");
+                // Decoders are only used by the receive loop, which has ended here
+                if (_player != null) { _player.Dispose(); _player = null; }
+                if (_aacDecoder != null) { _aacDecoder.Dispose(); _aacDecoder = null; }
+                if (_decoder != null) { _decoder.Dispose(); _decoder = null; }
                 var endOp = Dispatcher.BeginInvoke(new Action(() =>
                 {
                     SetMouseLock(false);
                     _gameModeBtn.Visibility = Visibility.Collapsed;
                     _lockMouseBtn.Visibility = Visibility.Collapsed;
+                    _soundBtn.Visibility = Visibility.Collapsed;
                 }));
                 if (endOp == null) { }
             }
@@ -679,6 +708,10 @@ namespace SecureRdpManager
                         {
                             // Echo straight away (not through the input queue) so the host measures the network, not us
                             await SendEncryptedAsync(RemotePacketType.Ping, payload, token).ConfigureAwait(false);
+                        }
+                        else if (type == RemotePacketType.AudioFrame)
+                        {
+                            HandleAudioFrame(payload);
                         }
                         else if (type == RemotePacketType.VideoFrame)
                         {
@@ -1121,6 +1154,43 @@ namespace SecureRdpManager
             if (!active && !_gameModeRequested) _gameModeBtn.Content = "Game mode: Off";
             if (active) _gameModeRequested = true;
             _lockMouseBtn.Visibility = (caps & HostCapability.RelativeMouse) != 0 ? Visibility.Visible : Visibility.Collapsed;
+            bool canSound = (caps & HostCapability.Audio) != 0 && !_soundFailed;
+            _soundBtn.Visibility = canSound ? Visibility.Visible : Visibility.Collapsed;
+            if (canSound && _soundWanted && !_soundRequested)
+            {
+                _soundRequested = true;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableAudio });
+            }
+        }
+
+        /// <summary>Receive thread: decode one AAC frame and queue it on the speakers.</summary>
+        private void HandleAudioFrame(byte[] payload)
+        {
+            int rate, off, len;
+            if (_soundFailed || !_soundWanted || !PacketCodec.TryDecodeAudioFrame(payload, out rate, out off, out len)) return;
+            try
+            {
+                if (_aacDecoder == null || _aacRate != rate)
+                {
+                    if (_aacDecoder != null) { _aacDecoder.Dispose(); _aacDecoder = null; }
+                    if (_player != null) { _player.Dispose(); _player = null; }
+                    string err;
+                    _aacDecoder = AacDecoder.TryCreate(rate, out err);
+                    if (_aacDecoder == null) throw new InvalidOperationException(err);
+                    _player = new WaveOutPlayer(rate);
+                    _aacRate = rate;
+                }
+                byte[] pcm = _aacDecoder.Decode(payload, off, len);
+                _player.Play(pcm);
+            }
+            catch (Exception ex)
+            {
+                _soundFailed = true;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.DisableAudio });
+                string msg = "Sound can't play on this PC: " + ex.Message;
+                var op = Dispatcher.BeginInvoke(new Action(() => { ApplyHostCapabilities(); ShowHint(msg, 6); }));
+                if (op == null) return;
+            }
         }
 
         private void ToggleGameMode()

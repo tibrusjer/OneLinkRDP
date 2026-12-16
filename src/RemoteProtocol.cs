@@ -26,7 +26,8 @@ namespace SecureRdpManager
         MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
         HostCapabilities = 15, // Host -> Viewer: uint32 HostCapability flags (sent after EnableRegionUpdates and on change)
         VideoFrame = 16,    // Host -> Viewer: H.264 game-mode frame (see VideoFrameHeader / PacketCodec.EncodeVideoFrame)
-        Ping = 17           // Host -> Viewer: int64 host timestamp (ms); the viewer echoes it back unchanged (round-trip time)
+        Ping = 17,          // Host -> Viewer: int64 host timestamp (ms); the viewer echoes it back unchanged (round-trip time)
+        AudioFrame = 18     // Host -> Viewer: game sound, one raw AAC-LC frame (see PacketCodec.EncodeAudioFrame)
     }
 
     /// <summary>First byte of a ControlCommand payload.</summary>
@@ -47,6 +48,9 @@ namespace SecureRdpManager
         public const byte EnableVideo = 0x13;
         /// <summary>Game mode off: host goes back to change-only JPEG regions.</summary>
         public const byte DisableVideo = 0x14;
+        /// <summary>Viewer wants the host's sound (only sent when HostCapability.Audio is set).</summary>
+        public const byte EnableAudio = 0x15;
+        public const byte DisableAudio = 0x16;
     }
 
     /// <summary>Flags in a HostCapabilities packet. Viewers only use features the host announced.</summary>
@@ -58,6 +62,8 @@ namespace SecureRdpManager
         public const uint VideoH264 = 2;
         /// <summary>Game-mode video is currently being sent.</summary>
         public const uint VideoActive = 4;
+        /// <summary>Host can capture and send its sound (AAC).</summary>
+        public const uint Audio = 8;
     }
 
     /// <summary>Metadata in front of every H.264 game-mode frame.</summary>
@@ -817,6 +823,30 @@ namespace SecureRdpManager
             if (h264Length > MaxVideoFrameBytes) return false;
             h = hdr;
             return true;
+        }
+
+        public const byte AudioFrameVersion = 1;
+
+        /// <summary>[version][channels][sampleRate i32][raw AAC frame]</summary>
+        public static byte[] EncodeAudioFrame(int sampleRate, byte[] aac)
+        {
+            byte[] buf = new byte[6 + aac.Length];
+            buf[0] = AudioFrameVersion;
+            buf[1] = 2;
+            WriteInt32(buf, 2, sampleRate);
+            Buffer.BlockCopy(aac, 0, buf, 6, aac.Length);
+            return buf;
+        }
+
+        public static bool TryDecodeAudioFrame(byte[] payload, out int sampleRate, out int offset, out int length)
+        {
+            sampleRate = 0; offset = 0; length = 0;
+            if (payload == null || payload.Length < 8 || payload[0] != AudioFrameVersion || payload[1] != 2) return false;
+            sampleRate = ReadInt32(payload, 2);
+            if (sampleRate != 44100 && sampleRate != 48000) return false;
+            offset = 6;
+            length = payload.Length - 6;
+            return length <= 8192;
         }
 
         public static byte[] EncodeKeyEvent(bool isKeyUp, ushort vkCode)

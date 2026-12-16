@@ -462,6 +462,11 @@ namespace SecureRdpManager
         private double _lastRttMs;
         private int _rttSeq;
 
+        // Game sound: a capture thread runs while the viewer wants audio
+        private Thread _audioThread;
+        private CancellationTokenSource _audioCts;
+        private static int _audioAvailable = -1;
+
         /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
         private const int MinUpdateIntervalMs = 33;
         /// <summary>Game mode frame pacing (~60 fps).</summary>
@@ -801,6 +806,14 @@ namespace SecureRdpManager
                             }
                             await SendCapabilitiesAsync(token).ConfigureAwait(false);
                         }
+                        else if (cmd == RemoteControlCommand.EnableAudio && _regionMode)
+                        {
+                            StartAudio(token);
+                        }
+                        else if (cmd == RemoteControlCommand.DisableAudio)
+                        {
+                            StopAudio();
+                        }
                         else if (cmd == RemoteControlCommand.DisableVideo && _videoMode)
                         {
                             _videoMode = false;
@@ -924,6 +937,7 @@ namespace SecureRdpManager
             uint flags = HostCapability.RelativeMouse;
             if (H264Encoder.IsAvailable() && !_videoFailed) flags |= HostCapability.VideoH264;
             if (_videoMode) flags |= HostCapability.VideoActive;
+            if (IsAudioAvailable()) flags |= HostCapability.Audio;
             return flags;
         }
 
@@ -1355,8 +1369,101 @@ namespace SecureRdpManager
             return hash;
         }
 
+        private static bool IsAudioAvailable()
+        {
+            if (_audioAvailable >= 0) return _audioAvailable == 1;
+            bool ok = false;
+            try
+            {
+                string err;
+                AacEncoder e = AacEncoder.TryCreate(48000, 16000, out err);
+                if (e != null) { ok = true; e.Dispose(); }
+            }
+            catch { ok = false; }
+            _audioAvailable = ok ? 1 : 0;
+            return ok;
+        }
+
+        private void StartAudio(CancellationToken sessionToken)
+        {
+            StopAudio();
+            if (!IsAudioAvailable()) return;
+            _audioCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            var token = _audioCts.Token;
+            _audioThread = new Thread(() => AudioStreamLoop(token, sessionToken));
+            _audioThread.IsBackground = true;
+            _audioThread.Name = "OneLink sound capture";
+            _audioThread.Start();
+        }
+
+        private void StopAudio()
+        {
+            if (_audioCts != null) { try { _audioCts.Cancel(); } catch { } }
+            Thread t = _audioThread;
+            _audioThread = null;
+            if (t != null && t != Thread.CurrentThread) { try { t.Join(1000); } catch { } }
+            if (_audioCts != null) { _audioCts.Dispose(); _audioCts = null; }
+        }
+
+        /// <summary>Captures what this PC plays and sends it as AAC (128 kbit/s) every ~10 ms.</summary>
+        private void AudioStreamLoop(CancellationToken token, CancellationToken sessionToken)
+        {
+            LoopbackCapture capture = null;
+            AacEncoder encoder = null;
+            PcmConverter.StereoResampler resampler = null;
+            var pcm = new List<short>(4096);
+            try
+            {
+                while (!token.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    if (capture == null)
+                    {
+                        string err;
+                        capture = LoopbackCapture.TryCreate(out err);
+                        if (capture == null)
+                        {
+                            if (token.WaitHandle.WaitOne(2000)) break; // no output device right now
+                            continue;
+                        }
+                        int rate = capture.SampleRate == 44100 || capture.SampleRate == 48000 ? capture.SampleRate : 48000;
+                        resampler = new PcmConverter.StereoResampler(capture.SampleRate, rate);
+                        if (encoder == null || encoder.SampleRate != rate)
+                        {
+                            if (encoder != null) encoder.Dispose();
+                            encoder = AacEncoder.TryCreate(rate, 16000, out err);
+                            if (encoder == null) { RaiseStatus("Sound unavailable: " + err); break; }
+                        }
+                    }
+
+                    if (token.WaitHandle.WaitOne(10)) break;
+                    pcm.Clear();
+                    if (!capture.Read(pcm))
+                    {
+                        capture.Dispose(); // default device changed or unplugged: reopen
+                        capture = null;
+                        continue;
+                    }
+                    if (pcm.Count == 0) continue;
+                    List<short> resampled = resampler.Process(pcm);
+                    short[] samples = resampled.ToArray();
+                    List<byte[]> frames = encoder.Encode(samples, samples.Length);
+                    for (int i = 0; i < frames.Count; i++)
+                        SendEncryptedAsync(RemotePacketType.AudioFrame, PacketCodec.EncodeAudioFrame(encoder.SampleRate, frames[i]), sessionToken).GetAwaiter().GetResult();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { RaiseStatus("Sound stopped: " + ex.Message); }
+            finally
+            {
+                if (capture != null) capture.Dispose();
+                if (encoder != null) encoder.Dispose();
+            }
+        }
+
         private void StopStreaming()
         {
+            StopAudio();
             if (_streamCts != null)
             {
                 try { _streamCts.Cancel(); } catch { }

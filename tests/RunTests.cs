@@ -745,7 +745,85 @@ public static class TestRunner
         abr2.OnFrameSent(300, 1000);
         Assert(abr2.Bitrate < 8000000, "One very slow send reacts immediately");
 
+        // Game sound
+        int ar, aoff, alen;
+        byte[] afr = PacketCodec.EncodeAudioFrame(48000, new byte[] { 1, 2, 3 });
+        Assert(PacketCodec.TryDecodeAudioFrame(afr, out ar, out aoff, out alen) && ar == 48000 && alen == 3 && afr[aoff] == 1, "Audio frame packet round-trips");
+        Assert(!PacketCodec.TryDecodeAudioFrame(PacketCodec.EncodeAudioFrame(96000, new byte[3]), out ar, out aoff, out alen), "Unsupported audio rates rejected");
+        byte[] asc = PcmConverter.AacLcConfig(48000, 2);
+        Assert(asc[0] == 0x11 && asc[1] == 0x90, "AAC-LC config for 48 kHz stereo is 11 90");
+        var rs = new PcmConverter.StereoResampler(96000, 48000);
+        int outFrames = 0;
+        for (int chunk = 0; chunk < 10; chunk++)
+        {
+            var inp = new List<short>();
+            for (int i = 0; i < 960; i++) { inp.Add((short)(i * 10)); inp.Add((short)(-i * 10)); }
+            outFrames += rs.Process(inp).Count / 2;
+        }
+        Assert(Math.Abs(outFrames - 4800) <= 2, "Resampler turns 96 kHz into 48 kHz without drifting (" + outFrames + " frames)");
+        var floatSrc = new byte[16];
+        Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, floatSrc, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(-1.0f), 0, floatSrc, 4, 4);
+        var st = new List<short>();
+        PcmConverter.ToStereo16(floatSrc, 0, 1, 4, 32, true, st);
+        Assert(st.Count == 2 && st[0] == 16383 && st[1] == -32767, "Float multichannel audio becomes 16-bit stereo");
+
+        RunAacLoopback();
         RunH264Loopback();
+    }
+
+    private static void RunAacLoopback()
+    {
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+        {
+            Console.WriteLine("  [SKIP] AAC loopback (needs Windows Media Foundation)");
+            return;
+        }
+        string err;
+        AacEncoder enc = AacEncoder.TryCreate(48000, 16000, out err);
+        if (enc == null) { Assert(false, "AAC encoder can be created (" + err + ")"); return; }
+        AacDecoder dec = AacDecoder.TryCreate(48000, out err);
+        if (dec == null) { Assert(false, "AAC decoder can be created (" + err + ")"); enc.Dispose(); return; }
+        try
+        {
+            int frames = 0; long pcmBytes = 0, aacBytes = 0; double energy = 0; long n = 0;
+            for (int chunk = 0; chunk < 100; chunk++) // 1 s of 440 Hz in 10 ms chunks
+            {
+                short[] pcm = new short[960];
+                for (int i = 0; i < 480; i++)
+                {
+                    short v = (short)(Math.Sin(2 * Math.PI * 440 * (chunk * 480 + i) / 48000.0) * 12000);
+                    pcm[i * 2] = v; pcm[i * 2 + 1] = v;
+                }
+                foreach (byte[] f in enc.Encode(pcm, pcm.Length))
+                {
+                    frames++;
+                    aacBytes += f.Length;
+                    byte[] outPcm = dec.Decode(f, 0, f.Length);
+                    pcmBytes += outPcm.Length;
+                    for (int i = 0; i + 1 < outPcm.Length; i += 2) { short v = (short)(outPcm[i] | (outPcm[i + 1] << 8)); energy += (double)v * v; n++; }
+                }
+            }
+            double rms = n > 0 ? Math.Sqrt(energy / n) : 0;
+            Console.WriteLine(string.Format("  AAC: {0} frames, {1:0.0} KB/s, decoded {2} ms, RMS {3:0}", frames, aacBytes / 1024.0, pcmBytes / 192, rms));
+            Assert(frames >= 40, "AAC encoder produces about 47 frames per second");
+            Assert(pcmBytes / 192 >= 800, "AAC frames decode back to PCM");
+            Assert(rms > 5000 && rms < 12000, "Decoded sound has the tone's loudness");
+
+            string capErr;
+            LoopbackCapture cap = LoopbackCapture.TryCreate(out capErr);
+            if (cap == null) Console.WriteLine("  [INFO] No sound output device to capture: " + capErr);
+            else
+            {
+                Console.WriteLine("  Loopback device: " + cap.SampleRate + " Hz, " + cap.Channels + " ch, " + cap.BitsPerSample + "-bit" + (cap.IsFloat ? " float" : ""));
+                var got = new List<short>();
+                Thread.Sleep(100);
+                Assert(cap.Read(got), "Sound loopback capture reads from the default output device");
+                cap.Dispose();
+            }
+        }
+        catch (Exception ex) { Assert(false, "AAC loopback threw: " + ex.Message); }
+        finally { dec.Dispose(); enc.Dispose(); }
     }
 
     private static byte[] MakeTestPattern(int w, int h, int shift)

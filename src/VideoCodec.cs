@@ -298,6 +298,19 @@ namespace SecureRdpManager
         public static readonly Guid MF_MT_AVG_BITRATE = new Guid("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
         public static readonly Guid MF_MT_MPEG2_PROFILE = new Guid("ad76a80b-2d5c-4e0b-b375-64e520137036");
         public static readonly Guid MF_MT_DEFAULT_STRIDE = new Guid("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
+        public static readonly Guid MFMediaType_Audio = new Guid("73647561-0000-0010-8000-00AA00389B71");
+        public static readonly Guid MFAudioFormat_PCM = new Guid("00000001-0000-0010-8000-00AA00389B71");
+        public static readonly Guid MFAudioFormat_AAC = new Guid("00001610-0000-0010-8000-00AA00389B71");
+        public static readonly Guid MF_MT_AUDIO_NUM_CHANNELS = new Guid("37e48bf5-645e-4c5b-89de-ada9e29b696a");
+        public static readonly Guid MF_MT_AUDIO_SAMPLES_PER_SECOND = new Guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
+        public static readonly Guid MF_MT_AUDIO_BITS_PER_SAMPLE = new Guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
+        public static readonly Guid MF_MT_AUDIO_BLOCK_ALIGNMENT = new Guid("322de230-9eeb-43bd-ab7a-ff412251541d");
+        public static readonly Guid MF_MT_AUDIO_AVG_BYTES_PER_SECOND = new Guid("1aab75c8-cfef-451c-ab95-ac034b8e1731");
+        public static readonly Guid MF_MT_AAC_PAYLOAD_TYPE = new Guid("bfbabe79-7434-4d1c-94f0-72a3b9e17188");
+        public static readonly Guid MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION = new Guid("7632f0e6-9538-4d61-acda-ea29c8c14456");
+        public static readonly Guid MF_MT_USER_DATA = new Guid("b6bc765f-4c3b-40a4-bd51-2535b66fe09d");
+        public static readonly Guid CLSID_AACMFTEncoder = new Guid("93AF0C51-2275-45d2-A35B-F2BA21CAED00");
+        public static readonly Guid CLSID_CMSAACDecMFT = new Guid("32d186a7-218f-4c75-8876-dd77273a8999");
         public static readonly Guid MF_LOW_LATENCY = new Guid("9c27891a-ed7a-40e1-88e8-b22727a024ee");
         public static readonly Guid MF_TRANSFORM_ASYNC = new Guid("f81a699a-649a-497d-8c73-29f8fed6ad7a");
         public static readonly Guid MF_TRANSFORM_ASYNC_UNLOCK = new Guid("e5666d6b-3422-4eb6-a421-da7db1f8e207");
@@ -342,7 +355,7 @@ namespace SecureRdpManager
 
         // IMFAttributes (also the base of IMFMediaType, IMFSample, IMFActivate, IMFMediaEvent)
         private const int Attr_GetUINT32 = 7, Attr_GetUINT64 = 8, Attr_GetAllocatedString = 13;
-        private const int Attr_SetUINT32 = 21, Attr_SetUINT64 = 22, Attr_SetGUID = 24;
+        private const int Attr_SetUINT32 = 21, Attr_SetUINT64 = 22, Attr_SetGUID = 24, Attr_SetBlob = 26, Attr_GetGUID = 10;
         private const int Sample_SetSampleTime = 36, Sample_SetSampleDuration = 38, Sample_ConvertToContiguousBuffer = 41, Sample_AddBuffer = 42;
         private const int Buffer_Lock = 3, Buffer_Unlock = 4, Buffer_SetCurrentLength = 6;
         private const int Mft_GetStreamIDs = 5, Mft_GetOutputStreamInfo = 7, Mft_GetAttributes = 8, Mft_GetOutputAvailableType = 14,
@@ -393,6 +406,8 @@ namespace SecureRdpManager
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetUInt32Fn(IntPtr self, ref Guid key, uint value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetUInt64Fn(IntPtr self, ref Guid key, ulong value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetGuidFn(IntPtr self, ref Guid key, ref Guid value);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetBlobFn(IntPtr self, ref Guid key, [In] byte[] data, uint size);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetGuidAttrFn(IntPtr self, ref Guid key, out Guid value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetInt64Fn(IntPtr self, long value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int OutPtrFn(IntPtr self, out IntPtr value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int InPtrFn(IntPtr self, IntPtr value);
@@ -473,6 +488,14 @@ namespace SecureRdpManager
         public static int SetUInt32(IntPtr attrs, Guid key, uint value) { return Method<SetUInt32Fn>(attrs, Attr_SetUINT32)(attrs, ref key, value); }
         public static int SetUInt64(IntPtr attrs, Guid key, ulong value) { return Method<SetUInt64Fn>(attrs, Attr_SetUINT64)(attrs, ref key, value); }
         public static int SetGuid(IntPtr attrs, Guid key, Guid value) { return Method<SetGuidFn>(attrs, Attr_SetGUID)(attrs, ref key, ref value); }
+        public static int SetBlob(IntPtr attrs, Guid key, byte[] data) { return Method<SetBlobFn>(attrs, Attr_SetBlob)(attrs, ref key, data, (uint)data.Length); }
+
+        public static Guid GetGuidOrEmpty(IntPtr attrs, Guid key)
+        {
+            Guid v;
+            return Method<GetGuidAttrFn>(attrs, Attr_GetGUID)(attrs, ref key, out v) >= 0 ? v : Guid.Empty;
+        }
+
         public static int SetPair(IntPtr attrs, Guid key, uint hi, uint lo) { return SetUInt64(attrs, key, ((ulong)hi << 32) | lo); }
 
         public static bool TryGetUInt32(IntPtr attrs, Guid key, out uint value)
