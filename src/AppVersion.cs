@@ -2,7 +2,7 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("OneLink RDP")]
 [assembly: AssemblyProduct("OneLink RDP")]
-[assembly: AssemblyDescription("1-Step Share Link & Secure Admin RDP Launcher (LAN + Internet)")]
+[assembly: AssemblyDescription("Easy remote control over the internet with a Partner ID and PIN")]
 [assembly: AssemblyVersion("0.0.7.0")]
 [assembly: AssemblyFileVersion("0.0.7.0")]
 

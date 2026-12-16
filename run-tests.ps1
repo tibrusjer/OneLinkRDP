@@ -22,11 +22,10 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "CredentialVault.cs") `
     (Join-Path $srcDir "RdpConfigBuilder.cs") `
     (Join-Path $srcDir "ProfileStore.cs") `
-    (Join-Path $srcDir "InviteCodec.cs") `
     (Join-Path $srcDir "PeerDiscovery.cs") `
     (Join-Path $srcDir "HostDiscoveryHelper.cs") `
     (Join-Path $srcDir "UpdateChecker.cs") `
-    (Join-Path $srcDir "RelayBridge.cs") `
+    (Join-Path $srcDir "RelayHelper.cs") `
     (Join-Path $srcDir "Spake2.cs") `
     (Join-Path $srcDir "RemoteProtocol.cs") `
     (Join-Path $srcDir "ScreenHostEngine.cs") `

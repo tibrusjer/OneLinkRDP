@@ -1,10 +1,10 @@
 # OneLink RDP Relay Server (`relay.limadd.com`)
 
-A tiny, zero-dependency Node.js WebSocket relay that bridges **OneLink RDP** over the internet so **one `srdp://` link works automatically on both LAN and the internet** with zero extra software on either PC.
+A tiny, zero-dependency Node.js WebSocket relay that connects two **OneLink RDP** apps over the internet for Partner ID + PIN remote control, with zero extra software or router setup on either PC.
 
 ## Security Model
-- **Zero credentials handled:** The relay only forwards opaque binary bytes of Windows' own TLS/NLA-encrypted RDP stream.
-- **256-bit random room tokens:** Every sharing session generates a fresh cryptographic room token.
+- **Zero credentials handled:** The relay only forwards opaque binary packets that the two apps encrypt end to end (AES-256 + HMAC-SHA256, keyed by the Partner ID and PIN). It never sees the PIN.
+- **Hashed room names:** Rooms are named by a one-way hash of the Partner ID, so the relay never sees the ID itself.
 - **Optional `RELAY_SECRET`:** Set `RELAY_SECRET=<long-random-string>` in `docker-compose.yml` and enter the same secret in OneLink RDP -> **Updates & Setup Guide** -> **Self-Hosted Internet Relay**.
 - **TLS/WSS enforced:** `OneLinkRDP.exe` strictly requires `wss://` for all remote relays.
 - **Remote control (Partner ID + PIN) is end-to-end encrypted:** viewer and host run a SPAKE2 key exchange authenticated by the PIN, so the relay never learns the PIN or the session keys and cannot brute-force the PIN from recorded traffic.

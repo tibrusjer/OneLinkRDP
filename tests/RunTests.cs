@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using SecureRdpManager;
 
@@ -114,48 +117,6 @@ public static class TestRunner
         {
             try { if (File.Exists(tmpJson)) File.Delete(tmpJson); } catch { }
         }
-
-        // 7. InviteCodec encode/decode & security validation tests
-        string inviteCode = InviteCodec.Encode(new InvitePayload
-        {
-            Name = "Terje-Office",
-            Host = "100.88.12.34",
-            Port = 3389,
-            Username = "CORP\\terje",
-            AdminSession = true
-        });
-        Assert(inviteCode.StartsWith("SRDP1:"), "Invite code uses SRDP1 prefix");
-        string decErr;
-        var decoded = InviteCodec.Decode(inviteCode, out decErr);
-        Assert(decoded != null && decErr == null && decoded.Name == "Terje-Office" && decoded.Host == "100.88.12.34" && decoded.Username == "CORP\\terje",
-            "InviteCodec round-trip decode succeeds");
-
-        string badInviteErr;
-        var badInvite = InviteCodec.Decode("SRDP1:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("{\"Name\":\"Bad\",\"Host\":\"1.2.3.4\\r\\ndrivestoredirect:s:*\",\"Port\":3389}")), out badInviteErr);
-        Assert(badInvite == null && badInviteErr != null, "InviteCodec rejects CRLF host injection inside invite payload");
-
-        string badPrefixErr;
-        Assert(InviteCodec.Decode("NOTVALID:abc", out badPrefixErr) == null, "InviteCodec rejects unknown prefix");
-
-        // 7b. srdp:// share link encode/decode & password-rejection tests
-        string shareLink = InviteCodec.EncodeLink(new InvitePayload
-        {
-            Name = "SERVER",
-            Host = "192.168.50.180",
-            Port = 3389,
-            Username = "SERVER\\terje",
-            AdminSession = true
-        });
-        Assert(shareLink.StartsWith("srdp://connect?"), "Share link uses srdp://connect? scheme");
-        Assert(InviteCodec.IsShareLink(shareLink), "IsShareLink detects srdp:// links");
-        string linkErr;
-        var decodedLink = InviteCodec.Decode(shareLink, out linkErr);
-        Assert(decodedLink != null && linkErr == null && decodedLink.Name == "SERVER" && decodedLink.Host == "192.168.50.180" && decodedLink.Username == "SERVER\\terje" && decodedLink.AdminSession,
-            "srdp:// share link round-trip decode succeeds");
-
-        string pwdLinkErr;
-        Assert(InviteCodec.Decode("srdp://connect?name=PC&host=192.168.50.180&password=secret", out pwdLinkErr) == null && pwdLinkErr != null,
-            "srdp:// share link rejects embedded password parameters");
 
         // 8. PeerDiscoveryService beacon & anti-spoofing tests
         byte[] beaconBytes = PeerDiscoveryService.SerializeBeacon("Alice-WorkPC", 3389, "CORP\\alice", true, true);
@@ -301,7 +262,7 @@ public static class TestRunner
             try { if (File.Exists(tmpShaFile)) File.Delete(tmpShaFile); } catch { }
         }
 
-        // 12. Relay URL validation, token generation, and dual LAN+Internet srdp:// link tests
+        // 12. Relay URL validation and room token generation tests
         string rErr;
         Assert(RelayHelper.NormalizeAndValidateRelayUrl("https://my-relay.fly.dev", out rErr) == "wss://my-relay.fly.dev/ws" && rErr == null,
             "https:// relay URL normalized to wss://.../ws");
@@ -313,54 +274,22 @@ public static class TestRunner
         string genToken = RelayHelper.GenerateRoomToken();
         Assert(RelayHelper.IsValidRoomToken(genToken) && genToken.Length >= 40, "Generated 256-bit room token valid");
 
-        string internetOnlyLink = InviteCodec.EncodeLink(new InvitePayload
-        {
-            Name = "Alex",
-            Host = null,
-            Port = 3389,
-            Username = "GENERALSEKRET\u00C6R\\post",
-            AdminSession = true,
-            RelayUrl = "wss://relay.limadd.com",
-            RoomToken = genToken
-        });
-        string inetErr;
-        var decodedInet = InviteCodec.Decode(internetOnlyLink, out inetErr);
-        Assert(!internetOnlyLink.Contains("192.168") && !internetOnlyLink.Contains("host=") &&
-               decodedInet != null && inetErr == null && decodedInet.RelayUrl == "wss://relay.limadd.com/ws" && decodedInet.RoomToken == genToken,
-            "Pure internet srdp:// link omits local IP and round-trips cleanly");
-
-        string dualLink = InviteCodec.EncodeLink(new InvitePayload
-        {
-            Name = "Alex (\u00D8st)",
-            Host = "192.168.1.16",
-            Port = 3389,
-            Username = "GENERALSEKRET\u00C6R\\post",
-            AdminSession = true,
-            RelayUrl = "wss://my-relay.fly.dev",
-            RoomToken = genToken
-        });
-        string dualErr;
-        var decodedDual = InviteCodec.Decode(dualLink, out dualErr);
-        Assert(decodedDual != null && dualErr == null && decodedDual.Host == "192.168.1.16" &&
-               decodedDual.Username == "GENERALSEKRET\u00C6R\\post" &&
-               decodedDual.RelayUrl == "wss://my-relay.fly.dev/ws" && decodedDual.RoomToken == genToken,
-            "Dual LAN+Internet srdp:// link round-trip decode preserves Unicode username, LAN IP, and WSS relay room");
         Assert(PeerDiscoveryService.ValidateFriendlyName("Generalsekret\u00E6r PC") == null,
             "Unicode Norwegian friendly PC name accepted");
 
-        // 13. Live End-to-End Relay Integration Test (TCP Client -> RelayClientBridge -> Node WS Relay -> RelayHostBridge -> Mock Local RDP TCP)
+        // 13. Live end-to-end relay test: host + viewer over the Node.js WebSocket relay with the Partner ID + PIN cipher
         if (args != null && args.Length >= 2)
         {
             string liveRelayUrl = args[0];
             string liveSecret = args[1];
             bool e2eOk = RunLiveRelayE2ETest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
-            Assert(e2eOk, "Live E2E binary TCP tunnel through Node.js WebSocket relay round-tripped 16KB byte-for-byte");
+            Assert(e2eOk, "Live E2E encrypted packets round-trip host <-> viewer through Node.js WebSocket relay");
 
             bool badSecretRejected = RunBadSecretTest(liveRelayUrl, "wrong-secret").GetAwaiter().GetResult();
             Assert(badSecretRejected, "Relay server rejected unauthorized X-Relay-Secret");
 
-            bool eofPropagated = RunLocalClosedEofTest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
-            Assert(eofPropagated, "Host local_closed cleanly propagates EOF to client TCP socket without hanging");
+            bool peerLeft = RunHostLeftTest(liveRelayUrl, liveSecret).GetAwaiter().GetResult();
+            Assert(peerLeft, "Viewer is told peer_left when the host disconnects");
 
             RunLiveRemoteControlTests(liveRelayUrl, liveSecret);
         }
@@ -683,46 +612,95 @@ public static class TestRunner
         }
     }
 
-    private static async Task<bool> RunLocalClosedEofTest(string relayUrl, string relaySecret)
+    private static async Task<ClientWebSocket> ConnectRelayAsync(string relayUrl, string role, string room, string secret, string expectText)
     {
-        var mockRdp = new TcpListener(IPAddress.Loopback, 0);
-        mockRdp.Start();
-        int mockPort = ((IPEndPoint)mockRdp.LocalEndpoint).Port;
-
-        // Immediately accept and close to simulate RDP rejecting/closing connection
-        var closeTask = Task.Run(async () =>
+        string err;
+        string norm = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
+        if (err != null) throw new ArgumentException(err);
+        var ws = new ClientWebSocket();
+        if (!string.IsNullOrEmpty(secret)) ws.Options.SetRequestHeader("X-Relay-Secret", secret);
+        using (var cts = new CancellationTokenSource(10000))
         {
-            using (TcpClient accepted = await mockRdp.AcceptTcpClientAsync().ConfigureAwait(false))
+            await ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, role, room), cts.Token).ConfigureAwait(false);
+            if (expectText != null)
             {
-                await Task.Delay(50).ConfigureAwait(false);
-            }
-        });
-
-        try
-        {
-            string room = RelayHelper.GenerateRoomToken();
-            using (var hostBridge = new RelayHostBridge(relayUrl, room, mockPort, relaySecret))
-            {
-                await hostBridge.StartAsync().ConfigureAwait(false);
-                using (var clientBridge = new RelayClientBridge(relayUrl, room, relaySecret))
+                string txt = await ReceiveTextAsync(ws, cts.Token).ConfigureAwait(false);
+                if (txt == null || !txt.Contains(expectText))
                 {
-                    int localPort = await clientBridge.StartAsync().ConfigureAwait(false);
-                    using (var viewerTcp = new TcpClient())
-                    {
-                        await viewerTcp.ConnectAsync(RelayClientBridge.TunnelBindAddress, localPort).ConfigureAwait(false);
-                        NetworkStream ns = viewerTcp.GetStream();
-                        byte[] buf = new byte[64];
-                        Task<int> readTask = ns.ReadAsync(buf, 0, buf.Length);
-                        Task finished = await Task.WhenAny(readTask, Task.Delay(3000)).ConfigureAwait(false);
-                        await Task.WhenAny(closeTask, Task.Delay(1000)).ConfigureAwait(false);
-                        return finished == readTask && readTask.Result == 0;
-                    }
+                    ws.Dispose();
+                    throw new IOException("Expected '" + expectText + "' from relay, got: " + txt);
                 }
             }
         }
-        finally
+        return ws;
+    }
+
+    private static async Task<string> ReceiveTextAsync(ClientWebSocket ws, CancellationToken token)
+    {
+        byte[] buf = new byte[4096];
+        WebSocketReceiveResult res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), token).ConfigureAwait(false);
+        if (res.MessageType != WebSocketMessageType.Text) return null;
+        return Encoding.UTF8.GetString(buf, 0, res.Count);
+    }
+
+    private static async Task<byte[]> ReceiveBinaryAsync(ClientWebSocket ws, CancellationToken token)
+    {
+        byte[] buf = new byte[65536];
+        using (var ms = new MemoryStream())
         {
-            try { mockRdp.Stop(); } catch { }
+            while (true)
+            {
+                WebSocketReceiveResult res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), token).ConfigureAwait(false);
+                if (res.MessageType == WebSocketMessageType.Close) return null;
+                if (res.MessageType == WebSocketMessageType.Text) continue; // skip relay control messages
+                ms.Write(buf, 0, res.Count);
+                if (res.EndOfMessage) return ms.ToArray();
+            }
+        }
+    }
+
+    private static async Task<bool> RunLiveRelayE2ETest(string relayUrl, string relaySecret)
+    {
+        string pid = RemoteProtocol.GeneratePartnerId();
+        string pin = RemoteProtocol.GenerateSessionPin();
+        string room = RemoteProtocol.DeriveRelayRoomToken(pid);
+
+        E2ESessionCipher hostCipher, viewerCipher;
+        if (!RunHandshake(pid, pin, pid, pin, out hostCipher, out viewerCipher)) return false;
+        using (hostCipher)
+        using (viewerCipher)
+        using (ClientWebSocket host = await ConnectRelayAsync(relayUrl, "host", room, relaySecret, "registered").ConfigureAwait(false))
+        using (ClientWebSocket viewer = await ConnectRelayAsync(relayUrl, "client", room, relaySecret, "peer_joined").ConfigureAwait(false))
+        using (var cts = new CancellationTokenSource(10000))
+        {
+            string hostJoined = await ReceiveTextAsync(host, cts.Token).ConfigureAwait(false);
+            if (hostJoined == null || !hostJoined.Contains("peer_joined")) return false;
+
+            // Viewer -> host: key event
+            byte[] keyPacket = viewerCipher.EncryptPacket(RemotePacketType.KeyEvent, PacketCodec.EncodeKeyEvent(false, 0x41));
+            await viewer.SendAsync(new ArraySegment<byte>(keyPacket), WebSocketMessageType.Binary, true, cts.Token).ConfigureAwait(false);
+            byte[] gotKey = await ReceiveBinaryAsync(host, cts.Token).ConfigureAwait(false);
+            RemotePacketType type; byte[] payload;
+            bool kUp; ushort kVk;
+            if (gotKey == null || !hostCipher.TryDecryptPacket(gotKey, out type, out payload) || type != RemotePacketType.KeyEvent ||
+                !PacketCodec.TryDecodeKeyEvent(payload, out kUp, out kVk) || kUp || kVk != 0x41)
+                return false;
+
+            // Host -> viewer: 48KB screen frame
+            byte[] jpeg = new byte[49152];
+            for (int i = 0; i < jpeg.Length; i++) jpeg[i] = (byte)((i * 31 + 7) & 0xFF);
+            byte[] framePacket = hostCipher.EncryptPacket(RemotePacketType.ScreenFrame, PacketCodec.EncodeScreenFrame(1280, 720, jpeg));
+            await host.SendAsync(new ArraySegment<byte>(framePacket), WebSocketMessageType.Binary, true, cts.Token).ConfigureAwait(false);
+            byte[] gotFrame = await ReceiveBinaryAsync(viewer, cts.Token).ConfigureAwait(false);
+            int w, h; byte[] rjpg;
+            if (gotFrame == null || !viewerCipher.TryDecryptPacket(gotFrame, out type, out payload) || type != RemotePacketType.ScreenFrame ||
+                !PacketCodec.TryDecodeScreenFrame(payload, out w, out h, out rjpg) || w != 1280 || h != 720 || rjpg.Length != jpeg.Length)
+                return false;
+            for (int i = 0; i < jpeg.Length; i++)
+            {
+                if (rjpg[i] != jpeg[i]) return false;
+            }
+            return true;
         }
     }
 
@@ -730,9 +708,8 @@ public static class TestRunner
     {
         try
         {
-            using (var host = new RelayHostBridge(relayUrl, RelayHelper.GenerateRoomToken(), 3389, badSecret))
+            using (await ConnectRelayAsync(relayUrl, "host", RelayHelper.GenerateRoomToken(), badSecret, "registered").ConfigureAwait(false))
             {
-                await host.StartAsync().ConfigureAwait(false);
                 return false;
             }
         }
@@ -742,73 +719,24 @@ public static class TestRunner
         }
     }
 
-    private static async Task<bool> RunLiveRelayE2ETest(string relayUrl, string relaySecret)
+    private static async Task<bool> RunHostLeftTest(string relayUrl, string relaySecret)
     {
-        var mockRdp = new TcpListener(IPAddress.Loopback, 0);
-        mockRdp.Start();
-        int mockPort = ((IPEndPoint)mockRdp.LocalEndpoint).Port;
-
-        // Echo server simulating local RDP socket
-        var echoTask = Task.Run(async () =>
+        string room = RelayHelper.GenerateRoomToken();
+        ClientWebSocket host = await ConnectRelayAsync(relayUrl, "host", room, relaySecret, "registered").ConfigureAwait(false);
+        using (ClientWebSocket viewer = await ConnectRelayAsync(relayUrl, "client", room, relaySecret, "peer_joined").ConfigureAwait(false))
+        using (var cts = new CancellationTokenSource(5000))
         {
-            using (TcpClient accepted = await mockRdp.AcceptTcpClientAsync().ConfigureAwait(false))
-            using (NetworkStream ns = accepted.GetStream())
+            try { await host.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", cts.Token).ConfigureAwait(false); }
+            finally { host.Dispose(); }
+            try
             {
-                byte[] buf = new byte[4096];
-                int total = 0;
-                while (total < 16384)
-                {
-                    int n = await ns.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
-                    if (n <= 0) break;
-                    await ns.WriteAsync(buf, 0, n).ConfigureAwait(false);
-                    total += n;
-                }
+                string txt = await ReceiveTextAsync(viewer, cts.Token).ConfigureAwait(false);
+                return txt != null && txt.Contains("peer_left");
             }
-        });
-
-        try
-        {
-            string room = RelayHelper.GenerateRoomToken();
-            using (var hostBridge = new RelayHostBridge(relayUrl, room, mockPort, relaySecret))
+            catch (OperationCanceledException)
             {
-                await hostBridge.StartAsync().ConfigureAwait(false);
-                using (var clientBridge = new RelayClientBridge(relayUrl, room, relaySecret))
-                {
-                    int localPort = await clientBridge.StartAsync().ConfigureAwait(false);
-
-                    byte[] payload = new byte[16384];
-                    for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 31 + 7) & 0xFF);
-
-                    byte[] received = new byte[payload.Length];
-                    using (var viewerTcp = new TcpClient())
-                    {
-                        await viewerTcp.ConnectAsync(RelayClientBridge.TunnelBindAddress, localPort).ConfigureAwait(false);
-                        NetworkStream ns = viewerTcp.GetStream();
-                        await ns.WriteAsync(payload, 0, payload.Length).ConfigureAwait(false);
-
-                        int got = 0;
-                        while (got < received.Length)
-                        {
-                            int n = await ns.ReadAsync(received, got, received.Length - got).ConfigureAwait(false);
-                            if (n <= 0) break;
-                            got += n;
-                        }
-                        if (got != payload.Length) return false;
-                    }
-
-                    for (int i = 0; i < payload.Length; i++)
-                    {
-                        if (received[i] != payload[i]) return false;
-                    }
-
-                    await Task.WhenAny(echoTask, Task.Delay(2000)).ConfigureAwait(false);
-                    return true;
-                }
+                return false;
             }
-        }
-        finally
-        {
-            try { mockRdp.Stop(); } catch { }
         }
     }
 }

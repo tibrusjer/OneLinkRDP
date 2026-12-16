@@ -1,5 +1,7 @@
 name: Build & Release OneLink RDP
 
+# Pushing a version tag (e.g. v0.0.8) is all a release needs:
+# this workflow stamps the version from the tag, builds, tests and publishes the GitHub Release.
 on:
   push:
     tags:
@@ -7,29 +9,53 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.4)'
+        description: 'Existing release tag to (re)build and publish, e.g. v0.0.8'
         required: true
-        default: 'v0.0.4'
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - name: Checkout repository
+      - name: Checkout tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Stamp version from tag
+        shell: powershell
+        run: |
+          $version = $env:TAG_NAME -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Tag '$env:TAG_NAME' is not a version tag like v0.0.8"
+          }
+          $verFile = '.\src\AppVersion.cs'
+          $content = Get-Content -LiteralPath $verFile -Raw
+          $content = [regex]::Replace($content, 'AssemblyVersion\("[^"]+"\)', "AssemblyVersion(`"$version.0`")")
+          $content = [regex]::Replace($content, 'AssemblyFileVersion\("[^"]+"\)', "AssemblyFileVersion(`"$version.0`")")
+          $content = [regex]::Replace($content, 'public const string Current = "[^"]+";', "public const string Current = `"$version`";")
+          [System.IO.File]::WriteAllText((Resolve-Path $verFile), $content, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Building OneLink RDP $version"
 
       - name: Build OneLinkRDP.exe
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run unit tests, live E2E relay tests, and WPF smoke test
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compute SHA-256 checksum
         id: hash
@@ -37,24 +63,38 @@ jobs:
         run: |
           $sha = (Get-FileHash -LiteralPath .\dist\OneLinkRDP.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "sha256=$sha" >> $env:GITHUB_OUTPUT
-          "$sha  OneLinkRDP.exe" | Set-Content -LiteralPath .\dist\OneLinkRDP.exe.sha256.txt -Encoding UTF8
+          "$sha  OneLinkRDP.exe" | Set-Content -LiteralPath .\dist\OneLinkRDP.exe.sha256.txt -Encoding ASCII
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA256: ${{ steps.hash.outputs.sha256 }}
-          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Continue'
+          # The in-app updater reads "SHA256: <hex>" from the release notes, so they must
+          # always match the binary attached below.
           $notes = @"
           ## OneLink RDP $env:TAG_NAME
 
-          Standalone native Windows x64 binary (`OneLinkRDP.exe`) — zero dependencies required.
+          Standalone Windows x64 app (``OneLinkRDP.exe``), no install or extra software needed.
+          Share your Partner ID and PIN, or enter a partner's to control their PC over the internet.
 
           SHA256: $env:SHA256
           "@
-          gh release create $env:TAG_NAME `
-            .\dist\OneLinkRDP.exe `
-            .\dist\OneLinkRDP.exe.sha256.txt `
-            --title "OneLink RDP $env:TAG_NAME" `
-            --notes $notes
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
+          $assets = @('.\dist\OneLinkRDP.exe', '.\dist\OneLinkRDP.exe.sha256.txt')
+
+          gh release view $env:TAG_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:TAG_NAME already exists; replacing its assets and notes."
+            gh release upload $env:TAG_NAME @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:TAG_NAME --title "OneLink RDP $env:TAG_NAME" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $env:TAG_NAME @assets --title "OneLink RDP $env:TAG_NAME" --notes-file $notesFile --verify-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "Published https://github.com/${{ github.repository }}/releases/tag/$env:TAG_NAME"
