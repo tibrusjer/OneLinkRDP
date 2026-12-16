@@ -1,0 +1,67 @@
+using System;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+
+namespace SecureRdpManager
+{
+    /// <summary>
+    /// Persistent, always-on-top mini bar shown at the top of the Host PC screen whenever
+    /// remote control is active so the local user always sees who is connected and can stop
+    /// remote control in 1 click.
+    /// </summary>
+    public sealed class HostSessionBar : Window
+    {
+        public event Action StopRequested;
+
+        public HostSessionBar(string viewerName)
+        {
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.WidthAndHeight;
+
+            var card = new Border
+            {
+                Background = UiTheme.Brush("#065F46"),
+                BorderBrush = UiTheme.AccentGreen,
+                BorderThickness = new Thickness(1.5),
+                CornerRadius = new CornerRadius(0, 0, 10, 10),
+                Padding = new Thickness(16, 7, 12, 7)
+            };
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(new TextBlock
+            {
+                Text = "●  Remote Control Active (" + (string.IsNullOrWhiteSpace(viewerName) ? "Viewer" : viewerName) + ")",
+                Foreground = Brushes.White,
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 14, 0)
+            });
+
+            var stopBtn = UiTheme.CreateDangerButton("Stop Session");
+            stopBtn.Padding = new Thickness(10, 4, 10, 4);
+            stopBtn.FontSize = 11.5;
+            stopBtn.Click += (s, e) =>
+            {
+                var h = StopRequested;
+                if (h != null) h();
+            };
+            row.Children.Add(stopBtn);
+            card.Child = row;
+            Content = card;
+
+            Loaded += (s, e) =>
+            {
+                Left = Math.Max(0, (SystemParameters.PrimaryScreenWidth - ActualWidth) / 2.0);
+                Top = 0;
+            };
+        }
+    }
+}

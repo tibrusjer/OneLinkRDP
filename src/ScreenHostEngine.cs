@@ -1,0 +1,650 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Net.WebSockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace SecureRdpManager
+{
+    public enum StreamQuality
+    {
+        Smooth = 2,   // Max 1280px wide, JPEG 50
+        Balanced = 3, // Max 1600px wide, JPEG 65
+        HD = 4        // Native resolution, JPEG 80
+    }
+
+    public static class NativeInputAndScreen
+    {
+        private const int DESKTOPHORZRES = 118;
+        private const int DESKTOPVERTRES = 117;
+
+        private const uint INPUT_MOUSE = 0;
+        private const uint INPUT_KEYBOARD = 1;
+
+        private const uint MOUSEEVENTF_MOVE = 0x0001;
+        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+        private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+        private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+        private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+        private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION u;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)]
+            public MOUSEINPUT mi;
+            [FieldOffset(0)]
+            public KEYBDINPUT ki;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        public static void GetPhysicalPrimaryScreenSize(out int width, out int height)
+        {
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            try
+            {
+                width = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                height = GetDeviceCaps(hdc, DESKTOPVERTRES);
+            }
+            finally
+            {
+                if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
+            }
+
+            if (width <= 0 || height <= 0)
+            {
+                width = 1920;
+                height = 1080;
+            }
+        }
+
+        public static byte[] CapturePrimaryScreenJpeg(StreamQuality quality, out int screenW, out int screenH)
+        {
+            GetPhysicalPrimaryScreenSize(out screenW, out screenH);
+
+            int maxWidth = quality == StreamQuality.Smooth ? 1280 : (quality == StreamQuality.Balanced ? 1600 : screenW);
+            long jpegQuality = quality == StreamQuality.Smooth ? 50L : (quality == StreamQuality.Balanced ? 65L : 80L);
+
+            using (var rawBmp = new Bitmap(screenW, screenH, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(rawBmp))
+                {
+                    g.CopyFromScreen(0, 0, 0, 0, new Size(screenW, screenH), CopyPixelOperation.SourceCopy);
+
+                    // Draw subtle cursor indicator so viewer always sees exact pointer location
+                    POINT pt;
+                    if (GetCursorPos(out pt) && pt.X >= 0 && pt.Y >= 0 && pt.X < screenW && pt.Y < screenH)
+                    {
+                        using (var penOutline = new Pen(Color.Black, 2f))
+                        using (var brushFill = new SolidBrush(Color.White))
+                        {
+                            Point[] arrow = new[]
+                            {
+                                new Point(pt.X, pt.Y),
+                                new Point(pt.X, pt.Y + 18),
+                                new Point(pt.X + 5, pt.Y + 14),
+                                new Point(pt.X + 12, pt.Y + 14)
+                            };
+                            g.FillPolygon(brushFill, arrow);
+                            g.DrawPolygon(penOutline, arrow);
+                        }
+                    }
+                }
+
+                Bitmap toEncode = rawBmp;
+                Bitmap scaledBmp = null;
+                try
+                {
+                    if (screenW > maxWidth && maxWidth > 0)
+                    {
+                        int targetW = maxWidth;
+                        int targetH = Math.Max(1, (int)Math.Round((double)screenH * targetW / screenW));
+                        scaledBmp = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb);
+                        using (var sg = Graphics.FromImage(scaledBmp))
+                        {
+                            sg.InterpolationMode = InterpolationMode.Bilinear;
+                            sg.CompositingQuality = CompositingQuality.HighSpeed;
+                            sg.DrawImage(rawBmp, 0, 0, targetW, targetH);
+                        }
+                        toEncode = scaledBmp;
+                    }
+
+                    using (var ms = new MemoryStream())
+                    {
+                        ImageCodecInfo jpegCodec = GetJpegCodec();
+                        if (jpegCodec != null)
+                        {
+                            using (var ep = new EncoderParameters(1))
+                            {
+                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, jpegQuality);
+                                toEncode.Save(ms, jpegCodec, ep);
+                            }
+                        }
+                        else
+                        {
+                            toEncode.Save(ms, ImageFormat.Jpeg);
+                        }
+                        return ms.ToArray();
+                    }
+                }
+                finally
+                {
+                    if (scaledBmp != null) scaledBmp.Dispose();
+                }
+            }
+        }
+
+        private static ImageCodecInfo _cachedJpegCodec;
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            if (_cachedJpegCodec != null) return _cachedJpegCodec;
+            foreach (var c in ImageCodecInfo.GetImageEncoders())
+            {
+                if (c.MimeType == "image/jpeg")
+                {
+                    _cachedJpegCodec = c;
+                    return c;
+                }
+            }
+            return null;
+        }
+
+        public static void InjectMouse(RemoteMouseAction action, ushort normX, ushort normY, int wheelDelta)
+        {
+            uint flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
+            uint mouseData = 0;
+
+            switch (action)
+            {
+                case RemoteMouseAction.LeftDown: flags |= MOUSEEVENTF_LEFTDOWN; break;
+                case RemoteMouseAction.LeftUp: flags |= MOUSEEVENTF_LEFTUP; break;
+                case RemoteMouseAction.RightDown: flags |= MOUSEEVENTF_RIGHTDOWN; break;
+                case RemoteMouseAction.RightUp: flags |= MOUSEEVENTF_RIGHTUP; break;
+                case RemoteMouseAction.MiddleDown: flags |= MOUSEEVENTF_MIDDLEDOWN; break;
+                case RemoteMouseAction.MiddleUp: flags |= MOUSEEVENTF_MIDDLEUP; break;
+                case RemoteMouseAction.Wheel:
+                    flags |= MOUSEEVENTF_WHEEL;
+                    mouseData = unchecked((uint)wheelDelta);
+                    break;
+            }
+
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].u.mi = new MOUSEINPUT
+            {
+                dx = normX,
+                dy = normY,
+                mouseData = mouseData,
+                dwFlags = flags,
+                time = 0,
+                dwExtraInfo = IntPtr.Zero
+            };
+            SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void InjectKey(bool isKeyUp, ushort vkCode)
+        {
+            if (vkCode == 0 || vkCode > 0xFE) return;
+            uint flags = isKeyUp ? KEYEVENTF_KEYUP : 0;
+            if (IsExtendedKey(vkCode))
+                flags |= KEYEVENTF_EXTENDEDKEY;
+
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].u.ki = new KEYBDINPUT
+            {
+                wVk = vkCode,
+                wScan = 0,
+                dwFlags = flags,
+                time = 0,
+                dwExtraInfo = IntPtr.Zero
+            };
+            SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        private static bool IsExtendedKey(ushort vk)
+        {
+            switch (vk)
+            {
+                case 0x21: // PageUp
+                case 0x22: // PageDown
+                case 0x23: // End
+                case 0x24: // Home
+                case 0x25: // Left
+                case 0x26: // Up
+                case 0x27: // Right
+                case 0x28: // Down
+                case 0x2D: // Insert
+                case 0x2E: // Delete
+                case 0x5B: // LWin
+                case 0x5C: // RWin
+                case 0xA3: // RCtrl
+                case 0xA5: // RAlt
+                    return true;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// TeamViewer-style Host engine: connects outbound via WSS to relay.limadd.com using the
+    /// derived Partner ID room token, authenticates incoming viewers with the E2E Session PIN
+    /// (+ optional user consent callback), streams live JPEG screen frames, and injects mouse/keyboard input.
+    /// </summary>
+    public sealed class ScreenHostEngine : IDisposable
+    {
+        private readonly string _relayWsUrl;
+        private readonly string _relaySecret;
+        private readonly string _partnerId;
+        private readonly string _roomToken;
+        private readonly E2ESessionCipher _cipher;
+        private readonly Func<string, Task<bool>> _consentCallback;
+
+        private CancellationTokenSource _cts;
+        private ClientWebSocket _ws;
+        private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+        private volatile bool _viewerAuthenticated;
+        private volatile StreamQuality _quality = StreamQuality.Balanced;
+        private CancellationTokenSource _streamCts;
+
+        public event Action<string> StatusChanged;
+        public event Action<string> ViewerConnected;
+        public event Action ViewerDisconnected;
+
+        public bool IsRunning { get; private set; }
+        public string ActiveRelayUrl { get { return _relayWsUrl; } }
+
+        public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback)
+        {
+            string err;
+            _relayWsUrl = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
+            if (err != null) throw new ArgumentException(err);
+
+            _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
+            _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
+            _relaySecret = (relaySecret ?? "").Trim();
+            _cipher = new E2ESessionCipher(partnerId, sessionPin);
+            _consentCallback = consentCallback;
+        }
+
+        public async Task StartAsync()
+        {
+            Stop();
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            _cts = new CancellationTokenSource();
+            _ws = new ClientWebSocket();
+            _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            if (!string.IsNullOrEmpty(_relaySecret))
+                _ws.Options.SetRequestHeader("X-Relay-Secret", _relaySecret);
+
+            Uri endpoint = RelayHelper.BuildWsEndpoint(_relayWsUrl, "host", _roomToken);
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+            {
+                connectCts.CancelAfter(45000);
+                await _ws.ConnectAsync(endpoint, connectCts.Token).ConfigureAwait(false);
+            }
+
+            // Wait for {"type":"registered"}
+            byte[] buf = new byte[1024];
+            using (var hsCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+            {
+                hsCts.CancelAfter(10000);
+                var res = await _ws.ReceiveAsync(new ArraySegment<byte>(buf), hsCts.Token).ConfigureAwait(false);
+                string txt = res.MessageType == WebSocketMessageType.Text ? Encoding.UTF8.GetString(buf, 0, res.Count) : "";
+                if (!txt.Contains("registered"))
+                    throw new IOException("Relay server did not acknowledge host registration.");
+            }
+
+            IsRunning = true;
+            RaiseStatus("Ready for remote control (ID: " + _partnerId + ")");
+            var token = _cts.Token;
+            var unused = Task.Run(() => ReceiveLoopAsync(token), token);
+        }
+
+        public async Task DisconnectViewerAsync()
+        {
+            StopStreaming();
+            if (_viewerAuthenticated)
+            {
+                _viewerAuthenticated = false;
+                try { await SendEncryptedAsync(RemotePacketType.Disconnect, new byte[0], CancellationToken.None).ConfigureAwait(false); }
+                catch { }
+                RaiseViewerDisconnected();
+            }
+        }
+
+        private async Task ReceiveLoopAsync(CancellationToken token)
+        {
+            byte[] buf = new byte[65536];
+            try
+            {
+                while (!token.IsCancellationRequested && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    using (var ms = new MemoryStream())
+                    {
+                        WebSocketReceiveResult res;
+                        do
+                        {
+                            res = await _ws.ReceiveAsync(new ArraySegment<byte>(buf), token).ConfigureAwait(false);
+                            if (res.MessageType == WebSocketMessageType.Close) return;
+                            if (res.Count > 0) ms.Write(buf, 0, res.Count);
+                        }
+                        while (!res.EndOfMessage);
+
+                        if (res.MessageType == WebSocketMessageType.Text)
+                        {
+                            string txt = Encoding.UTF8.GetString(ms.ToArray());
+                            if (txt.Contains("peer_joined"))
+                            {
+                                StopStreaming();
+                                _viewerAuthenticated = false;
+                                RaiseStatus("Viewer connecting — verifying PIN...");
+                            }
+                            else if (txt.Contains("peer_left"))
+                            {
+                                StopStreaming();
+                                bool wasAuth = _viewerAuthenticated;
+                                _viewerAuthenticated = false;
+                                if (wasAuth) RaiseViewerDisconnected();
+                                RaiseStatus("Viewer disconnected — ready for next session.");
+                            }
+                        }
+                        else if (res.MessageType == WebSocketMessageType.Binary)
+                        {
+                            await HandleEncryptedFrameAsync(ms.ToArray(), token).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                StopStreaming();
+                if (_viewerAuthenticated)
+                {
+                    _viewerAuthenticated = false;
+                    RaiseViewerDisconnected();
+                }
+                IsRunning = false;
+                RaiseStatus("Remote sharing stopped.");
+            }
+        }
+
+        private async Task HandleEncryptedFrameAsync(byte[] frame, CancellationToken token)
+        {
+            RemotePacketType type;
+            byte[] payload;
+            if (!_cipher.TryDecryptPacket(frame, out type, out payload))
+            {
+                // Wrong PIN or tampered frame — notify relay/client and ignore
+                RaiseStatus("Blocked connection attempt (wrong Session PIN).");
+                await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                return;
+            }
+
+            if (type == RemotePacketType.AuthHello)
+            {
+                string viewerName = payload.Length > 0 ? Encoding.UTF8.GetString(payload).Trim() : "Remote Viewer";
+                if (string.IsNullOrWhiteSpace(viewerName)) viewerName = "Remote Viewer";
+                if (viewerName.Length > 64) viewerName = viewerName.Substring(0, 64);
+
+                bool approved = true;
+                if (_consentCallback != null)
+                {
+                    try { approved = await _consentCallback(viewerName).ConfigureAwait(false); }
+                    catch { approved = false; }
+                }
+
+                if (!approved)
+                {
+                    byte[] denyMsg = BuildAuthResultPayload(false, "Host declined the remote control request.");
+                    await SendEncryptedAsync(RemotePacketType.AuthResult, denyMsg, token).ConfigureAwait(false);
+                    RaiseStatus("Declined remote control request from '" + viewerName + "'.");
+                    return;
+                }
+
+                _viewerAuthenticated = true;
+                byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
+                await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
+                RaiseStatus("Remote control active (" + viewerName + ")");
+                RaiseViewerConnected(viewerName);
+                StartStreaming(token);
+                return;
+            }
+
+            if (!_viewerAuthenticated)
+                return;
+
+            switch (type)
+            {
+                case RemotePacketType.MouseEvent:
+                    RemoteMouseAction act;
+                    ushort nx, ny;
+                    int wheel;
+                    if (PacketCodec.TryDecodeMouseEvent(payload, out act, out nx, out ny, out wheel))
+                        NativeInputAndScreen.InjectMouse(act, nx, ny, wheel);
+                    break;
+
+                case RemotePacketType.KeyEvent:
+                    bool isUp;
+                    ushort vk;
+                    if (PacketCodec.TryDecodeKeyEvent(payload, out isUp, out vk))
+                        NativeInputAndScreen.InjectKey(isUp, vk);
+                    break;
+
+                case RemotePacketType.ControlCommand:
+                    if (payload.Length >= 1)
+                    {
+                        byte cmd = payload[0];
+                        if (cmd == (byte)StreamQuality.Smooth) _quality = StreamQuality.Smooth;
+                        else if (cmd == (byte)StreamQuality.Balanced) _quality = StreamQuality.Balanced;
+                        else if (cmd == (byte)StreamQuality.HD) _quality = StreamQuality.HD;
+                        else if (cmd == 5)
+                        {
+                            NativeInputAndScreen.InjectKey(false, 0x5B); // LWin down
+                            NativeInputAndScreen.InjectKey(true, 0x5B);  // LWin up
+                        }
+                    }
+                    break;
+
+                case RemotePacketType.Disconnect:
+                    StopStreaming();
+                    _viewerAuthenticated = false;
+                    RaiseViewerDisconnected();
+                    RaiseStatus("Viewer ended the session.");
+                    break;
+            }
+        }
+
+        private void StartStreaming(CancellationToken parentToken)
+        {
+            StopStreaming();
+            _streamCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
+            var stToken = _streamCts.Token;
+
+            var unused = Task.Run(async () =>
+            {
+                int lastHash = 0;
+                int idleTicks = 0;
+                while (!stToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    bool errored = false;
+                    try
+                    {
+                        int sw, sh;
+                        byte[] jpeg = NativeInputAndScreen.CapturePrimaryScreenJpeg(_quality, out sw, out sh);
+
+                        // Simple fast hash so idle screens don't burn bandwidth, while still sending keyframes periodically
+                        int h = QuickSampleHash(jpeg);
+                        if (h == lastHash && idleTicks < 12)
+                        {
+                            idleTicks++;
+                            await Task.Delay(90, stToken).ConfigureAwait(false);
+                            continue;
+                        }
+                        lastHash = h;
+                        idleTicks = 0;
+
+                        byte[] payload = PacketCodec.EncodeScreenFrame(sw, sh, jpeg);
+                        await SendEncryptedAsync(RemotePacketType.ScreenFrame, payload, stToken).ConfigureAwait(false);
+                        await Task.Delay(55, stToken).ConfigureAwait(false); // ~12-16 FPS smooth target
+                    }
+                    catch (TaskCanceledException) { break; }
+                    catch
+                    {
+                        errored = true;
+                    }
+
+                    if (errored)
+                    {
+                        try { await Task.Delay(250, stToken).ConfigureAwait(false); }
+                        catch (TaskCanceledException) { break; }
+                    }
+                }
+            }, stToken);
+        }
+
+        private static int QuickSampleHash(byte[] data)
+        {
+            if (data == null || data.Length == 0) return 0;
+            int hash = data.Length;
+            int step = Math.Max(1, data.Length / 64);
+            for (int i = 0; i < data.Length; i += step)
+                hash = (hash * 31) ^ data[i];
+            return hash;
+        }
+
+        private void StopStreaming()
+        {
+            if (_streamCts != null)
+            {
+                try { _streamCts.Cancel(); } catch { }
+                _streamCts.Dispose();
+                _streamCts = null;
+            }
+        }
+
+        private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
+            byte[] encrypted = _cipher.EncryptPacket(type, payload);
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private async Task SendControlTextAsync(string json, CancellationToken token)
+        {
+            if (_ws == null || _ws.State != WebSocketState.Open) return;
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (_ws != null && _ws.State == WebSocketState.Open)
+                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private static byte[] BuildAuthResultPayload(bool accepted, string message)
+        {
+            byte[] msgBytes = Encoding.UTF8.GetBytes(message ?? "");
+            byte[] buf = new byte[1 + msgBytes.Length];
+            buf[0] = (byte)(accepted ? 1 : 0);
+            Buffer.BlockCopy(msgBytes, 0, buf, 1, msgBytes.Length);
+            return buf;
+        }
+
+        private void RaiseStatus(string msg) { var h = StatusChanged; if (h != null) h(msg); }
+        private void RaiseViewerConnected(string name) { var h = ViewerConnected; if (h != null) h(name); }
+        private void RaiseViewerDisconnected() { var h = ViewerDisconnected; if (h != null) h(); }
+
+        public void Stop()
+        {
+            IsRunning = false;
+            _viewerAuthenticated = false;
+            StopStreaming();
+            if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
+            if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            _cipher.Dispose();
+            _sendLock.Dispose();
+        }
+    }
+}

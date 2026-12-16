@@ -363,6 +363,56 @@ public static class TestRunner
             Assert(eofPropagated, "Host local_closed cleanly propagates EOF to client TCP socket without hanging");
         }
 
+        // 14. TeamViewer-style Partner ID, PIN, E2E AES-256+HMAC-SHA256 cipher, and PacketCodec tests
+        string pid = RemoteProtocol.GeneratePartnerId();
+        string pin = RemoteProtocol.GenerateSessionPin();
+        Assert(RemoteProtocol.IsValidPartnerId(pid) && pid.Length == 11, "Generated 9-digit formatted Partner ID valid");
+        Assert(RemoteProtocol.IsValidPin(pin) && pin.Length == 6, "Generated 6-digit Session PIN valid");
+        string derivedRoom = RemoteProtocol.DeriveRelayRoomToken(pid);
+        Assert(RelayHelper.IsValidRoomToken(derivedRoom) && !derivedRoom.Contains(RemoteProtocol.NormalizeDigits(pid)),
+            "Derived relay room token is valid 43-char hash and hides raw Partner ID");
+
+        string parsedId, parsedPin;
+        Assert(RemoteProtocol.TryParseSharedInviteText("ID: 482 915 307 | PIN: 739412", out parsedId, out parsedPin) &&
+               parsedId == "482 915 307" && parsedPin == "739412",
+            "Parsed 'ID: ... | PIN: ...' clipboard invite text cleanly");
+
+        using (var cipherOk = new E2ESessionCipher("482 915 307", "739412"))
+        using (var cipherWrong = new E2ESessionCipher("482 915 307", "000000"))
+        {
+            byte[] sampleJpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4 };
+            byte[] framePayload = PacketCodec.EncodeScreenFrame(1920, 1080, sampleJpeg);
+            byte[] encrypted = cipherOk.EncryptPacket(RemotePacketType.ScreenFrame, framePayload);
+
+            RemotePacketType decType;
+            byte[] decPayload;
+            Assert(cipherOk.TryDecryptPacket(encrypted, out decType, out decPayload) && decType == RemotePacketType.ScreenFrame,
+                "E2E AES-256+HMAC-SHA256 decrypts valid ScreenFrame");
+
+            int rw, rh; byte[] rjpg;
+            Assert(PacketCodec.TryDecodeScreenFrame(decPayload, out rw, out rh, out rjpg) && rw == 1920 && rh == 1080 && rjpg.Length == sampleJpeg.Length,
+                "ScreenFrame codec round-trips dimensions and JPEG bytes");
+
+            Assert(!cipherWrong.TryDecryptPacket(encrypted, out decType, out decPayload),
+                "E2E cipher rejects frame encrypted with wrong Session PIN");
+
+            byte[] tampered = (byte[])encrypted.Clone();
+            tampered[20] ^= 0xFF;
+            Assert(!cipherOk.TryDecryptPacket(tampered, out decType, out decPayload),
+                "E2E HMAC-SHA256 rejects tampered ciphertext");
+        }
+
+        byte[] mBytes = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, 32768, 16384, -120);
+        RemoteMouseAction mAct; ushort mx, my; int mw;
+        Assert(PacketCodec.TryDecodeMouseEvent(mBytes, out mAct, out mx, out my, out mw) &&
+               mAct == RemoteMouseAction.Wheel && mx == 32768 && my == 16384 && mw == -120,
+            "MouseEvent codec round-trips normalized coords and wheel delta");
+
+        byte[] kBytes = PacketCodec.EncodeKeyEvent(true, 0x41);
+        bool kUp; ushort kVk;
+        Assert(PacketCodec.TryDecodeKeyEvent(kBytes, out kUp, out kVk) && kUp && kVk == 0x41,
+            "KeyEvent codec round-trips key-up and VK code");
+
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }

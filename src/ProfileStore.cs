@@ -28,10 +28,17 @@ namespace SecureRdpManager
         [DataMember]
         public bool? AutoStartInternetShare { get; set; }
 
+        [DataMember]
+        public string PartnerId { get; set; }
+
+        [DataMember]
+        public bool? RequireConsentPrompt { get; set; }
+
         public AppSettings()
         {
             AutoCheckUpdates = true;
             AutoStartInternetShare = true;
+            RequireConsentPrompt = true;
             UpdateFeedUrl = AppVersion.DefaultUpdateFeedUrl;
             RelayServerUrl = AppVersion.DefaultRelayUrl;
             RelaySecret = AppVersion.DefaultRelaySecret;
