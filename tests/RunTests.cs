@@ -1126,6 +1126,22 @@ public static class TestRunner
             bool refused = false;
             try { SessionRecordingReader.Open(p3).Dispose(); } catch (InvalidDataException) { refused = true; }
             Assert(refused, "Files that aren't recordings are refused");
+
+            // System info packet
+            var si = SystemInfo.Decode(SystemInfo.Encode(new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("Windows", "Windows 11 Pro 24H2"),
+                new KeyValuePair<string, string>("Bad\tlabel", "line\nbreak"),
+                new KeyValuePair<string, string>("", "no label")
+            }));
+            Assert(si.Count == 2 && si[0].Key == "Windows" && si[0].Value == "Windows 11 Pro 24H2" && si[1].Key == "Badlabel" && si[1].Value == "linebreak",
+                "System info packet round-trips and strips control characters");
+            Assert(SystemInfo.FormatBytes(512) == "512 B" && SystemInfo.FormatBytes(1536) == "1.5 KB" && SystemInfo.FormatBytes(16.0 * 1024 * 1024 * 1024) == "16.0 GB" &&
+                   SystemInfo.FormatUptime(TimeSpan.FromMinutes(75)) == "1 h 15 min" && SystemInfo.FormatUptime(TimeSpan.FromHours(50)) == "2 d 2 h",
+                "System info sizes and uptime read naturally");
+            var collected = SystemInfo.Collect();
+            Assert(collected.Exists(kv => kv.Key == "Computer name") && SystemInfo.Encode(collected).Length <= SystemInfo.MaxPayloadBytes,
+                "System info collects without throwing and fits one packet");
         }
         catch (Exception ex)
         {
@@ -1468,6 +1484,55 @@ public static class TestRunner
                 for (int i = 0; i < 100; i++) { lock (recEvents) if (recEvents.Count >= 2) break; Thread.Sleep(20); }
             });
             host.ViewerRecordingChanged -= onRec;
+
+            // System info on request
+            List<KeyValuePair<string, string>> sysInfo = null;
+            RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestSystemInfo })).GetAwaiter().GetResult();
+                for (int i = 0; i < 200 && sysInfo == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.SystemInfo) sysInfo = SystemInfo.Decode(payload);
+                }
+            });
+            Assert(sysInfo != null && sysInfo.Exists(kv => kv.Key == "Computer name" && kv.Value == Environment.MachineName) &&
+                   sysInfo.Exists(kv => kv.Key == "OneLink version"), "Viewer gets the partner PC's system info on request");
+
+            // Per-session permissions: the host can turn off clipboard and file transfer
+            string clipGot = null;
+            Action<string> onClip = t => clipGot = t;
+            host.ClipboardTextReceived += onClip;
+            string fileRefusal = null;
+            bool sawNotice = false;
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.SetTransferPermissions(false, false);
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ClipboardText, TransferCodec.EncodeClipboardText("secret clipboard"))).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(7, 10, "a.txt"))).GetAwaiter().GetResult();
+                for (int i = 0; i < 200 && fileRefusal == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (!c.TryDecryptPacket(m, out type, out payload)) continue;
+                    if (type == RemotePacketType.HostNotice && Encoding.UTF8.GetString(payload).Contains("turned off clipboard")) sawNotice = true;
+                    uint id; byte dir; string reason;
+                    if (type == RemotePacketType.FileCancel && TransferCodec.TryDecodeFileCancel(payload, out id, out dir, out reason) && id == 7) fileRefusal = reason;
+                }
+                Thread.Sleep(200);
+            });
+            host.ClipboardTextReceived -= onClip;
+            Assert(r == "accepted" && fileRefusal != null && fileRefusal.Contains("turned off file transfer"), "Blocked file transfer refuses the viewer's file (" + (fileRefusal ?? "null") + ")");
+            Assert(clipGot == null, "Blocked clipboard ignores the viewer's clipboard");
+            Assert(sawNotice, "Viewer is told what the host turned off");
+            Assert(RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+            }) == "accepted" && host.ClipboardAllowed && host.FilesAllowed, "Every new session starts with clipboard and files allowed");
             lock (recEvents)
                 Assert(recEvents.Count == 2 && recEvents[0] && !recEvents[1], "Host hears when the viewer starts and stops recording");
 

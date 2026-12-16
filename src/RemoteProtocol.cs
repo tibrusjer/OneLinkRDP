@@ -29,7 +29,8 @@ namespace SecureRdpManager
         HostNotice = 33,    // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
         TotpRequired = 34,  // Host -> Viewer: unattended access also needs an authenticator code (answer with TotpCode)
         TotpCode = 35,      // Viewer -> Host: 6-digit authenticator code, ASCII
-        HostMacAddresses = 36 // Host -> Viewer after login: comma-separated MACs for Wake-on-LAN
+        HostMacAddresses = 36, // Host -> Viewer after login: comma-separated MACs for Wake-on-LAN
+        SystemInfo = 37     // Host -> Viewer, answer to RequestSystemInfo: "label TAB value" lines (see SystemInfo.cs)
     }
 
     /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>
@@ -91,6 +92,8 @@ namespace SecureRdpManager
         /// <summary>The viewer started / stopped recording the session (on the viewer's PC). The host shows it.</summary>
         public const byte RecordingStarted = 0x23;
         public const byte RecordingStopped = 0x24;
+        /// <summary>Viewer asks for the host's system info (packet 37 answers).</summary>
+        public const byte RequestSystemInfo = 0x25;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>

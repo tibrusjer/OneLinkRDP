@@ -518,6 +518,12 @@ namespace SecureRdpManager
                     if (e != null && text != null) e.SendNotice(text);
                     break;
                 }
+                case "permissions":
+                {
+                    var e = _engine;
+                    if (e != null) e.SetTransferPermissions(AgentProtocol.Bool(m, "clipboard"), AgentProtocol.Bool(m, "files"));
+                    break;
+                }
                 case "pauseInput":
                 {
                     var e = _engine;
@@ -705,6 +711,7 @@ namespace SecureRdpManager
             {
                 e.ClearSessionPin(); // unattended access keeps running; only the PIN goes
                 e.SetInputPaused(false); // a pause belonged to the window's session bar
+                e.SetTransferPermissions(true, true);
             }
             else { try { e.Dispose(); } catch { } }
         }
@@ -903,6 +910,14 @@ namespace SecureRdpManager
             if (string.IsNullOrEmpty(text)) return;
             var m = AgentProtocol.Msg("notice");
             m["text"] = text;
+            try { Send(m); } catch { }
+        }
+
+        public void SetTransferPermissions(bool clipboard, bool files)
+        {
+            var m = AgentProtocol.Msg("permissions");
+            m["clipboard"] = clipboard;
+            m["files"] = files;
             try { Send(m); } catch { }
         }
 

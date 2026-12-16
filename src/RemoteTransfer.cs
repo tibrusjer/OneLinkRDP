@@ -557,6 +557,12 @@ namespace SecureRdpManager
         /// <summary>Cancels every transfer in both directions (session ended). Partial files are deleted.</summary>
         public void CancelAll(string reason)
         {
+            CancelAll(reason, false);
+        }
+
+        /// <summary>Cancels every transfer; with <paramref name="notifyPeer"/> the other side is told why.</summary>
+        public void CancelAll(string reason, bool notifyPeer)
+        {
             List<Incoming> incoming;
             List<CancellationTokenSource> outgoing;
             lock (_lock)
@@ -564,7 +570,7 @@ namespace SecureRdpManager
                 incoming = new List<Incoming>(_incoming.Values);
                 outgoing = new List<CancellationTokenSource>(_outgoing.Values);
             }
-            foreach (var inc in incoming) AbortIncoming(inc, reason, false);
+            foreach (var inc in incoming) AbortIncoming(inc, reason, notifyPeer);
             foreach (var cts in outgoing)
             {
                 try { cts.Cancel(); } catch (ObjectDisposedException) { }

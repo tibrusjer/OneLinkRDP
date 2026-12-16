@@ -217,6 +217,14 @@ namespace SecureRdpManager
             winKeyItem.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
             moreMenu.Items.Add(winKeyItem);
 
+            var infoItem = new MenuItem { Header = "System info of the partner PC..." };
+            infoItem.Click += (s, e) =>
+            {
+                if (!_authenticated) return;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestSystemInfo });
+            };
+            moreMenu.Items.Add(infoItem);
+
             _recItem = new MenuItem { Header = "Record this session", IsCheckable = true };
             _recItem.Click += (s, e) => { if (_recItem.IsChecked) StartRecording(); else StopRecording(null); };
             moreMenu.Items.Add(_recItem);
@@ -814,6 +822,12 @@ namespace SecureRdpManager
                                 if (noticeOp == null) continue;
                             }
                         }
+                        else if (type == RemotePacketType.SystemInfo)
+                        {
+                            List<KeyValuePair<string, string>> info = SystemInfo.Decode(payload);
+                            var infoOp = Dispatcher.BeginInvoke(new Action(() => ShowSystemInfo(info)));
+                            if (infoOp == null) continue;
+                        }
                         else if (type == RemotePacketType.HostMacAddresses)
                         {
                             List<string> macs = WakeOnLan.DecodeList(payload);
@@ -1357,6 +1371,50 @@ namespace SecureRdpManager
             {
                 _sendLock.Release();
             }
+        }
+
+        private void ShowSystemInfo(List<KeyValuePair<string, string>> info)
+        {
+            if (info.Count == 0) { ShowHostNotice("No system info was sent."); return; }
+            var w = new Window
+            {
+                Title = "System info: " + (string.IsNullOrWhiteSpace(_remoteName) ? _partnerId : _remoteName),
+                Width = 560,
+                SizeToContent = SizeToContent.Height,
+                MaxHeight = 700,
+                ResizeMode = ResizeMode.CanResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var grid = new Grid { Margin = new Thickness(20, 16, 20, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var text = new StringBuilder();
+            for (int i = 0; i < info.Count; i++)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var label = new TextBlock { Text = info[i].Key, Foreground = UiTheme.TextMuted, FontSize = 12.5, Margin = new Thickness(0, 3, 16, 3) };
+                var value = new TextBox
+                {
+                    Text = info[i].Value, IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent,
+                    Foreground = UiTheme.TextPrimary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 3)
+                };
+                Grid.SetRow(label, i); Grid.SetRow(value, i); Grid.SetColumn(value, 1);
+                grid.Children.Add(label); grid.Children.Add(value);
+                text.Append(info[i].Key).Append(": ").Append(info[i].Value).Append("\r\n");
+            }
+            var copy = UiTheme.CreateSecondaryButton("Copy all");
+            copy.Padding = new Thickness(12, 5, 12, 5);
+            copy.HorizontalAlignment = HorizontalAlignment.Right;
+            copy.Margin = new Thickness(20, 4, 20, 16);
+            copy.Click += (s, e) => { try { Clipboard.SetText(text.ToString()); } catch { } };
+            var stack = new StackPanel();
+            stack.Children.Add(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 600 });
+            stack.Children.Add(copy);
+            w.Content = stack;
+            w.Show();
         }
 
         // ---- SESSION RECORDING ----

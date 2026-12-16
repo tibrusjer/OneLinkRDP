@@ -47,6 +47,8 @@ namespace SecureRdpManager
         void SendChat(string text);
         /// <summary>Pauses (or resumes) the viewer's mouse and keyboard. The viewer keeps seeing the screen.</summary>
         void SetInputPaused(bool paused);
+        /// <summary>Allows or blocks the shared clipboard and file transfer for this session (both allowed at each login).</summary>
+        void SetTransferPermissions(bool clipboard, bool files);
         /// <summary>The viewer asked for privacy mode on (true) or off. Only raised for unattended sessions.</summary>
         event Action<bool> PrivacyModeRequested;
         /// <summary>The viewer started (true) or stopped recording the session on their PC.</summary>
@@ -439,6 +441,8 @@ namespace SecureRdpManager
         public Func<bool> RestartHandler { get; set; }
 
         private volatile bool _inputPaused;
+        private volatile bool _clipboardBlocked;
+        private volatile bool _filesBlocked;
 
         /// <summary>Optional second factor for unattended-password sessions (RFC 6238 secret). Null = off.</summary>
         public byte[] UnattendedTotpSecret { get; set; }
@@ -447,6 +451,21 @@ namespace SecureRdpManager
         private long _lastTotpStep = -1;
 
         public bool InputPaused { get { return _inputPaused; } }
+
+        public bool ClipboardAllowed { get { return !_clipboardBlocked; } }
+        public bool FilesAllowed { get { return !_filesBlocked; } }
+
+        public void SetTransferPermissions(bool clipboard, bool files)
+        {
+            bool changed = _clipboardBlocked == clipboard || _filesBlocked == files;
+            _clipboardBlocked = !clipboard;
+            _filesBlocked = !files;
+            if (!changed) return;
+            if (!files) _transfers.CancelAll("The person at the partner PC turned off file transfer.", true);
+            SendNotice("The person at the partner PC " + (clipboard && files ? "allowed clipboard sync and file transfer." :
+                !clipboard && !files ? "turned off clipboard sync and file transfer." :
+                clipboard ? "allowed clipboard sync and turned off file transfer." : "turned off clipboard sync and allowed file transfer."));
+        }
 
         public void SetInputPaused(bool paused)
         {
@@ -547,7 +566,7 @@ namespace SecureRdpManager
         /// <summary>Sends text copied on this PC to the connected viewer's clipboard.</summary>
         public void SendClipboardText(string text)
         {
-            if (!_viewerAuthenticated || string.IsNullOrEmpty(text) || _cts == null) return;
+            if (!_viewerAuthenticated || string.IsNullOrEmpty(text) || _cts == null || _clipboardBlocked) return;
             byte[] payload = TransferCodec.EncodeClipboardText(text);
             if (payload.Length > TransferCodec.MaxClipboardBytes) return;
             var token = _cts.Token;
@@ -797,6 +816,15 @@ namespace SecureRdpManager
             if (!_viewerAuthenticated)
                 return;
 
+            if (type == RemotePacketType.FileOffer && _filesBlocked)
+            {
+                uint offerId; long offerSize; string offerName;
+                if (TransferCodec.TryDecodeFileOffer(payload, out offerId, out offerSize, out offerName))
+                    await SendEncryptedAsync(RemotePacketType.FileCancel, TransferCodec.EncodeFileCancel(offerId, TransferCodec.CancelByReceiver,
+                        "The person at the partner PC turned off file transfer."), token).ConfigureAwait(false);
+                return;
+            }
+
             if (_transfers.HandlePacket(type, payload))
                 return;
 
@@ -812,6 +840,7 @@ namespace SecureRdpManager
                     break;
 
                 case RemotePacketType.ClipboardText:
+                    if (_clipboardBlocked) break;
                     string clipText;
                     if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
                     {
@@ -878,6 +907,11 @@ namespace SecureRdpManager
                                 RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.RequestSystemInfo)
+                        {
+                            byte[] info = await Task.Run(() => SystemInfo.Encode(SystemInfo.Collect())).ConfigureAwait(false);
+                            await SendEncryptedAsync(RemotePacketType.SystemInfo, info, token).ConfigureAwait(false);
                         }
                         else if (cmd == RemoteControlCommand.RecordingStarted || cmd == RemoteControlCommand.RecordingStopped)
                         {
@@ -1038,6 +1072,8 @@ namespace SecureRdpManager
         private async Task CompleteLoginAsync(string viewerName, CancellationToken token)
         {
             _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
+            _clipboardBlocked = false;
+            _filesBlocked = false;
             _viewerAuthenticated = true;
             byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
             await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);

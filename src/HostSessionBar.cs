@@ -18,6 +18,8 @@ namespace SecureRdpManager
         public event Action ChatRequested;
         /// <summary>Argument: true = pause the viewer's mouse and keyboard, false = give control back.</summary>
         public event Action<bool> PauseInputRequested;
+        /// <summary>(clipboard allowed, files allowed)</summary>
+        public event Action<bool, bool> PermissionsChanged;
 
         private readonly TextBlock _transferText;
 
@@ -91,6 +93,27 @@ namespace SecureRdpManager
                 if (h != null) h(paused);
             };
             row.Children.Add(pauseBtn);
+
+            var allowMenu = new ContextMenu();
+            var clipItem = new MenuItem { Header = "Shared clipboard", IsCheckable = true, IsChecked = true };
+            var filesItem = new MenuItem { Header = "File transfer", IsCheckable = true, IsChecked = true };
+            RoutedEventHandler permChanged = (s, e) =>
+            {
+                var h = PermissionsChanged;
+                if (h != null) h(clipItem.IsChecked, filesItem.IsChecked);
+            };
+            clipItem.Click += permChanged;
+            filesItem.Click += permChanged;
+            allowMenu.Items.Add(clipItem);
+            allowMenu.Items.Add(filesItem);
+            var allowBtn = UiTheme.CreateSecondaryButton("Allow \u25BE");
+            allowBtn.Padding = new Thickness(10, 4, 10, 4);
+            allowBtn.FontSize = 11.5;
+            allowBtn.Margin = new Thickness(0, 0, 6, 0);
+            allowBtn.ToolTip = "Choose what the partner may use in this session";
+            allowBtn.ContextMenu = allowMenu;
+            allowBtn.Click += (s, e) => { allowMenu.PlacementTarget = allowBtn; allowMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; allowMenu.IsOpen = true; };
+            row.Children.Add(allowBtn);
 
             var stopBtn = UiTheme.CreateDangerButton("Stop Session");
             stopBtn.Padding = new Thickness(10, 4, 10, 4);

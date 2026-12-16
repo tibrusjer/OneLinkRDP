@@ -1156,6 +1156,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 if (_screenHost != null) _screenHost.SetInputPaused(paused);
                 SetStatus(paused ? "Paused the partner's mouse and keyboard." : "Gave the partner back mouse and keyboard control.");
             };
+            _sessionBar.PermissionsChanged += (clipboard, files) =>
+            {
+                if (_screenHost != null) _screenHost.SetTransferPermissions(clipboard, files);
+                SetStatus("Partner may use: " + (clipboard ? "clipboard" : "no clipboard") + ", " + (files ? "file transfer" : "no file transfer") + ".");
+            };
             _sessionBar.StopRequested += async () =>
             {
                 if (_screenHost != null)
