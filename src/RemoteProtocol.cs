@@ -27,7 +27,9 @@ namespace SecureRdpManager
         HostCapabilities = 15, // Host -> Viewer: uint32 HostCapability flags (sent after EnableRegionUpdates and on change)
         VideoFrame = 16,    // Host -> Viewer: H.264 game-mode frame (see VideoFrameHeader / PacketCodec.EncodeVideoFrame)
         Ping = 17,          // Host -> Viewer: int64 host timestamp (ms); the viewer echoes it back unchanged (round-trip time)
-        AudioFrame = 18     // Host -> Viewer: game sound, one raw AAC-LC frame (see PacketCodec.EncodeAudioFrame)
+        AudioFrame = 18,    // Host -> Viewer: game sound, one raw AAC-LC frame (see PacketCodec.EncodeAudioFrame)
+        DirectOffer = 19,   // Host -> Viewer: token + addresses for a direct TCP link (see DirectLink.EncodeOffer)
+        DirectSwitch = 20   // Either side: last packet over the relay; everything after it uses the direct link
     }
 
     /// <summary>First byte of a ControlCommand payload.</summary>
@@ -51,6 +53,8 @@ namespace SecureRdpManager
         /// <summary>Viewer wants the host's sound (only sent when HostCapability.Audio is set).</summary>
         public const byte EnableAudio = 0x15;
         public const byte DisableAudio = 0x16;
+        /// <summary>Viewer can use a direct link (only sent when HostCapability.Direct is set).</summary>
+        public const byte RequestDirect = 0x17;
     }
 
     /// <summary>Flags in a HostCapabilities packet. Viewers only use features the host announced.</summary>
@@ -64,6 +68,8 @@ namespace SecureRdpManager
         public const uint VideoActive = 4;
         /// <summary>Host can capture and send its sound (AAC).</summary>
         public const uint Audio = 8;
+        /// <summary>Host can offer a direct TCP link that skips the relay.</summary>
+        public const uint Direct = 16;
     }
 
     /// <summary>Metadata in front of every H.264 game-mode frame.</summary>

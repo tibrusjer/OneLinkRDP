@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -93,6 +94,13 @@ namespace SecureRdpManager
         private int _aacRate;
         private WaveOutPlayer _player;
         private bool _soundFailed;
+
+        // Direct link to the host (skips the relay once both sides switch)
+        private TcpClient _directClient;
+        private volatile NetworkStream _directStream;
+        private volatile bool _directSend;
+        private bool _directRequested;
+        private volatile string _endReason;
         private Border _hintBanner;
         private TextBlock _hintText;
         private DispatcherTimer _hintTimer;
@@ -463,7 +471,7 @@ namespace SecureRdpManager
                 var op = Dispatcher.BeginInvoke(new Action(() =>
                 {
                     SetStatusPill("● Disconnected", false);
-                    UpdateOverlay("Connection Closed", ex.Message);
+                    UpdateOverlay("Connection Closed", _endReason ?? ex.Message);
                 }));
                 if (op == null) return;
             }
@@ -586,173 +594,197 @@ namespace SecureRdpManager
                     }
                     else if (res.MessageType == WebSocketMessageType.Binary)
                     {
-                        byte[] raw = ms.ToArray();
-                        E2ESessionCipher session = _session;
-                        if (session == null)
-                        {
-                            await HandleHandshakeFrameAsync(raw, token);
-                            continue;
-                        }
-
-                        RemotePacketType type;
-                        byte[] payload;
-                        if (!session.TryDecryptPacket(raw, out type, out payload))
-                        {
-                            throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
-                        }
-
-                        if (type == RemotePacketType.AuthResult)
-                        {
-                            bool ok = payload.Length > 0 && payload[0] == 1;
-                            string msg = payload.Length > 1 ? Encoding.UTF8.GetString(payload, 1, payload.Length - 1) : "";
-                            if (!ok)
-                                throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
-                            _authenticated = true;
-
-                            await Dispatcher.InvokeAsync(() =>
-                            {
-                                Title = AppVersion.ProductName + " — " + (string.IsNullOrWhiteSpace(msg) ? _partnerId : msg) + " (" + _partnerId + ")";
-                                SetStatusPill("● Live (" + relayHost + ")", true);
-                                _overlayPanel.Visibility = Visibility.Collapsed;
-                            });
-
-                            // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames
-                            await SendEncryptedAsync(RemotePacketType.ControlCommand,
-                                new byte[] { RemoteControlCommand.EnableRegionUpdates }, token).ConfigureAwait(false);
-                        }
-                        else if (type == RemotePacketType.ScreenFrame)
-                        {
-                            int sw, sh;
-                            byte[] jpeg;
-                            if (PacketCodec.TryDecodeScreenFrame(payload, out sw, out sh, out jpeg))
-                            {
-                                BitmapImage bmp = DecodeJpegOffThread(jpeg);
-                                if (bmp != null)
-                                {
-                                    _framesInWindow++;
-                                    _bytesInWindow += raw.Length;
-                                    string statsLine = null;
-                                    double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
-                                    if (elapsed >= 1.5)
-                                    {
-                                        double fps = _framesInWindow / elapsed;
-                                        double kbps = (_bytesInWindow / 1024.0) / elapsed;
-                                        statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} fps  •  {4:0} KB/s  •  E2E AES-256",
-                                            _partnerId, sw, sh, fps, kbps);
-                                        _framesInWindow = 0;
-                                        _bytesInWindow = 0;
-                                        _statsWindowStart = DateTime.UtcNow;
-                                    }
-
-                                    var op = Dispatcher.BeginInvoke(new Action(() =>
-                                    {
-                                        _canvasBitmap = null;
-                                        _cursorShape.Visibility = Visibility.Collapsed;
-                                        _screenSurface.Width = bmp.PixelWidth;
-                                        _screenSurface.Height = bmp.PixelHeight;
-                                        _screenImage.Source = bmp;
-                                        if (_overlayPanel.Visibility == Visibility.Visible)
-                                            _overlayPanel.Visibility = Visibility.Collapsed;
-                                        if (statsLine != null)
-                                            _statsText.Text = statsLine;
-                                    }));
-                                    if (op == null) return;
-                                }
-                            }
-                        }
-                        else if (type == RemotePacketType.ScreenUpdate)
-                        {
-                            ScreenUpdate upd;
-                            if (PacketCodec.TryDecodeScreenUpdate(payload, out upd))
-                            {
-                                // JPEG decoding stays on this background thread; the UI thread only blits pixels
-                                var decoded = new List<KeyValuePair<ScreenRegion, byte[]>>(upd.Regions.Count);
-                                for (int i = 0; i < upd.Regions.Count; i++)
-                                {
-                                    byte[] px = DecodeRegionPixels(upd.Regions[i]);
-                                    if (px != null) decoded.Add(new KeyValuePair<ScreenRegion, byte[]>(upd.Regions[i], px));
-                                }
-
-                                if (upd.Regions.Count > 0) _framesInWindow++;
-                                _bytesInWindow += raw.Length;
-                                string statsLine = null;
-                                double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
-                                if (elapsed >= 1.5)
-                                {
-                                    double fps = _framesInWindow / elapsed;
-                                    double kbps = (_bytesInWindow / 1024.0) / elapsed;
-                                    statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} updates/s  •  {4:0} KB/s  •  E2E AES-256",
-                                        _partnerId, upd.SourceWidth, upd.SourceHeight, fps, kbps);
-                                    _framesInWindow = 0;
-                                    _bytesInWindow = 0;
-                                    _statsWindowStart = DateTime.UtcNow;
-                                }
-
-                                var op = Dispatcher.BeginInvoke(new Action(() => ApplyScreenUpdate(upd, decoded, statsLine)));
-                                if (op == null) return;
-                            }
-                        }
-                        else if (type == RemotePacketType.HostCapabilities)
-                        {
-                            uint caps;
-                            if (PacketCodec.TryDecodeHostCapabilities(payload, out caps))
-                            {
-                                _hostCaps = caps;
-                                if ((caps & HostCapability.VideoH264) != 0 && !_decoderAvailable && !_viewerDecodeFailed)
-                                    _decoderAvailable = H264Decoder.IsAvailable();
-                                var op = Dispatcher.BeginInvoke(new Action(ApplyHostCapabilities));
-                                if (op == null) return;
-                            }
-                        }
-                        else if (type == RemotePacketType.Ping)
-                        {
-                            // Echo straight away (not through the input queue) so the host measures the network, not us
-                            await SendEncryptedAsync(RemotePacketType.Ping, payload, token).ConfigureAwait(false);
-                        }
-                        else if (type == RemotePacketType.AudioFrame)
-                        {
-                            HandleAudioFrame(payload);
-                        }
-                        else if (type == RemotePacketType.VideoFrame)
-                        {
-                            HandleVideoFrame(payload, raw.Length);
-                        }
-                        else if (type == RemotePacketType.MonitorList)
-                        {
-                            List<MonitorDescriptor> monitors;
-                            int active;
-                            if (PacketCodec.TryDecodeMonitorList(payload, out monitors, out active))
-                            {
-                                var op = Dispatcher.BeginInvoke(new Action(() => ApplyMonitorList(monitors, active)));
-                                if (op == null) return;
-                            }
-                        }
-                        else if (type == RemotePacketType.Disconnect)
-                        {
-                            throw new IOException("Partner PC stopped the remote control session.");
-                        }
-                        else if (!_authenticated)
-                        {
-                            // Clipboard and files are only accepted once the host has approved the session.
-                        }
-                        else if (type == RemotePacketType.ClipboardText)
-                        {
-                            string clipText;
-                            if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
-                            {
-                                var clipOp = Dispatcher.BeginInvoke(new Action(() =>
-                                {
-                                    if (_clipboard != null) _clipboard.SetFromRemote(clipText);
-                                }));
-                                if (clipOp == null) continue;
-                            }
-                        }
-                        else if (FileTransferManager.IsTransferPacket(type))
-                        {
-                            _transfers.HandlePacket(type, payload);
-                        }
+                        await HandleBinaryFrameAsync(ms.ToArray(), relayHost, token).ConfigureAwait(false);
                     }
                 }
+            }
+        }
+
+        /// <summary>One binary frame from the relay or the direct connection.</summary>
+        private async Task HandleBinaryFrameAsync(byte[] raw, string relayHost, CancellationToken token)
+        {
+            E2ESessionCipher session = _session;
+            if (session == null)
+            {
+                await HandleHandshakeFrameAsync(raw, token);
+                return;
+            }
+
+            RemotePacketType type;
+            byte[] payload;
+            if (!session.TryDecryptPacket(raw, out type, out payload))
+            {
+                throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
+            }
+
+            if (type == RemotePacketType.AuthResult)
+            {
+                bool ok = payload.Length > 0 && payload[0] == 1;
+                string msg = payload.Length > 1 ? Encoding.UTF8.GetString(payload, 1, payload.Length - 1) : "";
+                if (!ok)
+                    throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
+                _authenticated = true;
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    Title = AppVersion.ProductName + " — " + (string.IsNullOrWhiteSpace(msg) ? _partnerId : msg) + " (" + _partnerId + ")";
+                    SetStatusPill("● Live (" + relayHost + ")", true);
+                    _overlayPanel.Visibility = Visibility.Collapsed;
+                });
+
+                // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames
+                await SendEncryptedAsync(RemotePacketType.ControlCommand,
+                    new byte[] { RemoteControlCommand.EnableRegionUpdates }, token).ConfigureAwait(false);
+            }
+            else if (type == RemotePacketType.ScreenFrame)
+            {
+                int sw, sh;
+                byte[] jpeg;
+                if (PacketCodec.TryDecodeScreenFrame(payload, out sw, out sh, out jpeg))
+                {
+                    BitmapImage bmp = DecodeJpegOffThread(jpeg);
+                    if (bmp != null)
+                    {
+                        _framesInWindow++;
+                        _bytesInWindow += raw.Length;
+                        string statsLine = null;
+                        double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+                        if (elapsed >= 1.5)
+                        {
+                            double fps = _framesInWindow / elapsed;
+                            double kbps = (_bytesInWindow / 1024.0) / elapsed;
+                            statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} fps  •  {4:0} KB/s  •  E2E AES-256",
+                                _partnerId, sw, sh, fps, kbps);
+                            _framesInWindow = 0;
+                            _bytesInWindow = 0;
+                            _statsWindowStart = DateTime.UtcNow;
+                        }
+
+                        var op = Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            _canvasBitmap = null;
+                            _cursorShape.Visibility = Visibility.Collapsed;
+                            _screenSurface.Width = bmp.PixelWidth;
+                            _screenSurface.Height = bmp.PixelHeight;
+                            _screenImage.Source = bmp;
+                            if (_overlayPanel.Visibility == Visibility.Visible)
+                                _overlayPanel.Visibility = Visibility.Collapsed;
+                            if (statsLine != null)
+                                _statsText.Text = statsLine;
+                        }));
+                        if (op == null) return;
+                    }
+                }
+            }
+            else if (type == RemotePacketType.ScreenUpdate)
+            {
+                ScreenUpdate upd;
+                if (PacketCodec.TryDecodeScreenUpdate(payload, out upd))
+                {
+                    // JPEG decoding stays on this background thread; the UI thread only blits pixels
+                    var decoded = new List<KeyValuePair<ScreenRegion, byte[]>>(upd.Regions.Count);
+                    for (int i = 0; i < upd.Regions.Count; i++)
+                    {
+                        byte[] px = DecodeRegionPixels(upd.Regions[i]);
+                        if (px != null) decoded.Add(new KeyValuePair<ScreenRegion, byte[]>(upd.Regions[i], px));
+                    }
+
+                    if (upd.Regions.Count > 0) _framesInWindow++;
+                    _bytesInWindow += raw.Length;
+                    string statsLine = null;
+                    double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+                    if (elapsed >= 1.5)
+                    {
+                        double fps = _framesInWindow / elapsed;
+                        double kbps = (_bytesInWindow / 1024.0) / elapsed;
+                        statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} updates/s  •  {4:0} KB/s  •  E2E AES-256",
+                            _partnerId, upd.SourceWidth, upd.SourceHeight, fps, kbps);
+                        _framesInWindow = 0;
+                        _bytesInWindow = 0;
+                        _statsWindowStart = DateTime.UtcNow;
+                    }
+
+                    var op = Dispatcher.BeginInvoke(new Action(() => ApplyScreenUpdate(upd, decoded, statsLine)));
+                    if (op == null) return;
+                }
+            }
+            else if (type == RemotePacketType.HostCapabilities)
+            {
+                uint caps;
+                if (PacketCodec.TryDecodeHostCapabilities(payload, out caps))
+                {
+                    _hostCaps = caps;
+                    if ((caps & HostCapability.VideoH264) != 0 && !_decoderAvailable && !_viewerDecodeFailed)
+                        _decoderAvailable = H264Decoder.IsAvailable();
+                    var op = Dispatcher.BeginInvoke(new Action(ApplyHostCapabilities));
+                    if (op == null) return;
+                }
+            }
+            else if (type == RemotePacketType.Ping)
+            {
+                // Echo straight away (not through the input queue) so the host measures the network, not us
+                await SendEncryptedAsync(RemotePacketType.Ping, payload, token).ConfigureAwait(false);
+            }
+            else if (type == RemotePacketType.DirectOffer)
+            {
+                byte[] dtoken; List<System.Net.IPEndPoint> cands;
+                if (_directClient == null && DirectLink.TryDecodeOffer(payload, out dtoken, out cands))
+                {
+                    var unusedDirect = Task.Run(() => TryDirectAsync(cands, dtoken, token));
+                }
+            }
+            else if (type == RemotePacketType.DirectSwitch)
+            {
+                // Host's last relay packet: everything else arrives over the direct link
+                NetworkStream ds = _directStream;
+                if (ds != null)
+                {
+                    var unusedRead = Task.Run(() => DirectReadLoopAsync(ds, relayHost, token));
+                    var pillOp = Dispatcher.BeginInvoke(new Action(() => SetStatusPill("● Live (direct)", true)));
+                    if (pillOp == null) return;
+                }
+            }
+            else if (type == RemotePacketType.AudioFrame)
+            {
+                HandleAudioFrame(payload);
+            }
+            else if (type == RemotePacketType.VideoFrame)
+            {
+                HandleVideoFrame(payload, raw.Length);
+            }
+            else if (type == RemotePacketType.MonitorList)
+            {
+                List<MonitorDescriptor> monitors;
+                int active;
+                if (PacketCodec.TryDecodeMonitorList(payload, out monitors, out active))
+                {
+                    var op = Dispatcher.BeginInvoke(new Action(() => ApplyMonitorList(monitors, active)));
+                    if (op == null) return;
+                }
+            }
+            else if (type == RemotePacketType.Disconnect)
+            {
+                throw new IOException("Partner PC stopped the remote control session.");
+            }
+            else if (!_authenticated)
+            {
+                // Clipboard and files are only accepted once the host has approved the session.
+            }
+            else if (type == RemotePacketType.ClipboardText)
+            {
+                string clipText;
+                if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
+                {
+                    var clipOp = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (_clipboard != null) _clipboard.SetFromRemote(clipText);
+                    }));
+                    if (clipOp == null) return;
+                }
+            }
+            else if (FileTransferManager.IsTransferPacket(type))
+            {
+                _transfers.HandlePacket(type, payload);
             }
         }
 
@@ -1154,12 +1186,51 @@ namespace SecureRdpManager
             if (!active && !_gameModeRequested) _gameModeBtn.Content = "Game mode: Off";
             if (active) _gameModeRequested = true;
             _lockMouseBtn.Visibility = (caps & HostCapability.RelativeMouse) != 0 ? Visibility.Visible : Visibility.Collapsed;
+            if ((caps & HostCapability.Direct) != 0 && !_directRequested)
+            {
+                _directRequested = true;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestDirect });
+            }
             bool canSound = (caps & HostCapability.Audio) != 0 && !_soundFailed;
             _soundBtn.Visibility = canSound ? Visibility.Visible : Visibility.Collapsed;
             if (canSound && _soundWanted && !_soundRequested)
             {
                 _soundRequested = true;
                 SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableAudio });
+            }
+        }
+
+        /// <summary>Connects straight to the host; on success the next packet we send over the relay is the switch marker.</summary>
+        private async Task TryDirectAsync(List<System.Net.IPEndPoint> candidates, byte[] dtoken, CancellationToken token)
+        {
+            try
+            {
+                TcpClient client = await DirectLink.ConnectAsync(candidates, dtoken, 4000, token).ConfigureAwait(false);
+                if (client == null || token.IsCancellationRequested) { if (client != null) client.Close(); return; }
+                _directClient = client;
+                _directStream = client.GetStream();
+                EnqueuePacket(new OutgoingPacket { Type = RemotePacketType.DirectSwitch, Payload = new byte[0] });
+            }
+            catch { }
+        }
+
+        private async Task DirectReadLoopAsync(NetworkStream stream, string relayHost, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    byte[] frame = await DirectLink.ReadFrameAsync(stream, token).ConfigureAwait(false);
+                    if (frame == null) throw new IOException("Partner PC closed the direct connection.");
+                    await HandleBinaryFrameAsync(frame, relayHost, token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested) return;
+                _endReason = ex is IOException ? ex.Message : "Direct connection lost: " + ex.Message;
+                // Ending the relay socket ends the session through the normal path
+                try { var ws = _ws; if (ws != null) ws.Abort(); } catch { }
             }
         }
 
@@ -1599,7 +1670,9 @@ namespace SecureRdpManager
             {
                 // Encrypt under the send lock so sequence numbers reach the wire in order.
                 byte[] enc = session.EncryptPacket(type, payload);
-                await ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                NetworkStream direct = _directStream;
+                if (_directSend && direct != null) await DirectLink.WriteFrameAsync(direct, enc, token).ConfigureAwait(false);
+                else await ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
             finally
             {
@@ -1617,8 +1690,16 @@ namespace SecureRdpManager
                 E2ESessionCipher session = _session;
                 if (session == null) return;
                 byte[] enc = session.EncryptPacket(type, payload);
-                if (_ws != null && _ws.State == WebSocketState.Open)
+                NetworkStream direct = _directStream;
+                if (_directSend && direct != null)
+                {
+                    await DirectLink.WriteFrameAsync(direct, enc, token).ConfigureAwait(false);
+                }
+                else if (_ws != null && _ws.State == WebSocketState.Open)
+                {
                     await _ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    if (type == RemotePacketType.DirectSwitch) _directSend = true; // our last relay packet
+                }
             }
             catch { }
             finally
@@ -1645,7 +1726,9 @@ namespace SecureRdpManager
                         try
                         {
                             byte[] bye = session.EncryptPacket(RemotePacketType.Disconnect, new byte[0]);
-                            _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
+                            NetworkStream direct = _directStream;
+                            if (_directSend && direct != null) DirectLink.WriteFrameAsync(direct, bye, CancellationToken.None).Wait(500);
+                            else _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
                         }
                         finally { _sendLock.Release(); }
                     }
@@ -1654,6 +1737,8 @@ namespace SecureRdpManager
             }
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
+            if (_directClient != null) { try { _directClient.Close(); } catch { } _directClient = null; }
+            _directStream = null;
             _session = null;
             _handshake = null;
             if (session != null) session.Dispose();

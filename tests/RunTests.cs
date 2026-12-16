@@ -745,6 +745,17 @@ public static class TestRunner
         abr2.OnFrameSent(300, 1000);
         Assert(abr2.Bitrate < 8000000, "One very slow send reacts immediately");
 
+        // Direct link offer codec
+        byte[] tok = DirectLink.NewToken();
+        byte[] offerBytes = DirectLink.EncodeOffer(tok, new List<System.Net.IPEndPoint> {
+            new System.Net.IPEndPoint(System.Net.IPAddress.Parse("192.168.1.20"), 50123),
+            new System.Net.IPEndPoint(System.Net.IPAddress.Parse("127.0.0.1"), 1) });
+        byte[] tok2; List<System.Net.IPEndPoint> cands2;
+        Assert(DirectLink.TryDecodeOffer(offerBytes, out tok2, out cands2) && cands2.Count == 1 && cands2[0].Port == 50123 && tok2[5] == tok[5],
+            "Direct offer round-trips and drops loopback addresses");
+        Assert(DirectLink.IsPrivate(System.Net.IPAddress.Parse("100.70.1.1")) && !DirectLink.IsPrivate(System.Net.IPAddress.Parse("84.210.1.1")),
+            "CGNAT counts as private, public addresses don't");
+
         // Game sound
         int ar, aoff, alen;
         byte[] afr = PacketCodec.EncodeAudioFrame(48000, new byte[] { 1, 2, 3 });
@@ -1164,6 +1175,7 @@ public static class TestRunner
         string partnerId = RemoteProtocol.GeneratePartnerId();
         string pin = "739412";
         var host = new ScreenHostEngine(relayUrl, partnerId, pin, secret, name => Task.FromResult(true));
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT) host.StreamScreen = false; // no desktop to capture
         try
         {
             host.StartAsync().GetAwaiter().GetResult();
@@ -1263,6 +1275,73 @@ public static class TestRunner
                     Assert(keyframes >= 1 && videoFrames >= 2, "Host streams H.264 game-mode frames starting with a keyframe");
                     Assert(decodedFrames >= 1, "Viewer-side decoder decodes the host's game-mode stream");
                 }
+            }
+
+            // Direct link: viewer connects straight to the host, both switch off the relay, packets flow both ways
+            {
+                string hostGotClip = null;
+                Action<string> clipHandler = t => hostGotClip = t;
+                host.ClipboardTextReceived += clipHandler;
+                string viewerGotClip = null;
+                bool offer = false, connected = false, hostSwitched = false;
+                using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+                {
+                    string r = RunViewerHandshakeAsync(v, partnerId, pin, async cipher =>
+                    {
+                        RemotePacketType type; byte[] payload;
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, System.Text.Encoding.UTF8.GetBytes("DirectViewer"))).ConfigureAwait(false);
+                        byte[] auth = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                        if (auth == null || !cipher.TryDecryptPacket(auth, out type, out payload)) return;
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates })).ConfigureAwait(false);
+                        System.Net.Sockets.TcpClient direct = null;
+                        try
+                        {
+                            for (int i = 0; i < 400 && !hostSwitched; i++)
+                            {
+                                byte[] m = await v.ReceiveBinaryAsync(10000).ConfigureAwait(false);
+                                if (m == null || !cipher.TryDecryptPacket(m, out type, out payload)) break;
+                                uint caps;
+                                if (type == RemotePacketType.HostCapabilities && PacketCodec.TryDecodeHostCapabilities(payload, out caps) && (caps & HostCapability.Direct) != 0 && !offer)
+                                    await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestDirect })).ConfigureAwait(false);
+                                else if (type == RemotePacketType.DirectOffer)
+                                {
+                                    byte[] dt; List<System.Net.IPEndPoint> cands;
+                                    offer = DirectLink.TryDecodeOffer(payload, out dt, out cands);
+                                    if (!offer) break;
+                                    direct = await DirectLink.ConnectAsync(cands, dt, 5000, CancellationToken.None).ConfigureAwait(false);
+                                    connected = direct != null;
+                                    if (!connected) break;
+                                    await v.SendAsync(cipher.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0])).ConfigureAwait(false);
+                                }
+                                else if (type == RemotePacketType.DirectSwitch) hostSwitched = true;
+                            }
+                            if (!hostSwitched || direct == null) return;
+                            var ds = direct.GetStream();
+                            await DirectLink.WriteFrameAsync(ds, cipher.EncryptPacket(RemotePacketType.ClipboardText, TransferCodec.EncodeClipboardText("viewer->host direct")), CancellationToken.None).ConfigureAwait(false);
+                            for (int i = 0; i < 50 && hostGotClip == null; i++) await Task.Delay(100).ConfigureAwait(false);
+                            host.SendClipboardText("host->viewer direct");
+                            using (var cts = new CancellationTokenSource(10000))
+                            {
+                                while (viewerGotClip == null)
+                                {
+                                    byte[] f = await DirectLink.ReadFrameAsync(ds, cts.Token).ConfigureAwait(false);
+                                    if (f == null || !cipher.TryDecryptPacket(f, out type, out payload)) break;
+                                    string txt;
+                                    if (type == RemotePacketType.ClipboardText && TransferCodec.TryDecodeClipboardText(payload, out txt)) viewerGotClip = txt;
+                                }
+                            }
+                        }
+                        catch (Exception ex) { Console.WriteLine("  Direct link test error: " + ex.Message); }
+                        finally { if (direct != null) direct.Close(); }
+                    }).GetAwaiter().GetResult();
+                    Assert(r == "ok" && offer, "Host offers a direct link with its addresses");
+                    Assert(connected, "Viewer connects straight to the host with the session token");
+                    Assert(hostSwitched, "Host switches off the relay after the viewer's switch marker");
+                    Assert(hostGotClip == "viewer->host direct", "Viewer-to-host packets flow over the direct link");
+                    Assert(viewerGotClip == "host->viewer direct", "Host-to-viewer packets flow over the direct link");
+                }
+                host.ClipboardTextReceived -= clipHandler;
+                Thread.Sleep(500);
             }
 
             // Wrong PIN: host answers WrongPin and the relay drops the viewer

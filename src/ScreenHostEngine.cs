@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -130,16 +131,22 @@ namespace SecureRdpManager
 
         public static void GetPhysicalPrimaryScreenSize(out int width, out int height)
         {
-            IntPtr hdc = GetDC(IntPtr.Zero);
+            width = 0; height = 0;
             try
             {
-                width = GetDeviceCaps(hdc, DESKTOPHORZRES);
-                height = GetDeviceCaps(hdc, DESKTOPVERTRES);
+                IntPtr hdc = GetDC(IntPtr.Zero);
+                try
+                {
+                    width = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                    height = GetDeviceCaps(hdc, DESKTOPVERTRES);
+                }
+                finally
+                {
+                    if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
+                }
             }
-            finally
-            {
-                if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
-            }
+            catch (DllNotFoundException) { } // no desktop (tests on Linux)
+            catch (EntryPointNotFoundException) { }
 
             if (width <= 0 || height <= 0)
             {
@@ -467,6 +474,22 @@ namespace SecureRdpManager
         private CancellationTokenSource _audioCts;
         private static int _audioAvailable = -1;
 
+        // Direct link (skips the relay): listener while waiting, then the accepted connection
+        private readonly object _directLock = new object();
+        private TcpListener _directListener;
+        private TcpClient _directClient;
+        private NetworkStream _directStream;
+        private volatile bool _directSend;
+        private UpnpPortMapper _upnp;
+        private CancellationTokenSource _directCts;
+        private int _directGen;
+        /// <summary>Set to false to never offer a direct link (tests, locked-down networks).</summary>
+        public bool AllowDirect { get; set; }
+        /// <summary>Tests without a desktop turn screen capture off; everything else still runs.</summary>
+        public bool StreamScreen { get; set; }
+        /// <summary>True while packets go over the direct link instead of the relay.</summary>
+        public bool IsDirect { get { return _directSend; } }
+
         /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
         private const int MinUpdateIntervalMs = 33;
         /// <summary>Game mode frame pacing (~60 fps).</summary>
@@ -512,6 +535,8 @@ namespace SecureRdpManager
             _pinScalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin);
             _pinLimiter = new PinAttemptLimiter();
             _consentCallback = consentCallback;
+            AllowDirect = true;
+            StreamScreen = true;
             _transfers = new FileTransferManager(string.IsNullOrEmpty(receiveFolder) ? FileTransferManager.DefaultReceiveFolder() : receiveFolder, SendEncryptedAsync);
             _transfers.FileAccessScope = fileAccessScope;
             _transfers.Progress += p => { var h = TransferProgress; if (h != null) h(p); };
@@ -719,6 +744,10 @@ namespace SecureRdpManager
 
             switch (type)
             {
+                case RemotePacketType.DirectSwitch:
+                    await SwitchToDirectAsync(token).ConfigureAwait(false);
+                    break;
+
                 case RemotePacketType.Ping:
                     if (payload.Length >= 8)
                     {
@@ -813,6 +842,10 @@ namespace SecureRdpManager
                         else if (cmd == RemoteControlCommand.DisableAudio)
                         {
                             StopAudio();
+                        }
+                        else if (cmd == RemoteControlCommand.RequestDirect && AllowDirect && _regionMode)
+                        {
+                            StartDirectOffer(token);
                         }
                         else if (cmd == RemoteControlCommand.DisableVideo && _videoMode)
                         {
@@ -923,8 +956,143 @@ namespace SecureRdpManager
             await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
         }
 
+        private void StartDirectOffer(CancellationToken sessionToken)
+        {
+            CloseDirect();
+            int gen;
+            CancellationTokenSource cts;
+            lock (_directLock)
+            {
+                gen = ++_directGen;
+                cts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+                _directCts = cts;
+            }
+            var unused = Task.Run(async () =>
+            {
+                TcpListener listener = null;
+                UpnpPortMapper upnp = null;
+                try
+                {
+                    listener = new TcpListener(IPAddress.Any, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    lock (_directLock) { if (gen != _directGen) return; _directListener = listener; }
+
+                    var candidates = new List<IPEndPoint>();
+                    foreach (IPAddress a in DirectLink.LocalAddresses()) candidates.Add(new IPEndPoint(a, port));
+                    upnp = await UpnpPortMapper.TryMapAsync(port, 3600, 2500).ConfigureAwait(false);
+                    if (upnp != null)
+                    {
+                        candidates.Insert(0, new IPEndPoint(upnp.ExternalIp, port));
+                        lock (_directLock) { if (gen == _directGen) _upnp = upnp; }
+                    }
+                    if (candidates.Count == 0 || cts.IsCancellationRequested) return;
+
+                    byte[] dtoken = DirectLink.NewToken();
+                    await SendEncryptedAsync(RemotePacketType.DirectOffer, DirectLink.EncodeOffer(dtoken, candidates), sessionToken).ConfigureAwait(false);
+
+                    using (var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                    {
+                        acceptCts.CancelAfter(20000);
+                        TcpClient client = await DirectLink.AcceptAsync(listener, dtoken, acceptCts.Token).ConfigureAwait(false);
+                        lock (_directLock)
+                        {
+                            if (client != null && gen == _directGen) _directClient = client;
+                            else if (client != null) client.Close();
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    bool keepMapping;
+                    lock (_directLock)
+                    {
+                        if (gen == _directGen) _directListener = null;
+                        keepMapping = gen == _directGen && _directClient != null;
+                    }
+                    if (upnp != null && !keepMapping)
+                    {
+                        lock (_directLock) { if (_upnp == upnp) _upnp = null; }
+                        await upnp.RemoveAsync().ConfigureAwait(false);
+                    }
+                }
+            });
+        }
+
+        /// <summary>The viewer's DirectSwitch arrived over the relay: read from the direct link from now on, then send ours.</summary>
+        private async Task SwitchToDirectAsync(CancellationToken token)
+        {
+            TcpClient client;
+            int gen;
+            lock (_directLock) { client = _directClient; gen = _directGen; }
+            if (client == null || _directSend) return;
+            NetworkStream stream = client.GetStream();
+            _directStream = stream;
+            var unused = Task.Run(() => DirectReceiveLoopAsync(stream, gen, token));
+
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                E2ESessionCipher session = _session;
+                if (session != null && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    byte[] marker = session.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0]);
+                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    _directSend = true;
+                }
+            }
+            finally { _sendLock.Release(); }
+            RaiseStatus(_upnp != null ? "Direct connection active (through your router), skipping the relay." : "Direct connection active (same network), skipping the relay.");
+        }
+
+        private async Task DirectReceiveLoopAsync(NetworkStream stream, int gen, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    byte[] frame = await DirectLink.ReadFrameAsync(stream, token).ConfigureAwait(false);
+                    if (frame == null) break;
+                    await HandleEncryptedFrameAsync(frame, token).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            if (gen != _directGen || token.IsCancellationRequested) return;
+            // The direct link broke mid-session: end this viewer's session cleanly
+            StopStreaming();
+            _transfers.CancelAll("Direct connection lost.");
+            bool wasAuth = _viewerAuthenticated;
+            _viewerAuthenticated = false;
+            ResetViewerSession();
+            if (wasAuth) RaiseViewerDisconnected();
+            RaiseStatus("Direct connection lost — ready for next session.");
+            try { await SendControlTextAsync("{\"type\":\"local_closed\"}", CancellationToken.None).ConfigureAwait(false); } catch { }
+        }
+
+        private void CloseDirect()
+        {
+            TcpListener listener; TcpClient client; UpnpPortMapper upnp; CancellationTokenSource cts;
+            lock (_directLock)
+            {
+                _directGen++;
+                _directSend = false;
+                listener = _directListener; _directListener = null;
+                client = _directClient; _directClient = null;
+                upnp = _upnp; _upnp = null;
+                cts = _directCts; _directCts = null;
+                _directStream = null;
+            }
+            if (cts != null) { try { cts.Cancel(); } catch { } }
+            try { if (listener != null) listener.Stop(); } catch { }
+            try { if (client != null) client.Close(); } catch { }
+            if (upnp != null) { var unused = upnp.RemoveAsync(); }
+        }
+
         private void ResetViewerSession()
         {
+            CloseDirect();
             _handshake = null;
             var old = _session;
             _session = null;
@@ -935,6 +1103,7 @@ namespace SecureRdpManager
         private uint CurrentCapabilities()
         {
             uint flags = HostCapability.RelativeMouse;
+            if (AllowDirect) flags |= HostCapability.Direct;
             if (H264Encoder.IsAvailable() && !_videoFailed) flags |= HostCapability.VideoH264;
             if (_videoMode) flags |= HostCapability.VideoActive;
             if (IsAudioAvailable()) flags |= HostCapability.Audio;
@@ -965,6 +1134,7 @@ namespace SecureRdpManager
         private void StartStreaming(CancellationToken parentToken)
         {
             StopStreaming();
+            if (!StreamScreen) return;
             _streamCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
             var stToken = _streamCts.Token;
 
@@ -1494,7 +1664,10 @@ namespace SecureRdpManager
                 E2ESessionCipher session = _session;
                 if (session == null) return;
                 byte[] encrypted = session.EncryptPacket(type, payload);
-                if (_ws != null && _ws.State == WebSocketState.Open)
+                NetworkStream direct = _directStream;
+                if (_directSend && direct != null)
+                    await DirectLink.WriteFrameAsync(direct, encrypted, token).ConfigureAwait(false);
+                else if (_ws != null && _ws.State == WebSocketState.Open)
                     await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
             finally
