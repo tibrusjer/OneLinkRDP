@@ -1033,6 +1033,12 @@ namespace SecureRdpManager
             await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
             RaiseStatus("Remote control active (" + viewerName + (_sessionKind == CredentialKind.UnattendedPassword ? ", unattended" : "") + ")");
             RaiseViewerConnected(viewerName);
+            // Lets the viewer wake this PC later (Wake-on-LAN); older viewers ignore unknown packets.
+            byte[] macs = WakeOnLan.EncodeList(WakeOnLan.GetLocalMacs());
+            if (macs.Length > 0)
+            {
+                try { await SendEncryptedAsync(RemotePacketType.HostMacAddresses, macs, token).ConfigureAwait(false); } catch { }
+            }
             StartStreaming(token);
         }
 

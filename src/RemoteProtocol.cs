@@ -28,7 +28,8 @@ namespace SecureRdpManager
         ChatMessage = 32,   // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
         HostNotice = 33,    // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
         TotpRequired = 34,  // Host -> Viewer: unattended access also needs an authenticator code (answer with TotpCode)
-        TotpCode = 35       // Viewer -> Host: 6-digit authenticator code, ASCII
+        TotpCode = 35,      // Viewer -> Host: 6-digit authenticator code, ASCII
+        HostMacAddresses = 36 // Host -> Viewer after login: comma-separated MACs for Wake-on-LAN
     }
 
     /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>

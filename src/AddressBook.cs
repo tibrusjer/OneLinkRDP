@@ -18,6 +18,10 @@ namespace SecureRdpManager
         [DataMember] public bool Favorite { get; set; }
         /// <summary>True once the user renamed it, so the remote computer name no longer overwrites it.</summary>
         [DataMember] public bool NameSetByUser { get; set; }
+        /// <summary>The PC's network adapter MACs, sent by the host after login, for Wake-on-LAN.</summary>
+        [DataMember] public List<string> MacAddresses { get; set; }
+
+        public bool CanWake { get { return MacAddresses != null && MacAddresses.Count > 0; } }
 
         public string DisplayId { get { return RemoteProtocol.FormatPartnerId(PartnerId); } }
 

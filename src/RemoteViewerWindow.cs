@@ -78,6 +78,8 @@ namespace SecureRdpManager
 
         /// <summary>The partner PC accepted us. Argument: its computer name. Raised on the UI thread.</summary>
         public event Action<string> Authenticated;
+        /// <summary>The host's MAC addresses (for Wake-on-LAN), raised on the UI thread.</summary>
+        public event Action<List<string>> MacAddressesReceived;
 
         public RemoteViewerWindow(string primaryRelayUrl, string fallbackRelayUrl, string relaySecret, string partnerId, string sessionPin, string viewerName)
         {
@@ -766,6 +768,19 @@ namespace SecureRdpManager
                                     else ShowHostNotice(notice);
                                 }));
                                 if (noticeOp == null) continue;
+                            }
+                        }
+                        else if (type == RemotePacketType.HostMacAddresses)
+                        {
+                            List<string> macs = WakeOnLan.DecodeList(payload);
+                            if (macs.Count > 0)
+                            {
+                                var macOp = Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    var h = MacAddressesReceived;
+                                    if (h != null) { try { h(macs); } catch { } }
+                                }));
+                                if (macOp == null) continue;
                             }
                         }
                         else if (type == RemotePacketType.ChatMessage)

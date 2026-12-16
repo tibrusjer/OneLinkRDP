@@ -991,6 +991,24 @@ public static class TestRunner
     // 18. Address book: recents and favorites
     private static void RunAddressBookTests()
     {
+        // Wake-on-LAN
+        byte[] wm = WakeOnLan.ParseMac("00:1a:2B-3c.4d5e");
+        Assert(wm != null && WakeOnLan.FormatMac(wm) == "00-1A-2B-3C-4D-5E", "MAC addresses parse in the usual spellings");
+        Assert(WakeOnLan.ParseMac("00-00-00-00-00-00") == null && WakeOnLan.ParseMac("FF-FF-FF-FF-FF-FF") == null &&
+               WakeOnLan.ParseMac("01-00-5E-00-00-01") == null && WakeOnLan.ParseMac("00-1A-2B-3C-4D") == null &&
+               WakeOnLan.ParseMac("00-1A-2B-3C-4D-ZZ") == null, "Broadcast, multicast and malformed MACs are refused");
+        byte[] magic = WakeOnLan.BuildMagicPacket(wm);
+        bool magicOk = magic.Length == 102;
+        for (int i = 0; i < 6 && magicOk; i++) magicOk = magic[i] == 0xFF;
+        for (int i = 6; i < 102 && magicOk; i++) magicOk = magic[i] == wm[(i - 6) % 6];
+        Assert(magicOk, "Magic packet is 6 x FF + the MAC 16 times");
+        var wl = WakeOnLan.DecodeList(WakeOnLan.EncodeList(new[] { "00-1A-2B-3C-4D-5E", "bogus", "00:1a:2b:3c:4d:5e", "AC-DE-48-00-11-22" }));
+        Assert(wl.Count == 2 && wl[0] == "00-1A-2B-3C-4D-5E" && wl[1] == "AC-DE-48-00-11-22", "MAC list packet drops junk and duplicates");
+        Assert(WakeOnLan.SubnetBroadcast(IPAddress.Parse("192.168.1.37"), IPAddress.Parse("255.255.255.0")).ToString() == "192.168.1.255" &&
+               WakeOnLan.SubnetBroadcast(IPAddress.Parse("10.4.0.9"), IPAddress.Parse("255.255.0.0")).ToString() == "10.4.255.255" &&
+               WakeOnLan.SubnetBroadcast(IPAddress.Parse("127.0.0.1"), IPAddress.Parse("255.0.0.0")) == null,
+            "Wake-up goes to each local subnet's broadcast address");
+
         var list = new List<AddressBookEntry>();
         DateTime t0 = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
         AddressBookStore.RecordConnection(list, "482 915 307", "OFFICE-PC", t0);
@@ -1033,8 +1051,11 @@ public static class TestRunner
         try
         {
             var store = new AddressBookStore(path);
+            list[0].MacAddresses = new List<string> { "00-1A-2B-3C-4D-5E" };
             store.Save(list);
             var back = store.Load();
+            Assert(back[0].CanWake && back[0].MacAddresses[0] == "00-1A-2B-3C-4D-5E" && !back[1].CanWake,
+                "Address book keeps MAC addresses for Wake-on-LAN");
             Assert(back.Count == list.Count && back[0].PartnerId == "111222333" && back[0].Favorite &&
                    !File.ReadAllText(path).Contains("assword"),
                 "Address book: saves and loads, and the file holds no passwords");

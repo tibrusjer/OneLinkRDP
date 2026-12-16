@@ -1358,6 +1358,14 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     }
                     RefreshAddressBookUi();
                 };
+                viewer.MacAddressesReceived += macs =>
+                {
+                    AddressBookEntry known = AddressBookStore.Find(_addressBook, partnerId);
+                    if (known == null) return;
+                    known.MacAddresses = macs;
+                    _addressBookStore.Save(_addressBook);
+                    RefreshAddressBookUi();
+                };
                 viewer.Show();
                 SetStatus("Opened internet remote control session for " + RemoteProtocol.FormatPartnerId(partnerId) + ".");
             }
@@ -1510,6 +1518,12 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 };
                 menu.Items.Add(forget);
             }
+            if (entry.CanWake)
+            {
+                var wake = new MenuItem { Header = "Wake up (Wake-on-LAN)" };
+                wake.Click += (s, e) => WakeAddressBookEntry(entry);
+                menu.Items.Insert(0, wake);
+            }
             var remove = new MenuItem { Header = "Remove from list" };
             remove.Click += (s, e) =>
             {
@@ -1573,6 +1587,21 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             AddressBookStore.Rename(entry, name);
             _addressBookStore.Save(_addressBook);
             RefreshAddressBookUi();
+        }
+
+        private void WakeAddressBookEntry(AddressBookEntry entry)
+        {
+            try
+            {
+                int sent = WakeOnLan.Send(entry.MacAddresses);
+                SetStatus(sent > 0
+                    ? "Sent a wake-up signal to " + entry.DisplayName + ". It works when that PC is on the same network as this one and has Wake-on-LAN turned on. Give it a minute, then connect."
+                    : "Could not send a wake-up signal (no usable network).");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Could not send a wake-up signal: " + ex.Message);
+            }
         }
 
         /// <summary>Small modal text prompt. Returns null when cancelled.</summary>
