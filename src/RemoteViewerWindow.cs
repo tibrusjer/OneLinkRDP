@@ -181,6 +181,14 @@ namespace SecureRdpManager
             winKeyBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
             rightBtns.Children.Add(winKeyBtn);
 
+            var casBtn = UiTheme.CreateSecondaryButton("Ctrl+Alt+Del");
+            casBtn.Padding = new Thickness(10, 5, 10, 5);
+            casBtn.FontSize = 12;
+            casBtn.Margin = new Thickness(0, 0, 6, 0);
+            casBtn.ToolTip = "Send Ctrl+Alt+Del (works when the partner turned on admin prompt & lock screen control)";
+            casBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.SecureAttention });
+            rightBtns.Children.Add(casBtn);
+
             var fsBtn = UiTheme.CreateSecondaryButton("Fullscreen (F11)");
             fsBtn.Padding = new Thickness(10, 5, 10, 5);
             fsBtn.FontSize = 12;

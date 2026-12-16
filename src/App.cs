@@ -8,6 +8,16 @@ namespace SecureRdpManager
         [STAThread]
         public static int Main(string[] args)
         {
+            // Opt-in admin prompt & lock screen helper (HostService.cs / HostAgent.cs). These modes never show WPF UI.
+            if (args != null && args.Length > 0)
+            {
+                string mode = args[0].ToLowerInvariant();
+                if (mode == "--service") return OneLinkHostService.RunService();
+                if (mode == "--desktop-agent") return DesktopAgent.Run(args);
+                if (mode == "--install-service") return HostServiceManager.InstallElevated();
+                if (mode == "--uninstall-service") return HostServiceManager.UninstallElevated();
+            }
+
             bool smokeTest = false;
             if (args != null)
             {
