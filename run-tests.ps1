@@ -49,6 +49,8 @@ $relaySecret = "e2e-test-secret-9988"
 $env:PORT = "$relayPort"
 $env:HOST = "127.0.0.1"
 $env:RELAY_SECRET = $relaySecret
+# The live tests open more viewer connections than a real person would; per-IP join limits are covered by the relay's own node tests.
+$env:CLIENT_JOINS_PER_MIN = "0"
 $relayServerJs = Join-Path $PSScriptRoot "relay-server\server.js"
 $relayProc = Start-Process -FilePath "node" -ArgumentList "`"$relayServerJs`"" -NoNewWindow -PassThru
 Start-Sleep -Milliseconds 600

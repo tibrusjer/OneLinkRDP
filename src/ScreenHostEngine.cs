@@ -43,6 +43,8 @@ namespace SecureRdpManager
         void SendClipboardText(string text);
         Task SendFileAsync(string path);
         void SendChat(string text);
+        /// <summary>Pauses (or resumes) the viewer's mouse and keyboard. The viewer keeps seeing the screen.</summary>
+        void SetInputPaused(bool paused);
     }
 
     public static class NativeInputAndScreen
@@ -424,6 +426,26 @@ namespace SecureRdpManager
         /// </summary>
         public Func<bool> RestartHandler { get; set; }
 
+        private volatile bool _inputPaused;
+
+        public bool InputPaused { get { return _inputPaused; } }
+
+        public void SetInputPaused(bool paused)
+        {
+            if (_inputPaused == paused) return;
+            _inputPaused = paused;
+            if (!_viewerAuthenticated || _cts == null) return;
+            byte[] notice = Encoding.UTF8.GetBytes(paused
+                ? "The person at the partner PC paused your mouse and keyboard. You can still see the screen."
+                : "The person at the partner PC gave you back mouse and keyboard control.");
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.HostNotice, notice, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
         public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback)
             : this(relayUrl, partnerId, sessionPin, relaySecret, consentCallback, null, null)
         {
@@ -706,6 +728,7 @@ namespace SecureRdpManager
                     return;
                 }
 
+                _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
                 _viewerAuthenticated = true;
                 byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
                 await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
@@ -742,6 +765,7 @@ namespace SecureRdpManager
                     break;
 
                 case RemotePacketType.MouseEvent:
+                    if (_inputPaused) break;
                     RemoteMouseAction act;
                     ushort nx, ny;
                     int wheel;
@@ -750,6 +774,7 @@ namespace SecureRdpManager
                     break;
 
                 case RemotePacketType.KeyEvent:
+                    if (_inputPaused) break;
                     bool isUp;
                     ushort vk;
                     if (PacketCodec.TryDecodeKeyEvent(payload, out isUp, out vk))
@@ -764,6 +789,11 @@ namespace SecureRdpManager
                         else if (cmd == RemoteControlCommand.QualityBalanced) _quality = StreamQuality.Balanced;
                         else if (cmd == RemoteControlCommand.QualityHD) _quality = StreamQuality.HD;
                         else if (cmd == RemoteControlCommand.RequestKeyframe) _keyframeRequested = true;
+                        else if (_inputPaused && (cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention ||
+                                                  cmd == RemoteControlCommand.RestartHost))
+                        {
+                            // Paused by the person at this PC: no input of any kind.
+                        }
                         else if (cmd == RemoteControlCommand.WinKey)
                         {
                             NativeInputAndScreen.InjectKey(false, 0x5B); // LWin down

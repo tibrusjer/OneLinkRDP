@@ -1086,6 +1086,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _hostViewerName = viewerName;
             _sessionBar = new HostSessionBar(viewerName);
             _sessionBar.ChatRequested += () => ShowHostChat(true);
+            _sessionBar.PauseInputRequested += paused =>
+            {
+                if (_screenHost != null) _screenHost.SetInputPaused(paused);
+                SetStatus(paused ? "Paused the partner's mouse and keyboard." : "Gave the partner back mouse and keyboard control.");
+            };
             _sessionBar.StopRequested += async () =>
             {
                 if (_screenHost != null)

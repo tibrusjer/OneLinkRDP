@@ -57,6 +57,8 @@ namespace SecureRdpManager
         private TextBlock _overlaySub;
         private Button _clipboardBtn;
         private Button _chatBtn;
+        private Button _viewOnlyBtn;
+        private volatile bool _viewOnly;
         private ChatPanel _chatPanel;
         private int _unreadChats;
         private Border _transferBar;
@@ -193,6 +195,18 @@ namespace SecureRdpManager
             _chatBtn.ToolTip = "Chat with the person at the partner PC";
             _chatBtn.Click += (s, e) => ToggleChat(_chatPanel.Visibility != Visibility.Visible);
             rightBtns.Children.Add(_chatBtn);
+
+            _viewOnlyBtn = UiTheme.CreateSecondaryButton("View only: Off");
+            _viewOnlyBtn.Padding = new Thickness(10, 5, 10, 5);
+            _viewOnlyBtn.FontSize = 12;
+            _viewOnlyBtn.Margin = new Thickness(0, 0, 6, 0);
+            _viewOnlyBtn.ToolTip = "Watch without sending any mouse or keyboard input";
+            _viewOnlyBtn.Click += (s, e) =>
+            {
+                _viewOnly = !_viewOnly;
+                _viewOnlyBtn.Content = _viewOnly ? "View only: On" : "View only: Off";
+            };
+            rightBtns.Children.Add(_viewOnlyBtn);
 
             var winKeyBtn = UiTheme.CreateSecondaryButton("Win Key");
             winKeyBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -725,7 +739,7 @@ namespace SecureRdpManager
                                 var noticeOp = Dispatcher.BeginInvoke(new Action(() =>
                                 {
                                     if (restarting) UpdateOverlay("Remote PC is restarting", "OneLink reconnects automatically when it's back. This usually takes 1-3 minutes.");
-                                    else MessageBox.Show(this, notice, "Partner PC", MessageBoxButton.OK, MessageBoxImage.Information);
+                                    else ShowHostNotice(notice);
                                 }));
                                 if (noticeOp == null) continue;
                             }
@@ -1097,9 +1111,25 @@ namespace SecureRdpManager
 
         private void SendPacketFireAndForget(RemotePacketType type, byte[] payload)
         {
+            if (_viewOnly && IsInputPacket(type, payload)) return;
             if (_ws == null || _ws.State != WebSocketState.Open || _cts == null || _cts.IsCancellationRequested) return;
             var token = _cts.Token;
             var unused = Task.Run(() => SendEncryptedAsync(type, payload, token), token);
+        }
+
+        private static bool IsInputPacket(RemotePacketType type, byte[] payload)
+        {
+            if (type == RemotePacketType.MouseEvent || type == RemotePacketType.KeyEvent) return true;
+            if (type != RemotePacketType.ControlCommand || payload == null || payload.Length == 0) return false;
+            byte cmd = payload[0];
+            return cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention;
+        }
+
+        /// <summary>One-line notice from the host in the bottom bar (no dialog, so it never interrupts).</summary>
+        private void ShowHostNotice(string text)
+        {
+            _transferText.Text = "Partner PC: " + text;
+            _transferBar.Visibility = Visibility.Visible;
         }
 
         // ---- FILE TRANSFER ----

@@ -21,7 +21,7 @@ if ($LASTEXITCODE -ne 0) { throw "UnattendedLiveCheck compile failed" }
 
 $relayUrl = "ws://127.0.0.1:18947"
 $secret = "unattended-check-secret"
-$env:PORT = "18947"; $env:HOST = "127.0.0.1"; $env:RELAY_SECRET = $secret
+$env:PORT = "18947"; $env:HOST = "127.0.0.1"; $env:RELAY_SECRET = $secret; $env:CLIENT_JOINS_PER_MIN = "0"
 $relay = Start-Process node -ArgumentList "`"$src\relay-server\server.js`"" -NoNewWindow -PassThru
 Start-Sleep -Milliseconds 800
 

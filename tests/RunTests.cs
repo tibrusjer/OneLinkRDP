@@ -1232,6 +1232,31 @@ public static class TestRunner
             host.ClearSessionPin();
             Assert(hostGot == "Hei! Kan du se skjermen?", "Host receives the viewer's chat message (" + (hostGot ?? "null") + ")");
             Assert(viewerGot == "Ja, takk \u2764", "Viewer receives the host's chat reply (" + (viewerGot ?? "null") + ")");
+            // Pause control: the person at the PC stops the viewer's input; the viewer is told
+            string pauseNotice = null;
+            bool pausedInEngine = false;
+            RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.SetInputPaused(true);
+                pausedInEngine = host.InputPaused;
+                for (int i = 0; i < 200 && pauseNotice == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.HostNotice)
+                        pauseNotice = Encoding.UTF8.GetString(payload);
+                }
+            });
+            Assert(pausedInEngine && pauseNotice != null && pauseNotice.Contains("paused"), "Pausing control tells the viewer (" + (pauseNotice ?? "null") + ")");
+            bool resetOnNewSession = true;
+            RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                resetOnNewSession = !host.InputPaused;
+            });
+            Assert(resetOnNewSession, "A new session starts with control (pause doesn't carry over)");
             Assert(host.IsRunning, "Unattended host keeps running");
         }
         catch (Exception ex)

@@ -16,6 +16,8 @@ namespace SecureRdpManager
         public event Action SendFileRequested;
         public event Action OpenReceivedFolderRequested;
         public event Action ChatRequested;
+        /// <summary>Argument: true = pause the viewer's mouse and keyboard, false = give control back.</summary>
+        public event Action<bool> PauseInputRequested;
 
         private readonly TextBlock _transferText;
 
@@ -74,6 +76,21 @@ namespace SecureRdpManager
                 if (h != null) h();
             };
             row.Children.Add(chatBtn);
+
+            var pauseBtn = UiTheme.CreateSecondaryButton("Pause control");
+            pauseBtn.Padding = new Thickness(10, 4, 10, 4);
+            pauseBtn.FontSize = 11.5;
+            pauseBtn.Margin = new Thickness(0, 0, 6, 0);
+            pauseBtn.ToolTip = "Stop the partner's mouse and keyboard for now. They can still see the screen.";
+            bool paused = false;
+            pauseBtn.Click += (s, e) =>
+            {
+                paused = !paused;
+                pauseBtn.Content = paused ? "Resume control" : "Pause control";
+                var h = PauseInputRequested;
+                if (h != null) h(paused);
+            };
+            row.Children.Add(pauseBtn);
 
             var stopBtn = UiTheme.CreateDangerButton("Stop Session");
             stopBtn.Padding = new Thickness(10, 4, 10, 4);

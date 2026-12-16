@@ -511,6 +511,12 @@ namespace SecureRdpManager
                     if (e != null && text != null) e.SendChat(text);
                     break;
                 }
+                case "pauseInput":
+                {
+                    var e = _engine;
+                    if (e != null) e.SetInputPaused(AgentProtocol.Bool(m, "paused"));
+                    break;
+                }
             }
         }
 
@@ -672,7 +678,11 @@ namespace SecureRdpManager
                 if (_unwire != null) { _unwire(); _unwire = null; }
             }
             if (e == null) return;
-            if (shared) e.ClearSessionPin(); // unattended access keeps running; only the PIN goes
+            if (shared)
+            {
+                e.ClearSessionPin(); // unattended access keeps running; only the PIN goes
+                e.SetInputPaused(false); // a pause belonged to the window's session bar
+            }
             else { try { e.Dispose(); } catch { } }
         }
 
@@ -858,6 +868,13 @@ namespace SecureRdpManager
             if (!_viewerConnected || string.IsNullOrEmpty(text)) return;
             var m = AgentProtocol.Msg("clipboard");
             m["text"] = text;
+            try { Send(m); } catch { }
+        }
+
+        public void SetInputPaused(bool paused)
+        {
+            var m = AgentProtocol.Msg("pauseInput");
+            m["paused"] = paused;
             try { Send(m); } catch { }
         }
 
