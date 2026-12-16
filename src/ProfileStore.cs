@@ -34,6 +34,13 @@ namespace SecureRdpManager
         [DataMember]
         public bool? RequireConsentPrompt { get; set; }
 
+        /// <summary>
+        /// false = show the first-run welcome; true = done. null (settings from before 0.0.9)
+        /// means an existing user, who doesn't need the welcome.
+        /// </summary>
+        [DataMember]
+        public bool? WelcomeCompleted { get; set; }
+
         public AppSettings()
         {
             AutoCheckUpdates = true;

@@ -1,0 +1,60 @@
+name: Build & Test OneLink RDP
+
+# Checks every pull request and push to main: builds OneLinkRDP.exe, runs the tests,
+# builds the installer and checks that it installs, starts and uninstalls cleanly.
+# Publishes nothing; the built files are kept as a workflow artifact for a week.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OneLinkRDP.exe
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run unit tests, live E2E relay tests, and WPF smoke test
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test the installer
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build-installer.ps1 -Test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package the portable version
+        shell: powershell
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'portable'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath .\dist\OneLinkRDP.exe -Destination $stage
+          Copy-Item -LiteralPath .\installer\portable-readme.txt -Destination (Join-Path $stage 'Read me.txt')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath .\dist\OneLink-Portable.zip -Force
+
+      - name: Keep the built app and installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: onelink-build
+          path: |
+            dist/OneLinkRDP.exe
+            dist/OneLinkSetup-*.exe
+            dist/OneLink-Portable.zip
+          retention-days: 7

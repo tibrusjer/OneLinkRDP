@@ -33,6 +33,16 @@ namespace SecureRdpManager
     {
         private const int MaxManifestBytes = 1024 * 1024; // 1 MB
         private const long MaxBinaryBytes = 50L * 1024 * 1024; // 50 MB
+        /// <summary>Release asset the in-app updater swaps in place of the running exe.</summary>
+        public const string AppExeAssetName = "OneLinkRDP.exe";
+
+        public static bool IsInstallerAssetName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.IndexOf("setup", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("install", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static readonly Regex Sha256Regex = new Regex("^[A-Fa-f0-9]{64}$", RegexOptions.Compiled);
 
         public static bool IsValidHttpsUrl(string url)
@@ -122,7 +132,8 @@ namespace SecureRdpManager
                 string sha256 = GetString(root, "sha256");
                 string notes = GetString(root, "notes") ?? GetString(root, "body") ?? "";
 
-                // If GitHub Releases API, look for an .exe asset
+                // If GitHub Releases API, pick the app's .exe asset. Releases also carry an
+                // installer (OneLinkSetup-x.y.z.exe), which must never replace OneLinkRDP.exe.
                 if (string.IsNullOrWhiteSpace(downloadUrl))
                 {
                     object assetsObj;
@@ -131,20 +142,29 @@ namespace SecureRdpManager
                         var assets = assetsObj as IEnumerable;
                         if (assets != null)
                         {
+                            Dictionary<string, object> chosen = null;
                             foreach (object item in assets)
                             {
                                 var asset = item as Dictionary<string, object>;
                                 if (asset == null) continue;
                                 string assetName = GetString(asset, "name") ?? "";
                                 string assetUrl = GetString(asset, "browser_download_url") ?? "";
-                                if (assetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && IsValidHttpsUrl(assetUrl))
+                                if (!assetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !IsValidHttpsUrl(assetUrl))
+                                    continue;
+                                if (string.Equals(assetName, AppExeAssetName, StringComparison.OrdinalIgnoreCase))
                                 {
-                                    downloadUrl = assetUrl;
-                                    string digest = GetString(asset, "digest") ?? "";
-                                    if (string.IsNullOrWhiteSpace(sha256) && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                                        sha256 = digest.Substring("sha256:".Length).Trim();
+                                    chosen = asset;
                                     break;
                                 }
+                                if (chosen == null && !IsInstallerAssetName(assetName))
+                                    chosen = asset;
+                            }
+                            if (chosen != null)
+                            {
+                                downloadUrl = GetString(chosen, "browser_download_url");
+                                string digest = GetString(chosen, "digest") ?? "";
+                                if (string.IsNullOrWhiteSpace(sha256) && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                                    sha256 = digest.Substring("sha256:".Length).Trim();
                             }
                         }
                     }
