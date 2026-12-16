@@ -79,22 +79,24 @@ public static class AgentLiveCheck
             // --- UAC prompt, legacy JPEG stream (GDI capture)
             Check(UacRound("2-uac-prompt-legacy.jpg", () => _frames), "Legacy stream: UAC prompt captured and dismissed remotely");
 
-            // --- Region updates (Desktop Duplication), what real viewers use
-            SendEncrypted(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates });
-            Thread.Sleep(2000);
-            Check(_monitorLists > 0 && _updates > 0, "Region mode: monitor list and screen updates arrive (" + _updates + ")");
-            Check(UacRound(null, () => _updates), "Region mode: screen updates keep flowing on the UAC prompt, and Escape dismisses it");
-
-            // --- Ctrl+Alt+Del through the service
+            // --- Ctrl+Alt+Del through the service (legacy stream, so the picture can be saved)
             SendEncrypted(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.SecureAttention });
             bool sasShown = WaitFor(SecureDesktopShowing, 5000);
             Check(sasShown, "Ctrl+Alt+Del button opens the Windows security screen");
             if (sasShown)
             {
-                Thread.Sleep(1500);
+                Thread.Sleep(2500);
+                Save("3-ctrl-alt-del-screen.jpg");
                 SendKey(0x1B);
                 Check(WaitFor(() => !SecureDesktopShowing(), 8000), "Escape from the viewer closes the security screen");
+                Thread.Sleep(1000);
             }
+
+            // --- Region updates (Desktop Duplication), what real viewers use
+            SendEncrypted(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates });
+            Thread.Sleep(2000);
+            Check(_monitorLists > 0 && _updates > 0, "Region mode: monitor list and screen updates arrive (" + _updates + ")");
+            Check(UacRound(null, () => _updates), "Region mode: screen updates keep flowing on the UAC prompt, and Escape dismisses it");
 
             host.DisconnectViewerAsync().GetAwaiter().GetResult();
         }
@@ -147,10 +149,18 @@ public static class AgentLiveCheck
         Thread.Sleep(1500);
         int during = counter() - before;
         Check(during > 0, "  viewer kept receiving the screen while the UAC prompt showed (" + during + " packets)");
+        bool stillShowing = SecureDesktopShowing();
+        Check(stillShowing, "  UAC prompt still open when the viewer acts (nobody answered it locally)");
         if (saveAs != null)
         {
             Save(saveAs);
             Check(NotBlack(_lastJpeg), "  captured UAC picture is not black");
+        }
+        if (!stillShowing)
+        {
+            bool fin = uac.Wait(10000);
+            Console.WriteLine("    prompt was answered before the viewer acted: " + (fin ? uac.Result : "still pending"));
+            return false;
         }
 
         SendKey(0x1B); // Escape = No
