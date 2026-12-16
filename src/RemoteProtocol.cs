@@ -31,7 +31,10 @@ namespace SecureRdpManager
         TotpCode = 35,      // Viewer -> Host: 6-digit authenticator code, ASCII
         HostMacAddresses = 36, // Host -> Viewer after login: comma-separated MACs for Wake-on-LAN
         SystemInfo = 37,    // Host -> Viewer, answer to RequestSystemInfo: "label TAB value" lines (see SystemInfo.cs)
-        Annotation = 38     // Viewer -> Host: drawing on the host's screen (see AnnotationCodec)
+        Annotation = 38,    // Viewer -> Host: drawing on the host's screen (see AnnotationCodec)
+        ShellOutput = 39,   // Host -> Viewer: UTF-8 text the remote command prompt printed
+        ShellInput = 40,    // Viewer -> Host: one UTF-8 command line
+        ShellClosed = 41    // Host -> Viewer: the command prompt ended or was refused (UTF-8 reason)
     }
 
     /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>
@@ -95,6 +98,9 @@ namespace SecureRdpManager
         public const byte RecordingStopped = 0x24;
         /// <summary>Viewer asks for the host's system info (packet 37 answers).</summary>
         public const byte RequestSystemInfo = 0x25;
+        /// <summary>Open / close a command prompt on the host (unattended-password sessions only, runs as the signed-in user).</summary>
+        public const byte ShellOpen = 0x26;
+        public const byte ShellClose = 0x27;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>

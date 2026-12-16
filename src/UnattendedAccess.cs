@@ -191,6 +191,15 @@ namespace SecureRdpManager
             _engine.SecureAttentionHandler = secureAttention;
             _engine.RestartHandler = RestartPc;
             _engine.UnattendedTotpSecret = config.TotpSecret;
+            // The command prompt runs as the signed-in user, never as SYSTEM; at the sign-in screen there is none.
+            _engine.ShellFactory = () =>
+            {
+                SessionUser u = _user;
+                if (u == null) return null;
+                string profile = ReceiveFolderFor(u.Token);
+                if (profile != null) profile = Path.GetDirectoryName(Path.GetDirectoryName(profile)); // ...\Downloads\OneLink Received -> profile
+                return PipeShell.StartAsUser(u.Token, profile);
+            };
             _engine.StatusChanged += text => { var h = StatusChanged; if (h != null) h(text); };
 
             // Audit trail of unattended sessions, readable by users, written only by SYSTEM

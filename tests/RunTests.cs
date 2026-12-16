@@ -1537,6 +1537,51 @@ public static class TestRunner
                        drawn[1].Points.Count == 4 && drawn[1].Points[0] > drawn[0].Points[0] && drawn[2].Op == AnnotationOp.Clear,
                     "Viewer's drawing reaches the host in screen pixels (" + drawn.Count + " events)");
 
+            // Remote command prompt: unattended sessions only, closed by pause and by disconnect
+            Func<string, bool, string> runShell = (cred, pauseMidway) =>
+            {
+                var got = new StringBuilder();
+                string closedWhy = null;
+                RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
+                {
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.ShellOpen })).GetAwaiter().GetResult();
+                    Thread.Sleep(300);
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ShellInput, Encoding.UTF8.GetBytes("echo onelink-shell-æøå"))).GetAwaiter().GetResult();
+                    DateTime until = DateTime.UtcNow.AddSeconds(15);
+                    bool paused = false;
+                    while (DateTime.UtcNow < until && closedWhy == null)
+                    {
+                        byte[] m = v.ReceiveBinaryAsync(1000).GetAwaiter().GetResult();
+                        RemotePacketType type; byte[] payload;
+                        if (m != null && c.TryDecryptPacket(m, out type, out payload))
+                        {
+                            if (type == RemotePacketType.ShellOutput) got.Append(Encoding.UTF8.GetString(payload));
+                            else if (type == RemotePacketType.ShellClosed) closedWhy = Encoding.UTF8.GetString(payload);
+                        }
+                        if (got.ToString().Contains("onelink-shell-æøå") && !got.ToString().Contains("echo onelink"))
+                        {
+                            if (!pauseMidway) break;
+                        }
+                        if (pauseMidway && !paused && got.ToString().IndexOf("onelink-shell-", StringComparison.Ordinal) >= 0)
+                        {
+                            paused = true;
+                            host.SetInputPaused(true);
+                        }
+                        if (!pauseMidway && got.ToString().Split(new[] { "onelink-shell-æøå" }, StringSplitOptions.None).Length > 2) break;
+                    }
+                });
+                host.SetInputPaused(false);
+                return closedWhy != null ? "closed:" + closedWhy : got.ToString();
+            };
+            string shellOut = runShell("Garden#2026", false);
+            Assert(shellOut.Contains("onelink-shell-æøå"), "Unattended session runs commands in the remote command prompt (" + (shellOut.Length > 120 ? shellOut.Substring(0, 120) : shellOut).Replace("\r", " ").Replace("\n", " ") + ")");
+            for (int i = 0; i < 100 && host.IsShellOpen; i++) Thread.Sleep(20);
+            Assert(!host.IsShellOpen, "The command prompt ends with the session");
+            string pinShell = runShell("739412", false);
+            Assert(pinShell.StartsWith("closed:", StringComparison.Ordinal) && pinShell.Contains("unattended"), "A PIN session can't open a command prompt (" + pinShell + ")");
+            string pausedShell = runShell("Garden#2026", true);
+            Assert(pausedShell.StartsWith("closed:", StringComparison.Ordinal) && pausedShell.Contains("paused"), "Pausing control closes the command prompt (" + (pausedShell.Length > 100 ? pausedShell.Substring(0, 100) : pausedShell) + ")");
+
             // System info on request
             List<KeyValuePair<string, string>> sysInfo = null;
             RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>

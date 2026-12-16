@@ -45,6 +45,8 @@ $sources = @(
     (Join-Path $srcDir "SystemInfo.cs"),
     (Join-Path $srcDir "Annotation.cs"),
     (Join-Path $srcDir "AnnotationOverlay.cs"),
+    (Join-Path $srcDir "RemoteShell.cs"),
+    (Join-Path $srcDir "ShellWindow.cs"),
     (Join-Path $srcDir "SessionRecording.cs"),
     (Join-Path $srcDir "RecordingPlayerWindow.cs"),
     (Join-Path $srcDir "UnattendedSetupWindow.cs"),

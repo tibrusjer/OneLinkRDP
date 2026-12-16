@@ -72,6 +72,15 @@ asks for the 6-digit code after the password is accepted.
   ACL. Changing the password keeps the authenticator that is already set up unless the box is unticked.
   A corrupt secret makes the whole config invalid (fail closed).
 
+## Command prompt
+
+Unattended-password sessions can open a command prompt on the host (*More → Command prompt*). Command 0x26
+opens it, packet 40 carries each typed line, packet 39 the output and packet 41 the end or refusal; 0x27
+closes it. The unattended host starts `cmd.exe /Q /K chcp 65001` with `CreateProcessAsUser` and the
+signed-in user's token (`src/RemoteShell.cs`), so it never runs as SYSTEM; with nobody signed in it is
+refused. PIN sessions are refused. Pausing control, ending the session or closing the window kills the
+process tree. The host's status line (and the helper's `sessions.log`) records that it was opened.
+
 ## Not covered yet
 
 - **Clipboard and the session bar** need the OneLink window: with OneLink closed, an unattended session has

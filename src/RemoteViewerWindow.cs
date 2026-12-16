@@ -64,6 +64,7 @@ namespace SecureRdpManager
         private long _lastDrawFlush;
         private readonly List<ushort> _pendingDraw = new List<ushort>();
         private MenuItem _drawItem;
+        private ShellWindow _shellWindow;
         private bool _privacyOn;
         private ChatPanel _chatPanel;
         private int _unreadChats;
@@ -228,6 +229,14 @@ namespace SecureRdpManager
             var clearDrawItem = new MenuItem { Header = "Clear drawings" };
             clearDrawItem.Click += (s, e) => SendDrawing(AnnotationOp.Clear, null);
             moreMenu.Items.Add(clearDrawItem);
+
+            var shellItem = new MenuItem
+            {
+                Header = unattendedSession ? "Command prompt on the partner PC..." : "Command prompt (needs the unattended password)",
+                IsEnabled = unattendedSession
+            };
+            shellItem.Click += (s, e) => OpenRemoteShell();
+            moreMenu.Items.Add(shellItem);
 
             var infoItem = new MenuItem { Header = "System info of the partner PC..." };
             infoItem.Click += (s, e) =>
@@ -559,6 +568,9 @@ namespace SecureRdpManager
         /// <summary>Drops the old connection and keys, and prepares a fresh handshake with the same credential.</summary>
         private void ResetForReconnect()
         {
+            var shellWin = _shellWindow;
+            if (shellWin != null)
+                Dispatcher.BeginInvoke(new Action(() => { if (!shellWin.IsEnded) shellWin.MarkEnded("Disconnected from the partner PC."); }));
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
             E2ESessionCipher old = _session;
@@ -835,6 +847,18 @@ namespace SecureRdpManager
                                 if (noticeOp == null) continue;
                             }
                         }
+                        else if (type == RemotePacketType.ShellOutput || type == RemotePacketType.ShellClosed)
+                        {
+                            string shellText = Encoding.UTF8.GetString(payload);
+                            bool closed = type == RemotePacketType.ShellClosed;
+                            var shellOp = Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                if (_shellWindow == null) return;
+                                if (closed) _shellWindow.MarkEnded(shellText);
+                                else _shellWindow.Append(shellText);
+                            }));
+                            if (shellOp == null) continue;
+                        }
                         else if (type == RemotePacketType.SystemInfo)
                         {
                             List<KeyValuePair<string, string>> info = SystemInfo.Decode(payload);
@@ -1106,6 +1130,26 @@ namespace SecureRdpManager
             nx = (ushort)Math.Round(rx * 65535.0);
             ny = (ushort)Math.Round(ry * 65535.0);
             return true;
+        }
+
+        // ---- REMOTE COMMAND PROMPT ----
+        private void OpenRemoteShell()
+        {
+            if (!_authenticated) return;
+            if (_shellWindow != null && !_shellWindow.IsEnded) { _shellWindow.Activate(); return; }
+            if (_shellWindow != null) _shellWindow.Close();
+            var w = new ShellWindow(this, "Command prompt: " + (string.IsNullOrWhiteSpace(_remoteName) ? _partnerId : _remoteName));
+            w.CommandEntered += line => SendPacketFireAndForget(RemotePacketType.ShellInput, Encoding.UTF8.GetBytes(line));
+            w.Closed += (s, e) =>
+            {
+                if (_shellWindow != w) return;
+                _shellWindow = null;
+                if (!w.IsEnded && _authenticated)
+                    SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.ShellClose });
+            };
+            _shellWindow = w;
+            w.Show();
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.ShellOpen });
         }
 
         // ---- DRAWING ON THE PARTNER'S SCREEN ----
@@ -1564,6 +1608,7 @@ namespace SecureRdpManager
         private void CleanupSession()
         {
             StopRecording(null);
+            if (_shellWindow != null) { var sw = _shellWindow; _shellWindow = null; try { sw.Close(); } catch { } }
             _windowClosed = true;
             _authenticated = false;
             _transfers.CancelAll("Viewer closed.");

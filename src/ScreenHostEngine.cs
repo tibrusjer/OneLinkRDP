@@ -426,6 +426,16 @@ namespace SecureRdpManager
         public event Action<bool> ViewerRecordingChanged;
         public event Action<AnnotationEvent> AnnotationReceived;
         private bool _annotationUnsupportedSent;
+
+        /// <summary>
+        /// Starts the command prompt for a viewer. Null: a prompt as this process's user, refused when this process
+        /// is SYSTEM. The unattended host sets it to start cmd.exe as the signed-in user (null result = nobody signed in).
+        /// </summary>
+        public Func<IRemoteShell> ShellFactory { get; set; }
+        private readonly object _shellLock = new object();
+        private IRemoteShell _shell;
+        private Task _shellSendChain = Task.FromResult(true);
+        public bool IsShellOpen { get { lock (_shellLock) return _shell != null; } }
         /// <summary>A viewer used a wrong PIN or password. Raised on a background thread.</summary>
         public event Action<CredentialKind> WrongCredential;
 
@@ -475,6 +485,7 @@ namespace SecureRdpManager
         {
             if (_inputPaused == paused) return;
             _inputPaused = paused;
+            if (paused) CloseShell("The person at the partner PC paused your control, so the command prompt was closed.");
             if (!_viewerAuthenticated || _cts == null) return;
             byte[] notice = Encoding.UTF8.GetBytes(paused
                 ? "The person at the partner PC paused your mouse and keyboard. You can still see the screen."
@@ -843,6 +854,15 @@ namespace SecureRdpManager
                     }
                     break;
 
+                case RemotePacketType.ShellInput:
+                {
+                    IRemoteShell sh;
+                    lock (_shellLock) sh = _shell;
+                    if (sh != null && !_inputPaused && payload.Length <= PipeShell.MaxLineChars * 4)
+                        sh.WriteLine(Encoding.UTF8.GetString(payload));
+                    break;
+                }
+
                 case RemotePacketType.Annotation:
                 {
                     AnnotationOp aop; uint color; List<ushort> pts;
@@ -947,6 +967,14 @@ namespace SecureRdpManager
                                 RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.ShellOpen)
+                        {
+                            OpenShell(token);
+                        }
+                        else if (cmd == RemoteControlCommand.ShellClose)
+                        {
+                            CloseShell(null);
                         }
                         else if (cmd == RemoteControlCommand.RequestSystemInfo)
                         {
@@ -1129,8 +1157,83 @@ namespace SecureRdpManager
             StartStreaming(token);
         }
 
+        private void OpenShell(CancellationToken token)
+        {
+            string refusal = null;
+            if (_sessionKind != CredentialKind.UnattendedPassword)
+                refusal = "The command prompt is only available in sessions opened with the PC's unattended access password.";
+            else if (_inputPaused)
+                refusal = "The person at the partner PC paused your control.";
+            if (refusal == null)
+            {
+                lock (_shellLock) { if (_shell != null) return; } // already open
+                IRemoteShell shell = null;
+                try
+                {
+                    Func<IRemoteShell> factory = ShellFactory;
+                    if (factory != null) shell = factory();
+                    else if (!PipeShell.RunningAsSystem()) shell = PipeShell.StartAsCurrentUser();
+                    if (shell == null) refusal = "Nobody is signed in to the partner PC, so there is no user to run the command prompt as.";
+                }
+                catch (Exception ex)
+                {
+                    refusal = "Could not start the command prompt: " + ex.Message;
+                }
+                if (shell != null)
+                {
+                    IRemoteShell opened = shell;
+                    opened.Output += text => QueueShellPacket(RemotePacketType.ShellOutput, text, token);
+                    opened.Exited += code =>
+                    {
+                        bool mine;
+                        lock (_shellLock) { mine = _shell == opened; if (mine) _shell = null; }
+                        if (mine) QueueShellPacket(RemotePacketType.ShellClosed, "The command prompt ended (exit code " + code + ").", token);
+                        try { opened.Dispose(); } catch { }
+                    };
+                    lock (_shellLock) _shell = opened;
+                    RaiseStatus("The partner opened a command prompt on this PC.");
+                    return;
+                }
+            }
+            QueueShellPacket(RemotePacketType.ShellClosed, refusal, token);
+        }
+
+        /// <summary>Closes the command prompt; tells the viewer why when <paramref name="reason"/> is set.</summary>
+        private void CloseShell(string reason)
+        {
+            IRemoteShell sh;
+            lock (_shellLock) { sh = _shell; _shell = null; }
+            if (sh == null) return;
+            try { sh.Dispose(); } catch { }
+            RaiseStatus("The partner's command prompt was closed.");
+            CancellationTokenSource cts = _cts;
+            if (reason != null && cts != null && _viewerAuthenticated) QueueShellPacket(RemotePacketType.ShellClosed, reason, cts.Token);
+        }
+
+        /// <summary>Shell packets go out strictly in order (output chunks must not overtake each other).</summary>
+        private void QueueShellPacket(RemotePacketType type, string text, CancellationToken token)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            byte[] payload = Encoding.UTF8.GetBytes(text);
+            lock (_shellLock)
+            {
+                _shellSendChain = _shellSendChain.ContinueWith(async t =>
+                {
+                    if (token.IsCancellationRequested || !_viewerAuthenticated) return;
+                    for (int off = 0; off < payload.Length; off += 16384)
+                    {
+                        int n = Math.Min(16384, payload.Length - off);
+                        byte[] part = new byte[n];
+                        Buffer.BlockCopy(payload, off, part, 0, n);
+                        try { await SendEncryptedAsync(type, part, token).ConfigureAwait(false); } catch { return; }
+                    }
+                }, TaskScheduler.Default).Unwrap();
+            }
+        }
+
         private void ResetViewerSession()
         {
+            CloseShell(null);
             _awaitingTotp = false;
             _pendingViewerName = null;
             _handshake = null;
