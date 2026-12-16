@@ -3,15 +3,15 @@ using System.Reflection;
 [assembly: AssemblyTitle("OneLink RDP")]
 [assembly: AssemblyProduct("OneLink RDP")]
 [assembly: AssemblyDescription("Easy remote control over the internet with a Partner ID and PIN")]
-[assembly: AssemblyVersion("0.0.7.0")]
-[assembly: AssemblyFileVersion("0.0.7.0")]
+[assembly: AssemblyVersion("0.0.8.0")]
+[assembly: AssemblyFileVersion("0.0.8.0")]
 
 namespace SecureRdpManager
 {
     public static class AppVersion
     {
         public const string ProductName = "OneLink RDP";
-        public const string Current = "0.0.7";
+        public const string Current = "0.0.8";
 
         /// <summary>
         /// Built-in GitHub Releases API feed for automatic update checks.
