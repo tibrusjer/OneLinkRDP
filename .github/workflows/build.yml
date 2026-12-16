@@ -40,6 +40,15 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build-installer.ps1 -Test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Package the portable version
+        shell: powershell
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'portable'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath .\dist\OneLinkRDP.exe -Destination $stage
+          Copy-Item -LiteralPath .\installer\portable-readme.txt -Destination (Join-Path $stage 'Read me.txt')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath .\dist\OneLink-Portable.zip -Force
+
       - name: Keep the built app and installer
         uses: actions/upload-artifact@v4
         with:
@@ -47,4 +56,5 @@ jobs:
           path: |
             dist/OneLinkRDP.exe
             dist/OneLinkSetup-*.exe
+            dist/OneLink-Portable.zip
           retention-days: 7

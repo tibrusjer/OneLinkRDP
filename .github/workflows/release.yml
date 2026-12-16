@@ -2,7 +2,8 @@ name: Build & Release OneLink RDP
 
 # Pushing a version tag (e.g. v0.0.8) is all a release needs:
 # this workflow stamps the version from the tag, builds, tests, builds the installer and
-# publishes the GitHub Release with OneLinkRDP.exe and OneLinkSetup-<version>.exe.
+# publishes the GitHub Release with OneLinkRDP.exe, OneLinkSetup-<version>.exe and
+# OneLink-Portable-<version>.zip.
 on:
   push:
     tags:
@@ -65,6 +66,16 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build-installer.ps1 -Version $version -Test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Package the portable version
+        shell: powershell
+        run: |
+          $version = $env:TAG_NAME -replace '^v', ''
+          $stage = Join-Path $env:RUNNER_TEMP 'portable'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath .\dist\OneLinkRDP.exe -Destination $stage
+          Copy-Item -LiteralPath .\installer\portable-readme.txt -Destination (Join-Path $stage 'Read me.txt')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath ".\dist\OneLink-Portable-$version.zip" -Force
+
       - name: Compute SHA-256 checksums
         id: hash
         shell: powershell
@@ -76,6 +87,11 @@ jobs:
           Write-Output "sha256=$sha" >> $env:GITHUB_OUTPUT
           Write-Output "setup_sha256=$setupSha" >> $env:GITHUB_OUTPUT
           Write-Output "setup_name=$setupName" >> $env:GITHUB_OUTPUT
+          $portableName = "OneLink-Portable-$version.zip"
+          $portableSha = (Get-FileHash -LiteralPath (Join-Path .\dist $portableName) -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "portable_name=$portableName" >> $env:GITHUB_OUTPUT
+          Write-Output "portable_sha256=$portableSha" >> $env:GITHUB_OUTPUT
+          "$portableSha  $portableName" | Set-Content -LiteralPath (Join-Path .\dist "$portableName.sha256.txt") -Encoding ASCII
           "$sha  OneLinkRDP.exe" | Set-Content -LiteralPath .\dist\OneLinkRDP.exe.sha256.txt -Encoding ASCII
           "$setupSha  $setupName" | Set-Content -LiteralPath (Join-Path .\dist "$setupName.sha256.txt") -Encoding ASCII
 
@@ -85,6 +101,8 @@ jobs:
           SHA256: ${{ steps.hash.outputs.sha256 }}
           SETUP_SHA256: ${{ steps.hash.outputs.setup_sha256 }}
           SETUP_NAME: ${{ steps.hash.outputs.setup_name }}
+          PORTABLE_NAME: ${{ steps.hash.outputs.portable_name }}
+          PORTABLE_SHA256: ${{ steps.hash.outputs.portable_sha256 }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
@@ -98,7 +116,7 @@ jobs:
 
           **New to OneLink?** Download **``$env:SETUP_NAME``** and run it. It installs in a few seconds without admin rights, adds OneLink to the Start menu, and opens it.
 
-          Prefer no install? ``OneLinkRDP.exe`` is the same app as a single file you can run from anywhere.
+          **Prefer no install?** Download **``$env:PORTABLE_NAME``**, unzip it anywhere (even a USB stick) and run ``OneLinkRDP.exe``. ``OneLinkRDP.exe`` on its own is the same portable app without the zip.
 
           Share your Partner ID and PIN, or enter a partner's to control their PC over the internet. Existing users are offered this update inside the app.
 
@@ -106,10 +124,11 @@ jobs:
 
           SHA256: $env:SHA256
           Installer SHA256 (``$env:SETUP_NAME``): $env:SETUP_SHA256
+          Portable SHA256 (``$env:PORTABLE_NAME``): $env:PORTABLE_SHA256
           "@
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
-          $assets = @('.\dist\OneLinkRDP.exe', '.\dist\OneLinkRDP.exe.sha256.txt', ".\dist\$env:SETUP_NAME", ".\dist\$env:SETUP_NAME.sha256.txt")
+          $assets = @('.\dist\OneLinkRDP.exe', '.\dist\OneLinkRDP.exe.sha256.txt', ".\dist\$env:SETUP_NAME", ".\dist\$env:SETUP_NAME.sha256.txt", ".\dist\$env:PORTABLE_NAME", ".\dist\$env:PORTABLE_NAME.sha256.txt")
 
           gh release view $env:TAG_NAME *> $null
           if ($LASTEXITCODE -eq 0) {

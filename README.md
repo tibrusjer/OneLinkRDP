@@ -7,7 +7,8 @@ A lightweight Windows app for remote control over the internet. Share a **Partne
 Get the latest release from the [Releases page](https://github.com/tibrusjer/OneLinkRDP/releases/latest):
 
 - **`OneLinkSetup-<version>.exe` (recommended):** installs OneLink for your Windows user in a few seconds, without admin rights, adds it to the Start menu (and the desktop if you like) and opens it. Uninstall from **Settings → Apps**.
-- **`OneLinkRDP.exe`:** the same app as a single file you can run from anywhere, for example a USB stick.
+- **`OneLink-Portable-<version>.zip` (portable):** no install. Unzip it anywhere, for example a USB stick, and run `OneLinkRDP.exe`. Each PC still keeps its own Partner ID.
+- **`OneLinkRDP.exe`:** the portable app as a bare file, without the zip.
 
 Both update themselves from inside the app. OneLink isn't code-signed yet, so Windows may show **"Windows protected your PC"**: click **More info → Run anyway**. See [`docs/code-signing.md`](docs/code-signing.md) for what removing that warning would take.
 
@@ -56,7 +57,7 @@ or let the helper script check your working tree, do a local build, and push `ma
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-to-github.ps1 -Tag v0.0.8
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) then stamps the version from the tag into `src\AppVersion.cs`, builds `OneLinkRDP.exe`, runs the unit, live relay and WPF smoke tests, builds `OneLinkSetup-<version>.exe` with Inno Setup and checks that it installs, starts and uninstalls cleanly, and publishes the GitHub Release with both files and the SHA-256 the updater checks. Existing users are offered the update on their next launch. To rebuild an existing release, run the workflow manually from the Actions tab with that tag.
+GitHub Actions (`.github/workflows/release.yml`) then stamps the version from the tag into `src\AppVersion.cs`, builds `OneLinkRDP.exe`, runs the unit, live relay and WPF smoke tests, builds `OneLinkSetup-<version>.exe` with Inno Setup and checks that it installs, starts and uninstalls cleanly, and publishes the GitHub Release with the installer, the portable zip, the bare exe and the SHA-256 the updater checks. Existing users are offered the update on their next launch. To rebuild an existing release, run the workflow manually from the Actions tab with that tag.
 
 Bumping `Current` in `src\AppVersion.cs` is optional, but keeps local builds showing the right version.
 
