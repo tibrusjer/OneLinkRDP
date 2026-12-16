@@ -29,6 +29,8 @@ namespace SecureRdpManager
     {
         bool IsRunning { get; }
         bool IsViewerConnected { get; }
+        /// <summary>The connected viewer got in with the unattended password.</summary>
+        bool IsViewerUnattended { get; }
         string ActiveRelayUrl { get; }
         string ReceiveFolder { get; }
         event Action<string> StatusChanged;
@@ -415,6 +417,8 @@ namespace SecureRdpManager
         public event Action<FileTransferProgress> TransferProgress;
         public event Action<string> ChatReceived;
         public event Action<bool> PrivacyModeRequested;
+        /// <summary>A viewer used a wrong PIN or password. Raised on a background thread.</summary>
+        public event Action<CredentialKind> WrongCredential;
 
         public bool IsRunning { get; private set; }
         public string ActiveRelayUrl { get { return _relayWsUrl; } }
@@ -950,6 +954,8 @@ namespace SecureRdpManager
                 if (!hs.TryHandleViewerConfirm(body, out reply, out cipher))
                 {
                     TimeSpan lockout = limiter.RecordFailure();
+                    var wrong = WrongCredential;
+                    if (wrong != null) { try { wrong(hs.Kind); } catch { } }
                     int secs = (int)Math.Ceiling(lockout.TotalSeconds);
                     RaiseStatus(secs > 0
                         ? "Blocked connection attempt (" + what + "). New attempts locked for " + secs + " s."

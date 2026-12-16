@@ -1012,6 +1012,23 @@ public static class TestRunner
                AddressBookStore.Find(list, "482915307") == null,
             "Address book: only the newest recents are kept, favorites never drop off");
 
+        string logPath = Path.Combine(Path.GetTempPath(), "onelink-log-" + Guid.NewGuid().ToString("N") + ".log");
+        try
+        {
+            ConnectionLog.Append(logPath, new ConnectionLogEntry { Utc = t0, Direction = "out", Peer = "482 915 307", Via = "password", Event = "connected" });
+            ConnectionLog.Append(logPath, new ConnectionLogEntry { Utc = t0.AddMinutes(90), Direction = "out", Peer = "482 915 307", Via = "password", Event = "ended", Seconds = 5400 });
+            File.AppendAllText(logPath, "not json\n");
+            ConnectionLog.Append(logPath, new ConnectionLogEntry { Utc = t0.AddMinutes(95), Direction = "in", Via = "password", Event = "wrong-credential" });
+            var log = ConnectionLog.Read(logPath, 10);
+            Assert(log.Count == 3 && log[0].Event == "wrong-credential" && log[1].Seconds == 5400 && log[2].Utc == t0,
+                "Connection log reads newest first and skips broken lines");
+            Assert(log[1].Describe() == "Session with 482 915 307 ended after 1 h 30 min" &&
+                   log[0].Describe() == "Blocked a wrong unattended password" &&
+                   log[2].Describe() == "Connected to 482 915 307 with the unattended password",
+                "Connection log entries read as plain sentences (" + log[1].Describe() + ")");
+        }
+        finally { try { File.Delete(logPath); } catch { } }
+
         string path = Path.Combine(Path.GetTempPath(), "onelink-ab-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {

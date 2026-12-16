@@ -180,9 +180,40 @@ namespace SecureRdpManager
             _engine.SecureAttentionHandler = secureAttention;
             _engine.RestartHandler = RestartPc;
             _engine.StatusChanged += text => { var h = StatusChanged; if (h != null) h(text); };
+
+            // Audit trail of unattended sessions, readable by users, written only by SYSTEM
+            DateTime connectedAt = DateTime.MinValue;
+            string viewer = null;
+            bool unattendedViewer = false;
+            _engine.ViewerConnected += name =>
+            {
+                connectedAt = DateTime.UtcNow;
+                viewer = name;
+                unattendedViewer = _engine.IsViewerUnattended;
+                if (unattendedViewer) Log("connected", name, 0);
+            };
+            _engine.ViewerDisconnected += () =>
+            {
+                if (unattendedViewer) Log("ended", viewer, (int)(DateTime.UtcNow - connectedAt).TotalSeconds);
+                unattendedViewer = false;
+            };
+            _engine.WrongCredential += kind => { if (kind == CredentialKind.UnattendedPassword) Log("wrong-credential", null, 0); };
         }
 
         public ScreenHostEngine Engine { get { return _engine; } }
+
+        private static void Log(string ev, string peer, int seconds)
+        {
+            ConnectionLog.Append(ConnectionLog.UnattendedLogPath, new ConnectionLogEntry
+            {
+                Utc = DateTime.UtcNow,
+                Direction = "in",
+                Peer = peer,
+                Via = "password",
+                Event = ev,
+                Seconds = seconds
+            });
+        }
 
         /// <summary>Restarts Windows in 5 seconds (time for the viewer to get the notice). We run as SYSTEM.</summary>
         private static bool RestartPc()
@@ -198,7 +229,9 @@ namespace SecureRdpManager
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
                     p.WaitForExit(10000);
-                    return p.HasExited && p.ExitCode == 0;
+                    bool ok = p.HasExited && p.ExitCode == 0;
+                    if (ok) Log("restart", "The remote viewer", 0);
+                    return ok;
                 }
             }
             catch { return false; }

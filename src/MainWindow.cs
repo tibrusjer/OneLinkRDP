@@ -69,6 +69,8 @@ namespace SecureRdpManager
         private TextBlock _connectHintText;
         private HostChatWindow _hostChat;
         private PrivacyMode _privacy;
+        private DateTime _hostSessionStartUtc;
+        private bool _hostSessionLogged;
         private string _hostViewerName;
         private readonly AddressBookStore _addressBookStore = new AddressBookStore();
         private List<AddressBookEntry> _addressBook;
@@ -564,6 +566,13 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _hostToggleBtn.Click += ToggleHostSharing_Click;
             DockPanel.SetDock(_hostToggleBtn, Dock.Right);
             hostFoot.Children.Add(_hostToggleBtn);
+            var historyBtn = UiTheme.CreateGhostButton("History");
+            historyBtn.FontSize = 12;
+            historyBtn.Margin = new Thickness(0, 0, 6, 0);
+            historyBtn.ToolTip = "Who connected to this PC, and where you connected to";
+            historyBtn.Click += (s, e) => ShowConnectionHistory();
+            DockPanel.SetDock(historyBtn, Dock.Right);
+            hostFoot.Children.Add(historyBtn);
 
             _hostStatusHint = new TextBlock
             {
@@ -867,11 +876,20 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             };
             active.ViewerConnected += viewerName =>
             {
+                // Unattended sessions are logged by the helper itself (tamper-proof log in Program Files)
+                _hostSessionLogged = !active.IsViewerUnattended;
+                _hostSessionStartUtc = DateTime.UtcNow;
+                if (_hostSessionLogged) LogConnection("in", viewerName, "pin", "connected", 0);
                 var op = Dispatcher.BeginInvoke(new Action(() => ShowSessionBar(viewerName)));
                 if (op == null) return;
             };
             active.ViewerDisconnected += () =>
             {
+                if (_hostSessionLogged)
+                {
+                    _hostSessionLogged = false;
+                    LogConnection("in", _hostViewerName, "pin", "ended", (int)(DateTime.UtcNow - _hostSessionStartUtc).TotalSeconds);
+                }
                 var op = Dispatcher.BeginInvoke(new Action(CloseSessionBar));
                 if (op == null) return;
             };
@@ -1319,8 +1337,18 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     Environment.MachineName);
                 bool isPassword = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.UnattendedPassword;
                 bool remember = isPassword && _rememberPasswordCheck.IsChecked == true;
+                DateTime? connectedAt = null;
+                string via = isPassword ? "password" : "pin";
+                string shownId = RemoteProtocol.FormatPartnerId(partnerId);
+                viewer.Closed += (s2, e2) =>
+                {
+                    if (connectedAt.HasValue)
+                        LogConnection("out", shownId, via, "ended", (int)(DateTime.UtcNow - connectedAt.Value).TotalSeconds);
+                };
                 viewer.Authenticated += remoteName =>
                 {
+                    if (!connectedAt.HasValue) LogConnection("out", shownId, via, "connected", 0);
+                    connectedAt = DateTime.UtcNow;
                     AddressBookStore.RecordConnection(_addressBook, partnerId, remoteName, DateTime.UtcNow);
                     _addressBookStore.Save(_addressBook);
                     if (remember)
@@ -1337,6 +1365,70 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 MessageBox.Show("Could not open remote viewer:\n\n" + ex.Message, "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        // ------------------------------------------------------------------ connection history
+
+        private static void LogConnection(string direction, string peer, string via, string ev, int seconds)
+        {
+            ConnectionLog.Append(ConnectionLog.UserLogPath, new ConnectionLogEntry
+            {
+                Utc = DateTime.UtcNow,
+                Direction = direction,
+                Peer = peer,
+                Via = via,
+                Event = ev,
+                Seconds = seconds
+            });
+        }
+
+        private void ShowConnectionHistory()
+        {
+            var w = new Window
+            {
+                Title = "OneLink connection history",
+                Width = 560,
+                Height = 520,
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = UiTheme.BgCanvas
+            };
+            var stack = new StackPanel { Margin = new Thickness(18) };
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Sessions to and from this PC, newest first. Unattended sessions are recorded by the background helper, so they're listed even when OneLink was closed.",
+                Foreground = UiTheme.TextMuted,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            });
+            List<ConnectionLogEntry> entries = ConnectionLog.ReadAll(300);
+            if (entries.Count == 0)
+                stack.Children.Add(new TextBlock { Text = "No sessions yet.", Foreground = UiTheme.TextSecondary });
+            foreach (ConnectionLogEntry entry in entries)
+            {
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var when = new TextBlock
+                {
+                    Text = entry.Utc.ToLocalTime().ToString("d MMM HH:mm"),
+                    Foreground = UiTheme.TextMuted,
+                    FontSize = 12,
+                    Width = 96
+                };
+                DockPanel.SetDock(when, Dock.Left);
+                row.Children.Add(when);
+                bool alert = entry.Event == "wrong-credential" || entry.Event == "restart";
+                row.Children.Add(new TextBlock
+                {
+                    Text = (entry.Direction == "in" ? "⬇ " : "⬆ ") + entry.Describe(),
+                    Foreground = alert ? UiTheme.AccentAmberText : UiTheme.TextPrimary,
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                stack.Children.Add(row);
+            }
+            w.Content = new ScrollViewer { Content = stack, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            w.ShowDialog();
         }
 
         // ------------------------------------------------------------------ address book

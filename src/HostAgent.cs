@@ -770,6 +770,8 @@ namespace SecureRdpManager
 
         public bool IsRunning { get { return _running && !_disposed; } }
         public bool IsViewerConnected { get { return _viewerConnected; } }
+        public bool IsViewerUnattended { get { return _viewerConnected && _viewerUnattended; } }
+        private volatile bool _viewerUnattended;
         public string ActiveRelayUrl { get { return _activeRelayUrl ?? _relayUrl; } }
         public string ReceiveFolder { get { return _receiveFolder ?? FileTransferManager.DefaultReceiveFolder(); } }
 
@@ -975,6 +977,7 @@ namespace SecureRdpManager
                     RaiseStatus(AgentProtocol.Str(m, "text"));
                     break;
                 case "viewerConnected":
+                    _viewerUnattended = AgentProtocol.Bool(m, "unattended");
                     _viewerConnected = true;
                     { var h = ViewerConnected; if (h != null) h(AgentProtocol.Str(m, "name") ?? "Remote Viewer"); }
                     break;
