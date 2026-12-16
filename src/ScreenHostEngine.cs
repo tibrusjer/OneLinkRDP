@@ -36,10 +36,13 @@ namespace SecureRdpManager
         event Action ViewerDisconnected;
         event Action<string> ClipboardTextReceived;
         event Action<FileTransferProgress> TransferProgress;
+        /// <summary>A chat message from the viewer. Raised on a background thread.</summary>
+        event Action<string> ChatReceived;
         Task StartAsync();
         Task DisconnectViewerAsync();
         void SendClipboardText(string text);
         Task SendFileAsync(string path);
+        void SendChat(string text);
     }
 
     public static class NativeInputAndScreen
@@ -404,6 +407,7 @@ namespace SecureRdpManager
         public event Action<string> ClipboardTextReceived;
         /// <summary>File transfer progress in either direction. Raised on a background thread.</summary>
         public event Action<FileTransferProgress> TransferProgress;
+        public event Action<string> ChatReceived;
 
         public bool IsRunning { get; private set; }
         public string ActiveRelayUrl { get { return _relayWsUrl; } }
@@ -504,6 +508,20 @@ namespace SecureRdpManager
             var unused = Task.Run(async () =>
             {
                 try { await SendEncryptedAsync(RemotePacketType.ClipboardText, payload, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        /// <summary>Sends a chat message to the connected viewer.</summary>
+        public void SendChat(string text)
+        {
+            if (!_viewerAuthenticated || _cts == null) return;
+            byte[] payload;
+            try { payload = ChatCodec.Encode(text); } catch (ArgumentException) { return; }
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.ChatMessage, payload, token).ConfigureAwait(false); }
                 catch { }
             });
         }
@@ -699,6 +717,15 @@ namespace SecureRdpManager
 
             switch (type)
             {
+                case RemotePacketType.ChatMessage:
+                    string chatText;
+                    if (ChatCodec.TryDecode(payload, out chatText))
+                    {
+                        var chat = ChatReceived;
+                        if (chat != null) chat(chatText);
+                    }
+                    break;
+
                 case RemotePacketType.ClipboardText:
                     string clipText;
                     if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)

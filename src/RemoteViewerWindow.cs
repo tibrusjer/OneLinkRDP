@@ -51,6 +51,9 @@ namespace SecureRdpManager
         private TextBlock _overlayTitle;
         private TextBlock _overlaySub;
         private Button _clipboardBtn;
+        private Button _chatBtn;
+        private ChatPanel _chatPanel;
+        private int _unreadChats;
         private Border _transferBar;
         private TextBlock _transferText;
 
@@ -177,6 +180,14 @@ namespace SecureRdpManager
             sendFilesBtn.Click += (s, e) => PickAndSendFiles();
             rightBtns.Children.Add(sendFilesBtn);
 
+            _chatBtn = UiTheme.CreateSecondaryButton("Chat");
+            _chatBtn.Padding = new Thickness(10, 5, 10, 5);
+            _chatBtn.FontSize = 12;
+            _chatBtn.Margin = new Thickness(0, 0, 6, 0);
+            _chatBtn.ToolTip = "Chat with the person at the partner PC";
+            _chatBtn.Click += (s, e) => ToggleChat(_chatPanel.Visibility != Visibility.Visible);
+            rightBtns.Children.Add(_chatBtn);
+
             var winKeyBtn = UiTheme.CreateSecondaryButton("Win Key");
             winKeyBtn.Padding = new Thickness(10, 5, 10, 5);
             winKeyBtn.FontSize = 12;
@@ -235,8 +246,11 @@ namespace SecureRdpManager
             _screenImage = new Image
             {
                 Stretch = Stretch.Fill,
-                Cursor = Cursors.Arrow
+                Cursor = Cursors.Arrow,
+                Focusable = true
             };
+            // Clicking the remote screen takes the keyboard back from the chat box
+            _screenImage.PreviewMouseDown += (s, e) => { if (!_screenImage.IsKeyboardFocused) Keyboard.Focus(_screenImage); };
             RenderOptions.SetBitmapScalingMode(_screenImage, BitmapScalingMode.HighQuality);
 
             _screenImage.MouseMove += OnImageMouseMove;
@@ -306,8 +320,22 @@ namespace SecureRdpManager
             _overlayPanel.Child = ovStack;
             canvasGrid.Children.Add(_overlayPanel);
 
-            Grid.SetRow(canvasGrid, 1);
-            root.Children.Add(canvasGrid);
+            // Screen on the left, chat (hidden until opened or a message arrives) on the right
+            var middle = new Grid();
+            middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            middle.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            middle.Children.Add(canvasGrid);
+            _chatPanel = new ChatPanel("Chat with " + _partnerId) { Width = 300, Visibility = Visibility.Collapsed };
+            _chatPanel.SendRequested += text =>
+            {
+                if (!_authenticated) { _chatPanel.AddNotice("Not connected."); return; }
+                SendPacketFireAndForget(RemotePacketType.ChatMessage, ChatCodec.Encode(text));
+                _chatPanel.AddMessage(true, null, ChatCodec.Clean(text));
+            };
+            Grid.SetColumn(_chatPanel, 1);
+            middle.Children.Add(_chatPanel);
+            Grid.SetRow(middle, 1);
+            root.Children.Add(middle);
 
             _transferBar = new Border
             {
@@ -326,6 +354,36 @@ namespace SecureRdpManager
             root.Children.Add(_transferBar);
 
             Content = root;
+        }
+
+        private void ToggleChat(bool show)
+        {
+            _chatPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (show)
+            {
+                _unreadChats = 0;
+                _chatBtn.Content = "Chat";
+                _chatPanel.FocusInput();
+            }
+            else
+            {
+                Focus(); // keys go to the remote PC again
+            }
+        }
+
+        private void OnChatReceived(string text)
+        {
+            _chatPanel.AddMessage(false, "Partner", text);
+            if (_chatPanel.Visibility != Visibility.Visible)
+            {
+                // Open it so the message is seen, but don't steal the keyboard from the remote session
+                _chatPanel.Visibility = Visibility.Visible;
+            }
+            if (!_chatPanel.IsKeyboardFocusWithin)
+            {
+                _unreadChats++;
+                _chatBtn.Content = "Chat (" + _unreadChats + ")";
+            }
         }
 
         private async void StartSessionAsync()
@@ -590,6 +648,15 @@ namespace SecureRdpManager
                         else if (!_authenticated)
                         {
                             // Clipboard and files are only accepted once the host has approved the session.
+                        }
+                        else if (type == RemotePacketType.ChatMessage)
+                        {
+                            string chatText;
+                            if (ChatCodec.TryDecode(payload, out chatText))
+                            {
+                                var chatOp = Dispatcher.BeginInvoke(new Action(() => OnChatReceived(chatText)));
+                                if (chatOp == null) continue;
+                            }
                         }
                         else if (type == RemotePacketType.ClipboardText)
                         {
@@ -885,6 +952,7 @@ namespace SecureRdpManager
                 return;
             }
             if (_overlayPanel.Visibility == Visibility.Visible) return;
+            if (_chatPanel != null && _chatPanel.IsKeyboardFocusWithin) return; // typing a chat message
 
             int vk = KeyInterop.VirtualKeyFromKey(key);
             if (vk > 0 && vk <= 0xFE)
@@ -897,6 +965,7 @@ namespace SecureRdpManager
         private void OnViewerKeyUp(object sender, KeyEventArgs e)
         {
             if (_overlayPanel.Visibility == Visibility.Visible) return;
+            if (_chatPanel != null && _chatPanel.IsKeyboardFocusWithin) return;
             Key key = (e.Key == Key.System) ? e.SystemKey : e.Key;
             int vk = KeyInterop.VirtualKeyFromKey(key);
             if (vk > 0 && vk <= 0xFE)

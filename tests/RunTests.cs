@@ -1054,6 +1054,12 @@ public static class TestRunner
         Assert(RemoteProtocol.ClassifyCredential("Garden#2026") == CredentialKind.UnattendedPassword &&
                RemoteProtocol.ClassifyCredential("12345678a") == CredentialKind.UnattendedPassword,
             "Anything with a letter or symbol is read as the unattended password");
+        string chatOut;
+        Assert(ChatCodec.TryDecode(ChatCodec.Encode("  hello\u0007\nworld  "), out chatOut) && chatOut == "hello\nworld",
+            "Chat text is trimmed and loses control characters but keeps line breaks");
+        Assert(ChatCodec.Clean(new string('x', 5000)).Length == ChatCodec.MaxChars, "Chat messages are capped at 2000 characters");
+        Assert(!ChatCodec.TryDecode(new byte[] { 0xC3, 0x28 }, out chatOut) && !ChatCodec.TryDecode(new byte[0], out chatOut),
+            "Invalid UTF-8 and empty chat payloads are dropped");
         Assert(RemoteProtocol.ValidateUnattendedPassword("Garden#2026") == null, "A good unattended password is accepted");
         Assert(RemoteProtocol.ValidateUnattendedPassword("Ab1!") != null, "Unattended password shorter than 8 characters is refused");
         Assert(RemoteProtocol.ValidateUnattendedPassword("1234567890") != null, "Digits-only unattended password is refused (would look like a PIN)");
@@ -1175,6 +1181,30 @@ public static class TestRunner
                 unattendedSurvived = host.IsViewerConnected;
             });
             Assert(unattendedSurvived, "Removing the PIN keeps an unattended session connected");
+
+            // Chat both ways during a session
+            string hostGot = null;
+            Action<string> onChat = t => hostGot = t;
+            host.ChatReceived += onChat;
+            string viewerGot = null;
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ChatMessage, ChatCodec.Encode("Hei! Kan du se skjermen?"))).GetAwaiter().GetResult();
+                for (int i = 0; i < 100 && hostGot == null; i++) Thread.Sleep(20);
+                host.SendChat("Ja, takk \u2764");
+                for (int i = 0; i < 200 && viewerGot == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload; string text;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.ChatMessage && ChatCodec.TryDecode(payload, out text))
+                        viewerGot = text;
+                }
+            });
+            host.ChatReceived -= onChat;
+            Assert(hostGot == "Hei! Kan du se skjermen?", "Host receives the viewer's chat message (" + (hostGot ?? "null") + ")");
+            Assert(viewerGot == "Ja, takk \u2764", "Viewer receives the host's chat reply (" + (viewerGot ?? "null") + ")");
             Assert(host.IsRunning, "Unattended host keeps running");
         }
         catch (Exception ex)

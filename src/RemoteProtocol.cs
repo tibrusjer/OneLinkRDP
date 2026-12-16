@@ -23,7 +23,45 @@ namespace SecureRdpManager
         FileComplete = 11,  // Either side: uint32 id, 32-byte SHA-256 of the whole file
         FileCancel = 12,    // Either side: uint32 id, byte direction, UTF-8 reason
         ScreenUpdate = 13,  // Host -> Viewer: changed regions only (see ScreenUpdate / PacketCodec.EncodeScreenUpdate)
-        MonitorList = 14    // Host -> Viewer: monitors the host can share + which one is active
+        MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
+        // 15-31 are used by game mode (video, sound, direct link, controllers).
+        ChatMessage = 32    // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
+    }
+
+    /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>
+    public static class ChatCodec
+    {
+        public const int MaxChars = 2000;
+
+        public static byte[] Encode(string text)
+        {
+            string clean = Clean(text);
+            if (clean.Length == 0) throw new ArgumentException("Empty chat message.");
+            return Encoding.UTF8.GetBytes(clean);
+        }
+
+        public static bool TryDecode(byte[] payload, out string text)
+        {
+            text = null;
+            if (payload == null || payload.Length == 0 || payload.Length > MaxChars * 4) return false;
+            try { text = Clean(new UTF8Encoding(false, true).GetString(payload)); }
+            catch { return false; }
+            return text.Length > 0;
+        }
+
+        /// <summary>Trims, drops control characters (keeps line breaks and tabs) and caps the length.</summary>
+        public static string Clean(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var sb = new StringBuilder(Math.Min(text.Length, MaxChars));
+            foreach (char c in text)
+            {
+                if (char.IsControl(c) && c != '\n' && c != '\t') continue;
+                if (sb.Length >= MaxChars) break;
+                sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
     }
 
     /// <summary>First byte of a ControlCommand payload.</summary>

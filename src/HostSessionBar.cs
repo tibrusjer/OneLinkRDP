@@ -15,6 +15,7 @@ namespace SecureRdpManager
         public event Action StopRequested;
         public event Action SendFileRequested;
         public event Action OpenReceivedFolderRequested;
+        public event Action ChatRequested;
 
         private readonly TextBlock _transferText;
 
@@ -61,6 +62,18 @@ namespace SecureRdpManager
                 if (h != null) h();
             };
             row.Children.Add(sendBtn);
+
+            var chatBtn = UiTheme.CreateSecondaryButton("Chat");
+            chatBtn.Padding = new Thickness(10, 4, 10, 4);
+            chatBtn.FontSize = 11.5;
+            chatBtn.Margin = new Thickness(0, 0, 6, 0);
+            chatBtn.ToolTip = "Chat with the person controlling this PC";
+            chatBtn.Click += (s, e) =>
+            {
+                var h = ChatRequested;
+                if (h != null) h();
+            };
+            row.Children.Add(chatBtn);
 
             var stopBtn = UiTheme.CreateDangerButton("Stop Session");
             stopBtn.Padding = new Thickness(10, 4, 10, 4);

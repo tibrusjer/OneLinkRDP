@@ -504,6 +504,13 @@ namespace SecureRdpManager
                 case "sendFile":
                     SendFile(AgentProtocol.Long(m, "id"), AgentProtocol.Str(m, "path"));
                     break;
+                case "chat":
+                {
+                    var e = _engine;
+                    string text = AgentProtocol.Str(m, "text");
+                    if (e != null && text != null) e.SendChat(text);
+                    break;
+                }
             }
         }
 
@@ -628,12 +635,19 @@ namespace SecureRdpManager
                 Send(s);
             };
             Action<FileTransferProgress> progress = p => Send(AgentProtocol.FromProgress(p));
+            Action<string> chat = text =>
+            {
+                var s = AgentProtocol.Msg("chat");
+                s["text"] = text;
+                Send(s);
+            };
 
             engine.StatusChanged += status;
             engine.ViewerConnected += connected;
             engine.ViewerDisconnected += disconnected;
             engine.ClipboardTextReceived += clipboard;
             engine.TransferProgress += progress;
+            engine.ChatReceived += chat;
             return () =>
             {
                 engine.StatusChanged -= status;
@@ -641,6 +655,7 @@ namespace SecureRdpManager
                 engine.ViewerDisconnected -= disconnected;
                 engine.ClipboardTextReceived -= clipboard;
                 engine.TransferProgress -= progress;
+                engine.ChatReceived -= chat;
             };
         }
 
@@ -725,6 +740,7 @@ namespace SecureRdpManager
         public event Action ViewerDisconnected;
         public event Action<string> ClipboardTextReceived;
         public event Action<FileTransferProgress> TransferProgress;
+        public event Action<string> ChatReceived;
 
         public bool IsRunning { get { return _running && !_disposed; } }
         public bool IsViewerConnected { get { return _viewerConnected; } }
@@ -845,6 +861,14 @@ namespace SecureRdpManager
             try { Send(m); } catch { }
         }
 
+        public void SendChat(string text)
+        {
+            if (!_viewerConnected || string.IsNullOrEmpty(text)) return;
+            var m = AgentProtocol.Msg("chat");
+            m["text"] = text;
+            try { Send(m); } catch { }
+        }
+
         public async Task SendFileAsync(string path)
         {
             if (!_viewerConnected) throw new InvalidOperationException("No viewer is connected.");
@@ -924,6 +948,13 @@ namespace SecureRdpManager
                 {
                     string text = AgentProtocol.Str(m, "text");
                     var h = ClipboardTextReceived;
+                    if (h != null && !string.IsNullOrEmpty(text)) h(text);
+                    break;
+                }
+                case "chat":
+                {
+                    string text = AgentProtocol.Str(m, "text");
+                    var h = ChatReceived;
                     if (h != null && !string.IsNullOrEmpty(text)) h(text);
                     break;
                 }

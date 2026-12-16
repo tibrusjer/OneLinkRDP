@@ -67,6 +67,8 @@ namespace SecureRdpManager
         private TextBox _partnerIdInput;
         private TextBox _partnerPinInput;
         private TextBlock _connectHintText;
+        private HostChatWindow _hostChat;
+        private string _hostViewerName;
         private readonly AddressBookStore _addressBookStore = new AddressBookStore();
         private List<AddressBookEntry> _addressBook;
         private StackPanel _addressBookPanel;
@@ -880,6 +882,15 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 }));
                 if (op == null) return;
             };
+            active.ChatReceived += text =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    ShowHostChat(false);
+                    _hostChat.Panel.AddMessage(false, _hostViewerName ?? "Partner", text);
+                }));
+                if (op == null) return;
+            };
             active.TransferProgress += p =>
             {
                 string line = FileTransferManager.Describe(p);
@@ -1047,10 +1058,34 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             RefreshElevatedHelperUi();
         }
 
+        private void ShowHostChat(bool activate)
+        {
+            if (_hostChat == null)
+            {
+                _hostChat = new HostChatWindow(_hostViewerName ?? "partner");
+                _hostChat.Panel.SendRequested += text =>
+                {
+                    var host = _screenHost;
+                    if (host == null || !host.IsViewerConnected) { _hostChat.Panel.AddNotice("Nobody is connected."); return; }
+                    host.SendChat(text);
+                    _hostChat.Panel.AddMessage(true, null, ChatCodec.Clean(text));
+                };
+                _hostChat.Closed += (s, e) => _hostChat = null;
+                _hostChat.ShowActivated = activate;
+                _hostChat.Show();
+            }
+            else if (activate)
+            {
+                _hostChat.Activate();
+            }
+        }
+
         private void ShowSessionBar(string viewerName)
         {
             CloseSessionBar();
+            _hostViewerName = viewerName;
             _sessionBar = new HostSessionBar(viewerName);
+            _sessionBar.ChatRequested += () => ShowHostChat(true);
             _sessionBar.StopRequested += async () =>
             {
                 if (_screenHost != null)
@@ -1101,6 +1136,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
         private void CloseSessionBar()
         {
+            if (_hostChat != null)
+            {
+                try { _hostChat.Panel.AddNotice("Session ended."); } catch { }
+            }
             if (_sessionBar != null)
             {
                 try { _sessionBar.Close(); } catch { }
