@@ -1,32 +1,46 @@
-# Secure RDP Relay Server
+# OneLink RDP Relay Server (`relay.limadd.com`)
 
-A tiny, zero-dependency Node.js WebSocket relay that bridges **Secure RDP Manager** over the internet so **one `srdp://` link works automatically on both LAN and the internet** with zero extra VPN software installed on either PC.
+A tiny, zero-dependency Node.js WebSocket relay that bridges **OneLink RDP** over the internet so **one `srdp://` link works automatically on both LAN and the internet** with zero extra software on either PC.
 
 ## Security Model
 - **Zero credentials handled:** The relay only forwards opaque binary bytes of Windows' own TLS/NLA-encrypted RDP stream.
 - **256-bit random room tokens:** Every sharing session generates a fresh cryptographic room token.
-- **Optional `RELAY_SECRET`:** Set `RELAY_SECRET=<long-random-string>` in your host environment and enter the same secret in Secure RDP Manager (or bake `DefaultRelayUrl` / `DefaultRelaySecret` into `src/AppVersion.cs`) so only your own machines can use your relay.
-- **TLS/WSS enforced:** `SecureRdpManager.exe` strictly requires `wss://` for all remote relay URLs.
+- **Optional `RELAY_SECRET`:** Set `RELAY_SECRET=<long-random-string>` in `docker-compose.yml` and enter the same secret in OneLink RDP -> **Updates & Setup Guide** -> **Self-Hosted Internet Relay**.
+- **TLS/WSS enforced:** `OneLinkRDP.exe` strictly requires `wss://` for all remote relays.
 
-## Quick Deploy Options (2 Minutes)
+## Deploy on `relay.limadd.com` (2 Minutes)
 
-### Option A: Fly.io
+### 1. Add DNS Record
+In your DNS provider for `limadd.com`, add an **A record**:
+- **Host / Name:** `relay` (`relay.limadd.com`)
+- **Value:** Your server's public IPv4 address
+
+*(If using Cloudflare DNS, turn Proxy/Orange Cloud **OFF** or keep it ON with SSL mode **Full (Strict)** — Cloudflare supports WebSockets on 443.)*
+
+### 2. Start with Docker Compose + Automatic HTTPS (Caddy)
+On your server (with ports `80` and `443` open):
 ```bash
-cd relay-server
-fly launch --no-deploy
-# Optional: fly secrets set RELAY_SECRET="your-long-random-secret"
-fly deploy
+git clone https://github.com/tibrusjer/OneLinkRDP.git
+cd OneLinkRDP/relay-server
+docker compose up -d --build
 ```
-Your relay URL will be: `wss://<your-app-name>.fly.dev`
+Caddy automatically obtains and renews a free Let's Encrypt TLS certificate for `https://relay.limadd.com` (`wss://relay.limadd.com/ws`).
 
-### Option B: Render.com / Railway.app
-1. Push `relay-server/` to a GitHub repo (or deploy directly from Docker).
-2. Create a new **Web Service** using `Dockerfile` (HTTPS/WSS is enabled automatically!).
-3. Copy your `wss://<your-service>.onrender.com` (or `.up.railway.app`) URL into **Secure RDP Manager**.
-
-### Option C: Your Own VPS (Docker + Caddy/Nginx)
+Verify it's live:
 ```bash
-docker build -t secure-rdp-relay .
-docker run -d --name secure-rdp-relay -p 127.0.0.1:8080:8080 -e RELAY_SECRET="change-me" --restart unless-stopped secure-rdp-relay
+curl https://relay.limadd.com/health
+# Expected: {"ok":true,"service":"secure-rdp-relay","activeRooms":0}
 ```
-Put Caddy or Nginx with HTTPS in front proxying `/ws` and `/health` to `127.0.0.1:8080`.
+
+### Alternative: Already Running Nginx on `limadd.com`?
+Run just the relay container on loopback (`docker run -d --name onelink-relay -p 127.0.0.1:8080:8080 --restart unless-stopped $(docker build -q .)`) and add an Nginx HTTPS server block for `relay.limadd.com`:
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 3600s;
+}
+```

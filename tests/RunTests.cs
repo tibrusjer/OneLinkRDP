@@ -273,6 +273,10 @@ public static class TestRunner
             "GitHub Releases parser extracts OneLinkRDP.exe asset and SHA256 from release notes");
         Assert(AppVersion.DefaultUpdateFeedUrl == "https://api.github.com/repos/tibrusjer/OneLinkRDP/releases/latest",
             "Built-in DefaultUpdateFeedUrl points to tibrusjer/OneLinkRDP GitHub Releases API");
+        Assert(AppVersion.DefaultRelayUrl == "wss://relay.limadd.com",
+            "Built-in DefaultRelayUrl points to wss://relay.limadd.com");
+        Assert(new AppSettings().AutoStartInternetShare == true,
+            "AutoStartInternetShare defaults to true for automatic internet links");
 
         string httpDowngradeManifest = @"{ ""version"": ""2.0.0"", ""downloadUrl"": ""http://evil.example.com/app.exe"", ""releaseUrl"": ""https://example.com/v2"" }";
         var updHttp = UpdateChecker.ParseManifestJson(httpDowngradeManifest, "1.0.0");

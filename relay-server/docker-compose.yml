@@ -1,0 +1,28 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      - PORT=8080
+      - MAX_ROOMS=50
+      # Optional: set RELAY_SECRET and enter the same secret in OneLink RDP -> Updates & Setup Guide
+      # - RELAY_SECRET=change-me-to-a-long-random-secret
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - relay
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -34,6 +34,7 @@ namespace SecureRdpManager
         private readonly bool _smokeTestMode;
 
         private RelayHostBridge _relayHostBridge;
+        private System.Threading.CancellationTokenSource _relayAutoRetryCts;
         private readonly List<RelayClientBridge> _activeClientBridges = new List<RelayClientBridge>();
 
         private List<ConnectionProfile> _profiles;
@@ -155,6 +156,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             Closed += (s, e) =>
             {
                 if (_passwordBox != null) _passwordBox.Clear();
+                StopRelayAutoRetry();
                 if (_relayHostBridge != null) { _relayHostBridge.Dispose(); _relayHostBridge = null; }
                 foreach (var cb in _activeClientBridges)
                 {
@@ -176,6 +178,12 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                     if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl()))
                     {
                         CheckForUpdatesAsync(false);
+                    }
+
+                    bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
+                    if (autoShare && !string.IsNullOrWhiteSpace(GetEffectiveRelayUrl()))
+                    {
+                        StartInternetRelayAutoLoop();
                     }
                 };
             }
@@ -1503,10 +1511,54 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             return (AppVersion.DefaultRelaySecret ?? "").Trim();
         }
 
+        private void StopRelayAutoRetry()
+        {
+            if (_relayAutoRetryCts != null)
+            {
+                try { _relayAutoRetryCts.Cancel(); } catch { }
+                _relayAutoRetryCts.Dispose();
+                _relayAutoRetryCts = null;
+            }
+        }
+
+        private async void StartInternetRelayAutoLoop()
+        {
+            StopRelayAutoRetry();
+            _relayAutoRetryCts = new System.Threading.CancellationTokenSource();
+            var token = _relayAutoRetryCts.Token;
+
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    if (_relayHostBridge == null || !_relayHostBridge.IsRunning)
+                    {
+                        bool connected = await TryStartInternetRelayAsync(false);
+                        if (connected)
+                        {
+                            // Poll lightly while running; if relay later drops, loop automatically reconnects!
+                            while (!token.IsCancellationRequested && _relayHostBridge != null && _relayHostBridge.IsRunning)
+                            {
+                                await System.Threading.Tasks.Task.Delay(3000, token);
+                            }
+                        }
+                    }
+
+                    if (!token.IsCancellationRequested)
+                    {
+                        await System.Threading.Tasks.Task.Delay(15000, token);
+                    }
+                }
+            }
+            catch (System.Threading.Tasks.TaskCanceledException) { }
+            catch { }
+        }
+
         private async void ToggleInternetRelayShare_Click(object sender, RoutedEventArgs e)
         {
             if (_relayHostBridge != null && _relayHostBridge.IsRunning)
             {
+                StopRelayAutoRetry();
                 _relayHostBridge.Dispose();
                 _relayHostBridge = null;
                 _internetShareBtn.Content = "Start Internet + LAN Sharing";
@@ -1518,22 +1570,38 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 return;
             }
 
-            string rawUrl = (_shareRelayUrlBox.Text ?? "").Trim();
+            StopRelayAutoRetry();
+            bool ok = await TryStartInternetRelayAsync(true);
+            if (ok)
+            {
+                StartInternetRelayAutoLoop();
+            }
+        }
+
+        private async System.Threading.Tasks.Task<bool> TryStartInternetRelayAsync(bool userInitiated)
+        {
+            string rawUrl = (_shareRelayUrlBox.Text ?? GetEffectiveRelayUrl()).Trim();
             string err;
             string normUrl = RelayHelper.NormalizeAndValidateRelayUrl(rawUrl, out err);
             if (err != null)
             {
-                MessageBox.Show(
-                    err + "\n\nDeploy the included relay-server/ folder (takes ~2 min on Fly.io, Render, or Railway) and paste your wss:// URL here.",
-                    "Internet Relay URL Needed",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-                return;
+                if (userInitiated)
+                {
+                    MessageBox.Show(
+                        err + "\n\nDeploy relay-server/ to your server (e.g. relay.limadd.com) and enter your wss:// URL here.",
+                        "Internet Relay URL Needed",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                }
+                return false;
             }
 
-            _shareRelayUrlBox.Text = normUrl;
-            _settings.RelayServerUrl = normUrl;
-            _settingsStore.Save(_settings);
+            if (userInitiated)
+            {
+                _shareRelayUrlBox.Text = normUrl;
+                _settings.RelayServerUrl = normUrl;
+                _settingsStore.Save(_settings);
+            }
 
             _internetShareBtn.IsEnabled = false;
             _internetShareBtn.Content = "Connecting to Relay...";
@@ -1543,11 +1611,21 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
             {
                 string roomToken = RelayHelper.GenerateRoomToken();
                 var bridge = new RelayHostBridge(normUrl, roomToken, _cachedRdpPort, GetEffectiveRelaySecret());
-                bridge.StatusChanged += msg => Dispatcher.BeginInvoke(new Action(() =>
+                bridge.StatusChanged += msg =>
                 {
-                    _shareLiveBannerText.Text = "LIVE (LAN + INTERNET): " + msg;
-                    SetStatus(msg);
-                }));
+                    var op = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _shareLiveBannerText.Text = "LIVE (LAN + INTERNET): " + msg;
+                        SetStatus(msg);
+                        if (!bridge.IsRunning)
+                        {
+                            _internetShareBtn.Content = "Reconnecting...";
+                            _internetShareBtn.Background = CreateBrush("#D97706");
+                            UpdateLiveShareLink();
+                        }
+                    }));
+                    if (op == null) return;
+                };
 
                 await bridge.StartAsync();
                 _relayHostBridge = bridge;
@@ -1565,19 +1643,35 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
                 _internetShareBtn.Content = "Stop Internet Sharing";
                 _internetShareBtn.Background = CreateBrush("#B91C1C");
                 _shareLiveBanner.Visibility = Visibility.Visible;
-                _shareLiveBannerText.Text = "LIVE (LAN + INTERNET): Tunnel connected! Copy the link above — it works on both LAN and over the internet.";
+                _shareLiveBannerText.Text = "LIVE (LAN + INTERNET): Link works on both LAN and over the internet! Click 'Copy Share Link'.";
                 UpdateLiveShareLink();
-                SetStatus("Internet + LAN sharing active! Click 'Copy Share Link'.");
+                SetStatus("Internet + LAN link ready! Click 'Copy Share Link'.");
+                return true;
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    "Could not connect to relay server:\n\n" + ex.Message + "\n\nVerify that your relay-server is deployed and running at " + normUrl + ".",
-                    "Relay Connection Failed",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
                 _internetShareBtn.Content = "Start Internet + LAN Sharing";
-                SetStatus("Relay connection failed: " + ex.Message);
+                _internetShareBtn.Background = CreateBrush("#059669");
+
+                if (userInitiated)
+                {
+                    MessageBox.Show(
+                        "Could not connect to relay server:\n\n" + ex.Message + "\n\nMake sure relay-server/ is running at " + normUrl + ".",
+                        "Relay Connection Failed",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                    SetStatus("Relay connection failed: " + ex.Message);
+                }
+                else
+                {
+                    if (_shareScopeHint != null)
+                    {
+                        _shareScopeHint.Text = "LAN link ready now. Waiting for internet relay (" + normUrl + ") — retrying automatically in the background...";
+                        _shareScopeHint.Foreground = CreateBrush("#FCD34D");
+                    }
+                    SetStatus("LAN link ready; waiting for internet relay " + normUrl + " (auto-retrying).");
+                }
+                return false;
             }
             finally
             {
