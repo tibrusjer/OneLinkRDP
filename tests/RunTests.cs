@@ -452,6 +452,9 @@ public static class TestRunner
         // 17. Shared clipboard + file transfer over the E2E channel
         RunTransferTests();
 
+        // 18. Game streaming: input, capability and video packets, colour conversion, H.264 loopback
+        RunGameStreamingTests();
+
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }
@@ -609,6 +612,180 @@ public static class TestRunner
         if (a.Length != b.Length) return false;
         for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
         return true;
+    }
+
+    private static void RunGameStreamingTests()
+    {
+        Console.WriteLine("\n--- Game streaming ---");
+
+        // Relative mouse packets
+        byte[] rel = PacketCodec.EncodeRelativeMouseEvent(RemoteMouseAction.Move, -37, 40000, 0);
+        RemoteMouseAction rawAct; ushort rx, ry; int rw;
+        Assert(PacketCodec.TryDecodeMouseEvent(rel, out rawAct, out rx, out ry, out rw), "Relative mouse packet decodes with the existing decoder");
+        bool isRel;
+        RemoteMouseAction relAct = PacketCodec.SplitMouseAction(rawAct, out isRel);
+        Assert(isRel && relAct == RemoteMouseAction.Move && unchecked((short)rx) == -37 && unchecked((short)ry) == short.MaxValue,
+            "Relative move keeps the sign and clamps to int16");
+        PacketCodec.TryDecodeMouseEvent(PacketCodec.EncodeMouseEvent(RemoteMouseAction.LeftDown, 10, 20, 0), out rawAct, out rx, out ry, out rw);
+        relAct = PacketCodec.SplitMouseAction(rawAct, out isRel);
+        Assert(!isRel && relAct == RemoteMouseAction.LeftDown && rx == 10, "Absolute mouse packets are unchanged");
+
+        // Host capabilities
+        uint caps;
+        Assert(PacketCodec.TryDecodeHostCapabilities(PacketCodec.EncodeHostCapabilities(HostCapability.RelativeMouse | HostCapability.VideoActive), out caps)
+            && caps == (HostCapability.RelativeMouse | HostCapability.VideoActive), "Host capability flags round-trip");
+
+        // Video frame packets
+        var vh = new VideoFrameHeader { MonitorIndex = 1, IsKeyframe = true, CursorVisible = true, CursorX = 1234, CursorY = 65535,
+            SourceWidth = 2560, SourceHeight = 1440, VideoWidth = 1920, VideoHeight = 1080 };
+        byte[] fakeH264 = new byte[] { 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 9, 9 };
+        byte[] vpkt = PacketCodec.EncodeVideoFrame(vh, fakeH264, 0, fakeH264.Length);
+        VideoFrameHeader vh2; int voff, vlen;
+        Assert(PacketCodec.TryDecodeVideoFrame(vpkt, out vh2, out voff, out vlen) && vh2.IsKeyframe && vh2.CursorVisible && vh2.CursorX == 1234
+            && vh2.CursorY == 65535 && vh2.SourceWidth == 2560 && vh2.VideoHeight == 1080 && vh2.MonitorIndex == 1 && vlen == fakeH264.Length
+            && vpkt[voff + 4] == 0x67, "Video frame header and payload round-trip");
+        Assert(PacketCodec.TryDecodeVideoFrame(PacketCodec.EncodeVideoFrame(vh, null, 0, 0), out vh2, out voff, out vlen) && vlen == 0,
+            "Cursor-only video frame (no H.264 bytes) decodes");
+        vh.VideoWidth = 1921;
+        Assert(!PacketCodec.TryDecodeVideoFrame(PacketCodec.EncodeVideoFrame(vh, fakeH264, 0, fakeH264.Length), out vh2, out voff, out vlen),
+            "Odd video sizes are rejected");
+        Assert(!PacketCodec.TryDecodeVideoFrame(new byte[10], out vh2, out voff, out vlen), "Truncated video frame rejected");
+        Assert(H264Bitstream.ContainsIdr(fakeH264, 0, fakeH264.Length) && !H264Bitstream.ContainsIdr(fakeH264, 0, 8),
+            "IDR detection finds NAL type 5 only");
+
+        int gw, gh;
+        YuvConverter.GetVideoSize(2560, 1440, 1920, out gw, out gh);
+        Assert(gw == 1920 && gh == 1080, "Game mode scales 2560x1440 to 1920x1080");
+        YuvConverter.GetVideoSize(1366, 767, 0, out gw, out gh);
+        Assert(gw == 1366 && gh == 766, "Native video size is rounded down to even");
+
+        // Colour conversion round trip on a gradient + colour bars
+        int w = 320, h = 180;
+        byte[] bgra = MakeTestPattern(w, h, 0);
+        byte[] nv12 = new byte[w * h * 3 / 2];
+        YuvConverter.BgraToNv12(bgra, w, h, w * 4, nv12, w, h);
+        byte[] back = new byte[w * h * 4];
+        YuvConverter.Nv12ToBgra(nv12, w, 0 + w * h, w, h, back);
+        double psnr = Psnr(bgra, back);
+        Console.WriteLine("  BGRA -> NV12 -> BGRA PSNR: " + psnr.ToString("0.0") + " dB");
+        Assert(psnr > 30, "NV12 colour conversion round trip is accurate (PSNR > 30 dB)");
+
+        byte[] big = MakeTestPattern(640, 360, 0);
+        byte[] small = new byte[w * h * 3 / 2];
+        YuvConverter.BgraToNv12(big, 640, 360, 640 * 4, small, w, h);
+        YuvConverter.Nv12ToBgra(small, w, w * h, w, h, back);
+        Assert(Psnr(bgra, back) > 24, "Downscaled NV12 conversion matches the smaller picture");
+
+        RunH264Loopback();
+    }
+
+    private static byte[] MakeTestPattern(int w, int h, int shift)
+    {
+        byte[] p = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                int bar = ((x + shift) * 8 / w) % 8;
+                p[i] = (byte)((bar & 1) != 0 ? 230 : (x * 255 / w));
+                p[i + 1] = (byte)((bar & 2) != 0 ? 210 : (y * 255 / h));
+                p[i + 2] = (byte)((bar & 4) != 0 ? 200 : ((x + y) * 255 / (w + h)));
+                p[i + 3] = 255;
+            }
+        return p;
+    }
+
+    private static double Psnr(byte[] a, byte[] b)
+    {
+        double se = 0; long n = 0;
+        for (int i = 0; i < a.Length; i += 4)
+            for (int c = 0; c < 3; c++) { double d = a[i + c] - b[i + c]; se += d * d; n++; }
+        double mse = se / n;
+        return mse <= 0 ? 99 : 10 * Math.Log10(255.0 * 255.0 / mse);
+    }
+
+    /// <summary>Encodes a moving pattern with the real Media Foundation encoder(s) and decodes it again. Windows only.</summary>
+    private static void RunH264Loopback()
+    {
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+        {
+            Console.WriteLine("  [SKIP] H.264 loopback (needs Windows Media Foundation)");
+            return;
+        }
+        foreach (bool hw in new[] { true, false })
+        {
+            string err;
+            int w = 1280, h = 720;
+            H264Encoder enc = H264Encoder.TryCreate(w, h, 60, 6000000, hw, out err);
+            if (enc == null)
+            {
+                if (!hw && !H264Encoder.IsAvailable())
+                    Console.WriteLine("  [SKIP] No H.264 encoder on this PC (" + err + ")");
+                else if (hw)
+                    Console.WriteLine("  [INFO] Hardware encoder not used: " + err);
+                else
+                    Assert(false, "Software H.264 encoder can be created (" + err + ")");
+                continue;
+            }
+            if (hw && !enc.IsHardware)
+            {
+                Console.WriteLine("  [INFO] No working hardware H.264 encoder; software encoder chosen");
+                enc.Dispose();
+                continue;
+            }
+            Console.WriteLine("  Encoder: " + enc.Name + (enc.IsHardware ? " (hardware)" : ""));
+            H264Decoder dec = H264Decoder.TryCreate(out err);
+            if (dec == null) { Assert(false, "H.264 decoder can be created (" + err + ")"); enc.Dispose(); continue; }
+            try
+            {
+                byte[] nv12 = new byte[w * h * 3 / 2];
+                byte[] outBgra = new byte[w * h * 4];
+                int frames = 60, decoded = 0, firstOutput = -1;
+                long bytes = 0;
+                bool firstWasIdr = false, gotIdrAfterForce = false;
+                double lastPsnr = 0;
+                byte[] lastSrc = null;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                for (int f = 0; f < frames; f++)
+                {
+                    byte[] src = MakeTestPattern(w, h, f * 8);
+                    YuvConverter.BgraToNv12(src, w, h, w * 4, nv12, w, h);
+                    if (f == 40) enc.ForceKeyframe();
+                    byte[] es = enc.Encode(nv12);
+                    if (es == null || es.Length == 0) continue;
+                    bytes += es.Length;
+                    bool idr = H264Bitstream.ContainsIdr(es, 0, es.Length);
+                    if (firstOutput < 0) { firstOutput = f; firstWasIdr = idr; }
+                    if (f >= 40 && f <= 43 && idr) gotIdrAfterForce = true;
+                    DecodedFrame df = dec.Decode(es, 0, es.Length);
+                    if (df != null && df.CodedWidth >= w && df.CodedHeight >= h)
+                    {
+                        decoded++;
+                        YuvConverter.Nv12ToBgra(df.Nv12, df.Stride, df.UvOffset, w, h, outBgra);
+                        lastSrc = src;
+                        lastPsnr = Psnr(src, outBgra);
+                    }
+                }
+                double ms = sw.Elapsed.TotalMilliseconds / frames;
+                string tag = enc.IsHardware ? "hardware" : "software";
+                Console.WriteLine(string.Format("  {0}: {1} frames in, first output at frame {2}, {3} decoded, {4:0} KB total, {5:0.0} ms/frame, last PSNR {6:0.0} dB",
+                    tag, frames, firstOutput, decoded, bytes / 1024.0, ms, lastPsnr));
+                Assert(firstOutput >= 0 && firstOutput <= 2, "H.264 " + tag + " encoder outputs with low latency");
+                Assert(firstWasIdr, "H.264 " + tag + " stream starts with an IDR frame");
+                Assert(decoded >= frames - 5, "H.264 " + tag + " frames decode one-for-one");
+                Assert(lastSrc != null && lastPsnr > 28, "H.264 " + tag + " decoded picture matches the source (PSNR > 28 dB)");
+                Assert(gotIdrAfterForce, "H.264 " + tag + " encoder honours a keyframe request");
+            }
+            catch (Exception ex)
+            {
+                Assert(false, "H.264 loopback threw: " + ex.Message);
+            }
+            finally
+            {
+                dec.Dispose();
+                enc.Dispose();
+            }
+        }
     }
 
     // 15. SPAKE2 PIN-authenticated key exchange, replay-protected session cipher, and wrong-PIN throttling

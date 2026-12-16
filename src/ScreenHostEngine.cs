@@ -42,6 +42,11 @@ namespace SecureRdpManager
 
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint KEYEVENTF_SCANCODE = 0x0008;
+        private const uint MAPVK_VK_TO_VSC_EX = 4;
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint code, uint mapType);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
@@ -275,19 +280,35 @@ namespace SecureRdpManager
             SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
-        public static void InjectKey(bool isKeyUp, ushort vkCode)
+        /// <summary>
+        /// Relative mouse input for games (pointer lock on the viewer): moves by dx/dy without an absolute
+        /// position, and buttons/wheel are pressed wherever the pointer already is.
+        /// </summary>
+        public static void InjectRelativeMouse(RemoteMouseAction action, int dx, int dy, int wheelDelta)
         {
-            if (vkCode == 0 || vkCode > 0xFE) return;
-            uint flags = isKeyUp ? KEYEVENTF_KEYUP : 0;
-            if (IsExtendedKey(vkCode))
-                flags |= KEYEVENTF_EXTENDEDKEY;
+            uint flags = 0;
+            uint mouseData = 0;
+            switch (action)
+            {
+                case RemoteMouseAction.Move: if (dx == 0 && dy == 0) return; flags = MOUSEEVENTF_MOVE; break;
+                case RemoteMouseAction.LeftDown: flags = MOUSEEVENTF_LEFTDOWN; break;
+                case RemoteMouseAction.LeftUp: flags = MOUSEEVENTF_LEFTUP; break;
+                case RemoteMouseAction.RightDown: flags = MOUSEEVENTF_RIGHTDOWN; break;
+                case RemoteMouseAction.RightUp: flags = MOUSEEVENTF_RIGHTUP; break;
+                case RemoteMouseAction.MiddleDown: flags = MOUSEEVENTF_MIDDLEDOWN; break;
+                case RemoteMouseAction.MiddleUp: flags = MOUSEEVENTF_MIDDLEUP; break;
+                case RemoteMouseAction.Wheel: flags = MOUSEEVENTF_WHEEL; mouseData = unchecked((uint)wheelDelta); break;
+                default: return;
+            }
+            if (action != RemoteMouseAction.Move) { dx = 0; dy = 0; }
 
             var inputs = new INPUT[1];
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].u.ki = new KEYBDINPUT
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].u.mi = new MOUSEINPUT
             {
-                wVk = vkCode,
-                wScan = 0,
+                dx = dx,
+                dy = dy,
+                mouseData = mouseData,
                 dwFlags = flags,
                 time = 0,
                 dwExtraInfo = IntPtr.Zero
@@ -295,10 +316,62 @@ namespace SecureRdpManager
             SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        /// <summary>
+        /// Injects a key as a hardware scan code when the key has one. Games that read DirectInput or raw
+        /// input ignore virtual-key-only events, so scan codes make WASD and friends work in games.
+        /// </summary>
+        public static void InjectKey(bool isKeyUp, ushort vkCode)
+        {
+            if (vkCode == 0 || vkCode > 0xFE) return;
+            uint flags = isKeyUp ? KEYEVENTF_KEYUP : 0;
+            ushort scan = 0;
+            uint mapped = 0;
+            try { mapped = MapVirtualKey(vkCode, MAPVK_VK_TO_VSC_EX); } catch { mapped = 0; }
+            if ((mapped & 0xFF) != 0 && !IsScanCodeUnsafe(vkCode))
+            {
+                scan = (ushort)(mapped & 0xFF);
+                flags |= KEYEVENTF_SCANCODE;
+                if ((mapped & 0xFF00) == 0xE000 || (mapped & 0xFF00) == 0xE100 || IsExtendedKey(vkCode))
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            else if (IsExtendedKey(vkCode))
+            {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].u.ki = new KEYBDINPUT
+            {
+                wVk = vkCode,
+                wScan = scan,
+                dwFlags = flags,
+                time = 0,
+                dwExtraInfo = IntPtr.Zero
+            };
+            SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        /// <summary>Keys whose scan code is ambiguous or layout-dependent in ways that break as scan codes.</summary>
+        private static bool IsScanCodeUnsafe(ushort vk)
+        {
+            switch (vk)
+            {
+                case 0x13: // Pause (E1 sequence)
+                case 0x2C: // Print Screen
+                case 0x90: // Num Lock
+                    return true;
+                default:
+                    return vk >= 0xA6 && vk <= 0xB7; // browser / media / launch keys
+            }
+        }
+
         private static bool IsExtendedKey(ushort vk)
         {
             switch (vk)
             {
+                case 0x6F: // Numpad divide
+                case 0x5D: // Apps / menu
                 case 0x21: // PageUp
                 case 0x22: // PageDown
                 case 0x23: // End
@@ -356,8 +429,17 @@ namespace SecureRdpManager
         private volatile bool _keyframeRequested;
         private volatile List<MonitorDescriptor> _monitors;
 
+        // Game mode: H.264 video instead of JPEG regions. Only on when the viewer asks and this PC can encode.
+        private volatile bool _videoMode;
+        private volatile bool _videoFailed;
+
         /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
         private const int MinUpdateIntervalMs = 33;
+        /// <summary>Game mode frame pacing (~60 fps).</summary>
+        private const int VideoFrameIntervalMs = 16;
+
+        /// <summary>Game-mode encoder, set while video streaming runs (for status / tests).</summary>
+        public string VideoEncoderName { get; private set; }
 
         public event Action<string> StatusChanged;
         public event Action<string> ViewerConnected;
@@ -487,6 +569,7 @@ namespace SecureRdpManager
                                 _viewerAuthenticated = false;
                                 ResetViewerSession();
                                 _regionMode = false;
+                                _videoMode = false;
                                 _selectedMonitor = 0;
                                 RaiseStatus("Viewer connecting — verifying PIN...");
                             }
@@ -601,7 +684,14 @@ namespace SecureRdpManager
                     ushort nx, ny;
                     int wheel;
                     if (PacketCodec.TryDecodeMouseEvent(payload, out act, out nx, out ny, out wheel))
-                        InjectMouseForActiveMonitor(act, nx, ny, wheel);
+                    {
+                        bool relative;
+                        act = PacketCodec.SplitMouseAction(act, out relative);
+                        if (relative)
+                            NativeInputAndScreen.InjectRelativeMouse(act, unchecked((short)nx), unchecked((short)ny), wheel);
+                        else
+                            InjectMouseForActiveMonitor(act, nx, ny, wheel);
+                    }
                     break;
 
                 case RemotePacketType.KeyEvent:
@@ -632,7 +722,24 @@ namespace SecureRdpManager
                             for (int i = 0; i < _monitors.Count; i++) if (_monitors[i].IsPrimary) { primary = i; break; }
                             _selectedMonitor = primary;
                             await SendEncryptedAsync(RemotePacketType.MonitorList, PacketCodec.EncodeMonitorList(_monitors, primary), token).ConfigureAwait(false);
+                            await SendCapabilitiesAsync(token).ConfigureAwait(false);
                             StartStreaming(token);
+                        }
+                        else if (cmd == RemoteControlCommand.EnableVideo && _regionMode && !_videoMode)
+                        {
+                            if (H264Encoder.IsAvailable())
+                            {
+                                _videoFailed = false;
+                                _videoMode = true; // the capture thread switches over on its next frame
+                                RaiseStatus("Game mode on (60 fps video).");
+                            }
+                            await SendCapabilitiesAsync(token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.DisableVideo && _videoMode)
+                        {
+                            _videoMode = false;
+                            RaiseStatus("Game mode off.");
+                            await SendCapabilitiesAsync(token).ConfigureAwait(false);
                         }
                         else if (cmd == RemoteControlCommand.SelectMonitor && payload.Length >= 2 && _regionMode)
                         {
@@ -746,6 +853,19 @@ namespace SecureRdpManager
             if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
         }
 
+        private uint CurrentCapabilities()
+        {
+            uint flags = HostCapability.RelativeMouse;
+            if (H264Encoder.IsAvailable() && !_videoFailed) flags |= HostCapability.VideoH264;
+            if (_videoMode) flags |= HostCapability.VideoActive;
+            return flags;
+        }
+
+        private Task SendCapabilitiesAsync(CancellationToken token)
+        {
+            return SendEncryptedAsync(RemotePacketType.HostCapabilities, PacketCodec.EncodeHostCapabilities(CurrentCapabilities()), token);
+        }
+
         private void InjectMouseForActiveMonitor(RemoteMouseAction act, ushort nx, ushort ny, int wheel)
         {
             List<MonitorDescriptor> mons = _monitors;
@@ -771,7 +891,7 @@ namespace SecureRdpManager
             if (_regionMode)
             {
                 // Desktop Duplication blocks in AcquireNextFrame, so it gets its own thread instead of the pool
-                _regionThread = new Thread(() => RegionStreamLoop(stToken, parentToken));
+                _regionThread = new Thread(() => CaptureThreadMain(stToken, parentToken));
                 _regionThread.IsBackground = true;
                 _regionThread.Name = "OneLink screen capture";
                 _regionThread.Start();
@@ -820,6 +940,18 @@ namespace SecureRdpManager
             }, stToken);
         }
 
+        private void CaptureThreadMain(CancellationToken streamToken, CancellationToken sessionToken)
+        {
+            while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+            {
+                bool video = _videoMode;
+                if (video) VideoStreamLoop(streamToken, sessionToken);
+                else RegionStreamLoop(streamToken, sessionToken);
+                // A loop that ended without a mode switch hit an error: don't spin
+                if (video == _videoMode && streamToken.WaitHandle.WaitOne(250)) break;
+            }
+        }
+
         /// <summary>
         /// Change-driven streaming: capture (Desktop Duplication, falling back to GDI), keep only tiles whose
         /// pixels changed, and send those as JPEG regions. Idle screens send nothing; pointer-only moves send
@@ -841,7 +973,7 @@ namespace SecureRdpManager
 
             try
             {
-                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open && !_videoMode)
                 {
                     int wantMonitor = _selectedMonitor;
                     if (capturer == null || wantMonitor != activeMonitor)
@@ -919,6 +1051,186 @@ namespace SecureRdpManager
                 if (tracker != null) tracker.Dispose();
             }
         }
+
+        /// <summary>Game-mode size cap and bitrate per quality preset.</summary>
+        public static void GetVideoSettings(StreamQuality q, out int maxWidth, out int bitrate)
+        {
+            if (q == StreamQuality.Smooth) { maxWidth = 1280; bitrate = 4000000; }
+            else if (q == StreamQuality.HD) { maxWidth = 0; bitrate = 16000000; }
+            else { maxWidth = 1920; bitrate = 8000000; }
+        }
+
+        /// <summary>
+        /// Game mode: capture at up to 60 fps and send H.264 video. Static screens still cost nothing: after
+        /// a change it keeps encoding briefly so the picture sharpens, then goes quiet until the next change.
+        /// </summary>
+        private void VideoStreamLoop(CancellationToken streamToken, CancellationToken sessionToken)
+        {
+            IScreenCapturer capturer = null;
+            DirtyTileTracker tracker = null;
+            H264Encoder encoder = null;
+            int activeMonitor = -1;
+            StreamQuality activeQuality = _quality;
+            CursorState cursor = new CursorState();
+            CursorState sentCursor = new CursorState { X = -1, Y = -1 };
+            bool keyframe = true;
+            bool haveImage = false;
+            int failures = 0;
+            int settleFrames = 0;
+            byte[] nv12 = null;
+            int vw = 0, vh = 0;
+            var sinceSend = System.Diagnostics.Stopwatch.StartNew();
+            bool timerRaised = false;
+
+            try
+            {
+                timerRaised = TimeBeginPeriod(1) == 0; // 1 ms sleeps for 60 fps pacing
+                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open && _videoMode)
+                {
+                    int wantMonitor = _selectedMonitor;
+                    if (capturer == null || wantMonitor != activeMonitor)
+                    {
+                        if (capturer != null) { capturer.Dispose(); capturer = null; }
+                        if (tracker != null) { tracker.Dispose(); tracker = null; }
+                        string err;
+                        capturer = ScreenCapturerFactory.Create(wantMonitor, out err);
+                        if (capturer == null)
+                        {
+                            if (streamToken.WaitHandle.WaitOne(500)) break;
+                            continue;
+                        }
+                        tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
+                        activeMonitor = wantMonitor;
+                        keyframe = true;
+                        haveImage = false;
+                    }
+
+                    if (_quality != activeQuality) { activeQuality = _quality; if (encoder != null) { encoder.Dispose(); encoder = null; } }
+                    if (_keyframeRequested) { _keyframeRequested = false; keyframe = true; }
+
+                    int maxWidth, bitrate;
+                    GetVideoSettings(activeQuality, out maxWidth, out bitrate);
+                    int wantW, wantH;
+                    YuvConverter.GetVideoSize(capturer.Width, capturer.Height, maxWidth, out wantW, out wantH);
+                    if (encoder == null || wantW != vw || wantH != vh)
+                    {
+                        if (encoder != null) { encoder.Dispose(); encoder = null; }
+                        string err;
+                        encoder = H264Encoder.TryCreate(wantW, wantH, 60, bitrate, true, out err);
+                        if (encoder == null)
+                        {
+                            _videoFailed = true;
+                            _videoMode = false;
+                            RaiseStatus("Game mode unavailable: " + err);
+                            try { SendCapabilitiesAsync(sessionToken).GetAwaiter().GetResult(); } catch { }
+                            break;
+                        }
+                        VideoEncoderName = encoder.Name;
+                        RaiseStatus("Game mode: " + wantW + "x" + wantH + " @ 60 fps, " + (bitrate / 1000000) + " Mbit/s (" + encoder.Name + ")");
+                        vw = wantW; vh = wantH;
+                        nv12 = new byte[vw * vh * 3 / 2];
+                        keyframe = true; // a new encoder starts with an IDR
+                    }
+
+                    long waitMs = VideoFrameIntervalMs - sinceSend.ElapsedMilliseconds;
+                    if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
+
+                    CaptureStatus st = capturer.Capture(tracker, settleFrames > 0 || keyframe ? VideoFrameIntervalMs : 100, ref cursor);
+                    if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
+                    {
+                        capturer.Dispose();
+                        capturer = null;
+                        failures = 0;
+                        continue;
+                    }
+                    if (st == CaptureStatus.Failed)
+                    {
+                        if (streamToken.WaitHandle.WaitOne(100)) break;
+                        continue;
+                    }
+                    failures = 0;
+                    if (st == CaptureStatus.Frame) haveImage = true;
+                    if (!haveImage) continue;
+
+                    bool changed = tracker.TakeDirtyRects().Count > 0;
+                    if (changed) settleFrames = 20;
+                    bool cursorMoved = !cursor.SameAs(sentCursor);
+
+                    var header = new VideoFrameHeader
+                    {
+                        MonitorIndex = (byte)activeMonitor,
+                        SourceWidth = capturer.Width,
+                        SourceHeight = capturer.Height,
+                        VideoWidth = vw,
+                        VideoHeight = vh
+                    };
+                    bool curVisible = cursor.Visible && cursor.X >= 0 && cursor.Y >= 0 && cursor.X < capturer.Width && cursor.Y < capturer.Height;
+                    header.CursorVisible = curVisible;
+                    if (curVisible)
+                    {
+                        header.CursorX = (ushort)Math.Round(cursor.X * 65535.0 / Math.Max(1, capturer.Width - 1));
+                        header.CursorY = (ushort)Math.Round(cursor.Y * 65535.0 / Math.Max(1, capturer.Height - 1));
+                    }
+
+                    if (!keyframe && !changed && settleFrames == 0)
+                    {
+                        if (cursorMoved)
+                        {
+                            SendEncryptedAsync(RemotePacketType.VideoFrame, PacketCodec.EncodeVideoFrame(header, null, 0, 0), sessionToken).GetAwaiter().GetResult();
+                            sentCursor = cursor;
+                            sinceSend.Restart();
+                        }
+                        continue;
+                    }
+                    if (!changed && settleFrames > 0) settleFrames--;
+
+                    YuvConverter.BgraToNv12(tracker.Pixels, tracker.Width, tracker.Height, tracker.Stride, nv12, vw, vh);
+                    if (keyframe && !encoder.ForceKeyframe())
+                    {
+                        // Encoder can't force an IDR: a fresh encoder always starts with one
+                        encoder.Dispose();
+                        encoder = null;
+                        continue;
+                    }
+
+                    byte[] h264 = encoder.Encode(nv12);
+                    sinceSend.Restart();
+                    if (h264 == null || h264.Length == 0) continue;
+                    if (h264.Length > PacketCodec.MaxVideoFrameBytes)
+                    {
+                        keyframe = true; // way over budget: drop it and resync
+                        continue;
+                    }
+                    header.IsKeyframe = H264Bitstream.ContainsIdr(h264, 0, h264.Length);
+                    SendEncryptedAsync(RemotePacketType.VideoFrame, PacketCodec.EncodeVideoFrame(header, h264, 0, h264.Length), sessionToken).GetAwaiter().GetResult();
+                    sentCursor = cursor;
+                    if (header.IsKeyframe) keyframe = false;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                _videoFailed = true;
+                _videoMode = false;
+                RaiseStatus("Game mode stopped: " + ex.Message);
+                try { SendCapabilitiesAsync(sessionToken).GetAwaiter().GetResult(); } catch { }
+            }
+            finally
+            {
+                if (timerRaised) TimeEndPeriod(1);
+                if (encoder != null) encoder.Dispose();
+                if (capturer != null) capturer.Dispose();
+                if (tracker != null) tracker.Dispose();
+                VideoEncoderName = null;
+            }
+        }
+
+        [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+        private static extern uint TimeBeginPeriod(uint ms);
+
+        [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+        private static extern uint TimeEndPeriod(uint ms);
 
         private static int QuickSampleHash(byte[] data)
         {

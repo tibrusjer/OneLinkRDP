@@ -30,6 +30,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "Spake2.cs") `
     (Join-Path $srcDir "RemoteProtocol.cs") `
     (Join-Path $srcDir "ScreenCapture.cs") `
+    (Join-Path $srcDir "VideoCodec.cs") `
     (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $srcDir "RemoteTransfer.cs") `
     (Join-Path $PSScriptRoot "tests\RunTests.cs")

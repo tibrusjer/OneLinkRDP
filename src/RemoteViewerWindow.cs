@@ -1,17 +1,21 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace SecureRdpManager
 {
@@ -61,10 +65,50 @@ namespace SecureRdpManager
         private bool _isFullscreen;
         private WindowState _prevWindowState;
         private ResizeMode _prevResizeMode;
-        private long _lastMoveTicks;
         private int _framesInWindow;
         private long _bytesInWindow;
         private DateTime _statsWindowStart = DateTime.UtcNow;
+
+        // Ordered outgoing packets: input must reach the host in the order it happened (no stuck keys)
+        private sealed class OutgoingPacket
+        {
+            public RemotePacketType Type;
+            public byte[] Payload;
+            public bool IsAbsoluteMove;
+            public bool IsRelativeFlush;
+        }
+        private readonly ConcurrentQueue<OutgoingPacket> _outQueue = new ConcurrentQueue<OutgoingPacket>();
+        private readonly SemaphoreSlim _outSignal = new SemaphoreSlim(0);
+
+        // Host features (HostCapabilities packet) and game mode
+        private volatile uint _hostCaps;
+        private volatile bool _decoderAvailable;
+        private bool _gameModeRequested;
+        private Button _gameModeBtn;
+        private Button _lockMouseBtn;
+        private Border _hintBanner;
+        private TextBlock _hintText;
+        private DispatcherTimer _hintTimer;
+
+        // H.264 game-mode video (decoded on the receive thread, blitted on the UI thread)
+        private H264Decoder _decoder;
+        private int _decoderW, _decoderH;
+        private bool _videoSynced;
+        private long _lastKeyframeRequestTicks;
+        private bool _viewerDecodeFailed;
+        private WriteableBitmap _videoBitmap;
+        private readonly object _videoLock = new object();
+        private byte[] _pendingVideo;
+        private VideoFrameHeader _pendingVideoHeader;
+        private byte[] _spareVideo;
+        private bool _videoRenderScheduled;
+
+        // Mouse lock (raw relative mouse for game camera control)
+        private bool _mouseLocked;
+        private HwndSource _hwndSource;
+        private int _relDx, _relDy, _relFlushQueued;
+        private int _lockedButtons;
+        private IntPtr _rawBuffer = IntPtr.Zero;
 
         public RemoteViewerWindow(string primaryRelayUrl, string fallbackRelayUrl, string relaySecret, string partnerId, string sessionPin, string viewerName)
         {
@@ -108,6 +152,12 @@ namespace SecureRdpManager
             Closed += (s, e) => CleanupSession();
             PreviewKeyDown += OnViewerKeyDown;
             PreviewKeyUp += OnViewerKeyUp;
+            SourceInitialized += (s, e) =>
+            {
+                _hwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+                if (_hwndSource != null) _hwndSource.AddHook(WndProc);
+            };
+            Deactivated += (s, e) => SetMouseLock(false);
         }
 
         private void BuildUi()
@@ -152,6 +202,26 @@ namespace SecureRdpManager
             };
             rightBtns.Children.Add(_monitorCombo);
             rightBtns.Children.Add(_qualityCombo);
+
+            // Shown once the partner PC says it can stream H.264 video
+            _gameModeBtn = UiTheme.CreateSecondaryButton("Game mode: Off");
+            _gameModeBtn.Padding = new Thickness(10, 5, 10, 5);
+            _gameModeBtn.FontSize = 12;
+            _gameModeBtn.Margin = new Thickness(0, 0, 6, 0);
+            _gameModeBtn.ToolTip = "Smooth 60 fps video for games and movies (uses the graphics card on the partner PC when it can)";
+            _gameModeBtn.Visibility = Visibility.Collapsed;
+            _gameModeBtn.Click += (s, e) => ToggleGameMode();
+            rightBtns.Children.Add(_gameModeBtn);
+
+            // Shown once the partner PC understands relative mouse input
+            _lockMouseBtn = UiTheme.CreateSecondaryButton("Lock mouse");
+            _lockMouseBtn.Padding = new Thickness(10, 5, 10, 5);
+            _lockMouseBtn.FontSize = 12;
+            _lockMouseBtn.Margin = new Thickness(0, 0, 6, 0);
+            _lockMouseBtn.ToolTip = "Send raw mouse movement for game camera control. Press Ctrl+Alt+M to lock or release.";
+            _lockMouseBtn.Visibility = Visibility.Collapsed;
+            _lockMouseBtn.Click += (s, e) => SetMouseLock(!_mouseLocked);
+            rightBtns.Children.Add(_lockMouseBtn);
 
             _clipboardBtn = UiTheme.CreateSecondaryButton("Clipboard: On");
             _clipboardBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -295,6 +365,23 @@ namespace SecureRdpManager
             _overlayPanel.Child = ovStack;
             canvasGrid.Children.Add(_overlayPanel);
 
+            _hintText = new TextBlock { FontSize = 13, Foreground = UiTheme.TextPrimary, TextAlignment = TextAlignment.Center };
+            _hintBanner = new Border
+            {
+                Background = UiTheme.BgCard,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(14, 8, 14, 8),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 16, 0, 0),
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+                Child = _hintText
+            };
+            canvasGrid.Children.Add(_hintBanner);
+
             Grid.SetRow(canvasGrid, 1);
             root.Children.Add(canvasGrid);
 
@@ -322,6 +409,7 @@ namespace SecureRdpManager
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var unusedPump = Task.Run(() => SendPumpAsync(token), token);
 
             try
             {
@@ -351,6 +439,13 @@ namespace SecureRdpManager
             {
                 _authenticated = false;
                 _transfers.CancelAll("Session ended.");
+                var endOp = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    SetMouseLock(false);
+                    _gameModeBtn.Visibility = Visibility.Collapsed;
+                    _lockMouseBtn.Visibility = Visibility.Collapsed;
+                }));
+                if (endOp == null) { }
             }
         }
 
@@ -560,6 +655,22 @@ namespace SecureRdpManager
                                 if (op == null) return;
                             }
                         }
+                        else if (type == RemotePacketType.HostCapabilities)
+                        {
+                            uint caps;
+                            if (PacketCodec.TryDecodeHostCapabilities(payload, out caps))
+                            {
+                                _hostCaps = caps;
+                                if ((caps & HostCapability.VideoH264) != 0 && !_decoderAvailable && !_viewerDecodeFailed)
+                                    _decoderAvailable = H264Decoder.IsAvailable();
+                                var op = Dispatcher.BeginInvoke(new Action(ApplyHostCapabilities));
+                                if (op == null) return;
+                            }
+                        }
+                        else if (type == RemotePacketType.VideoFrame)
+                        {
+                            HandleVideoFrame(payload, raw.Length);
+                        }
                         else if (type == RemotePacketType.MonitorList)
                         {
                             List<MonitorDescriptor> monitors;
@@ -707,7 +818,7 @@ namespace SecureRdpManager
 
             if (upd.IsKeyframe)
             {
-                if (sizeMismatch)
+                if (sizeMismatch || _screenImage.Source != _canvasBitmap)
                 {
                     _canvasBitmap = new WriteableBitmap(upd.CanvasWidth, upd.CanvasHeight, 96, 96, PixelFormats.Bgr32, null);
                     _screenSurface.Width = upd.CanvasWidth;
@@ -807,19 +918,23 @@ namespace SecureRdpManager
 
         private void OnImageMouseMove(object sender, MouseEventArgs e)
         {
-            long now = Stopwatch.GetTimestamp();
-            // Throttle move events to ~30/sec to keep internet latency snappy
-            if ((now - _lastMoveTicks) * 1000 / Stopwatch.Frequency < 32) return;
-            _lastMoveTicks = now;
-
+            if (_mouseLocked) return;
+            // No throttle: the send queue drops moves that are already outdated, so the host pointer
+            // always ends where the local one is
             ushort nx, ny;
             if (TryGetNormalizedMouse(e, out nx, out ny))
-                SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.Move, nx, ny, 0));
+                EnqueuePacket(new OutgoingPacket
+                {
+                    Type = RemotePacketType.MouseEvent,
+                    Payload = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Move, nx, ny, 0),
+                    IsAbsoluteMove = true
+                });
         }
 
         private void OnImageMouseDown(object sender, MouseButtonEventArgs e)
         {
             Focus();
+            if (_mouseLocked) return;
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
 
@@ -834,6 +949,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseUp(object sender, MouseButtonEventArgs e)
         {
+            if (_mouseLocked) return;
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
 
@@ -848,6 +964,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            if (_mouseLocked) return;
             ushort nx, ny;
             if (TryGetNormalizedMouse(e, out nx, out ny))
                 SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, nx, ny, e.Delta));
@@ -859,6 +976,13 @@ namespace SecureRdpManager
             if (key == Key.F11)
             {
                 ToggleFullscreen();
+                e.Handled = true;
+                return;
+            }
+            if (key == Key.M && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == (ModifierKeys.Control | ModifierKeys.Alt)
+                && (_hostCaps & HostCapability.RelativeMouse) != 0)
+            {
+                SetMouseLock(!_mouseLocked);
                 e.Handled = true;
                 return;
             }
@@ -925,9 +1049,394 @@ namespace SecureRdpManager
 
         private void SendPacketFireAndForget(RemotePacketType type, byte[] payload)
         {
+            EnqueuePacket(new OutgoingPacket { Type = type, Payload = payload });
+        }
+
+        private void EnqueuePacket(OutgoingPacket p)
+        {
             if (_ws == null || _ws.State != WebSocketState.Open || _cts == null || _cts.IsCancellationRequested) return;
-            var token = _cts.Token;
-            var unused = Task.Run(() => SendEncryptedAsync(type, payload, token), token);
+            _outQueue.Enqueue(p);
+            try { _outSignal.Release(); } catch (ObjectDisposedException) { }
+        }
+
+        /// <summary>Sends queued packets one at a time, in order. Absolute moves superseded by a newer move are skipped.</summary>
+        private async Task SendPumpAsync(CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await _outSignal.WaitAsync(token).ConfigureAwait(false);
+                    OutgoingPacket p;
+                    while (_outQueue.TryDequeue(out p))
+                    {
+                        if (p.IsAbsoluteMove)
+                        {
+                            OutgoingPacket next;
+                            if (_outQueue.TryPeek(out next) && next.IsAbsoluteMove) continue;
+                        }
+                        if (p.IsRelativeFlush)
+                        {
+                            Interlocked.Exchange(ref _relFlushQueued, 0);
+                            int dx = Interlocked.Exchange(ref _relDx, 0);
+                            int dy = Interlocked.Exchange(ref _relDy, 0);
+                            if (dx == 0 && dy == 0) continue;
+                            p.Type = RemotePacketType.MouseEvent;
+                            p.Payload = PacketCodec.EncodeRelativeMouseEvent(RemoteMouseAction.Move, dx, dy, 0);
+                        }
+                        await SendEncryptedAsync(p.Type, p.Payload, token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        // ---- GAME MODE (H.264 VIDEO) ----
+        private void ApplyHostCapabilities()
+        {
+            uint caps = _hostCaps;
+            bool canVideo = (caps & HostCapability.VideoH264) != 0 && _decoderAvailable && !_viewerDecodeFailed;
+            bool active = (caps & HostCapability.VideoActive) != 0;
+            _gameModeBtn.Visibility = canVideo || active ? Visibility.Visible : Visibility.Collapsed;
+            _gameModeBtn.Content = active ? "Game mode: On" : (_gameModeRequested && canVideo ? "Game mode: Starting..." : "Game mode: Off");
+            if (!active && _gameModeRequested && !canVideo)
+            {
+                _gameModeRequested = false;
+                ShowHint("Game mode isn't available on this connection. Using the normal picture stream.", 5);
+            }
+            if (!active && !_gameModeRequested) _gameModeBtn.Content = "Game mode: Off";
+            if (active) _gameModeRequested = true;
+            _lockMouseBtn.Visibility = (caps & HostCapability.RelativeMouse) != 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void ToggleGameMode()
+        {
+            bool active = (_hostCaps & HostCapability.VideoActive) != 0;
+            if (active || _gameModeRequested)
+            {
+                _gameModeRequested = false;
+                _gameModeBtn.Content = "Game mode: Off";
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.DisableVideo });
+            }
+            else
+            {
+                _gameModeRequested = true;
+                _gameModeBtn.Content = "Game mode: Starting...";
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableVideo });
+                if ((_hostCaps & HostCapability.RelativeMouse) != 0)
+                    ShowHint("Game mode on. Press Ctrl+Alt+M to lock the mouse for camera control.", 4);
+            }
+        }
+
+        /// <summary>Receive thread: decode one H.264 frame and hand the newest picture to the UI thread.</summary>
+        private void HandleVideoFrame(byte[] payload, int wireBytes)
+        {
+            VideoFrameHeader h;
+            int off, len;
+            if (!PacketCodec.TryDecodeVideoFrame(payload, out h, out off, out len)) return;
+
+            _bytesInWindow += wireBytes;
+            if (len == 0)
+            {
+                // Pointer moved, picture unchanged
+                var op = Dispatcher.BeginInvoke(new Action(() => ApplyVideoCursor(h)));
+                if (op == null) return;
+                return;
+            }
+            if (_viewerDecodeFailed) return;
+
+            if (_decoder == null || _decoderW != h.VideoWidth || _decoderH != h.VideoHeight)
+            {
+                if (_decoder != null) { _decoder.Dispose(); _decoder = null; }
+                string err;
+                _decoder = H264Decoder.TryCreate(out err);
+                if (_decoder == null)
+                {
+                    FailVideo("Game mode video could not start on this PC: " + err);
+                    return;
+                }
+                _decoderW = h.VideoWidth;
+                _decoderH = h.VideoHeight;
+                _videoSynced = false;
+            }
+
+            if (!_videoSynced)
+            {
+                if (!h.IsKeyframe) { RequestKeyframeThrottled(); return; }
+                _videoSynced = true;
+            }
+
+            DecodedFrame frame;
+            try
+            {
+                frame = _decoder.Decode(payload, off, len);
+            }
+            catch (Exception)
+            {
+                _decoder.Dispose();
+                _decoder = null;
+                _videoSynced = false;
+                RequestKeyframeThrottled();
+                return;
+            }
+            if (frame == null) return;
+            if (frame.CodedWidth < h.VideoWidth || frame.CodedHeight < h.VideoHeight) return;
+
+            byte[] bgra;
+            lock (_videoLock)
+            {
+                bgra = _spareVideo;
+                _spareVideo = null;
+            }
+            int need = h.VideoWidth * h.VideoHeight * 4;
+            if (bgra == null || bgra.Length != need) bgra = new byte[need];
+            YuvConverter.Nv12ToBgra(frame.Nv12, frame.Stride, frame.UvOffset, h.VideoWidth, h.VideoHeight, bgra);
+            _framesInWindow++;
+
+            bool schedule;
+            lock (_videoLock)
+            {
+                if (_pendingVideo != null && _spareVideo == null) _spareVideo = _pendingVideo; // UI was behind: drop the older picture
+                _pendingVideo = bgra;
+                _pendingVideoHeader = h;
+                schedule = !_videoRenderScheduled;
+                _videoRenderScheduled = true;
+            }
+            if (schedule)
+            {
+                var op = Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(RenderPendingVideo));
+                if (op == null) return;
+            }
+        }
+
+        private void RequestKeyframeThrottled()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if ((now - _lastKeyframeRequestTicks) * 1000 / Stopwatch.Frequency < 500) return;
+            _lastKeyframeRequestTicks = now;
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+        }
+
+        private void FailVideo(string message)
+        {
+            _viewerDecodeFailed = true;
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.DisableVideo });
+            var op = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _gameModeRequested = false;
+                ApplyHostCapabilities();
+                ShowHint(message, 6);
+            }));
+            if (op == null) return;
+        }
+
+        private void RenderPendingVideo()
+        {
+            byte[] bgra;
+            VideoFrameHeader h;
+            lock (_videoLock)
+            {
+                bgra = _pendingVideo;
+                h = _pendingVideoHeader;
+                _pendingVideo = null;
+                _videoRenderScheduled = false;
+            }
+            if (bgra == null || h == null) return;
+
+            if (_videoBitmap == null || _videoBitmap.PixelWidth != h.VideoWidth || _videoBitmap.PixelHeight != h.VideoHeight)
+                _videoBitmap = new WriteableBitmap(h.VideoWidth, h.VideoHeight, 96, 96, PixelFormats.Bgr32, null);
+            _videoBitmap.WritePixels(new Int32Rect(0, 0, h.VideoWidth, h.VideoHeight), bgra, h.VideoWidth * 4, 0);
+            if (_screenImage.Source != _videoBitmap)
+            {
+                _canvasBitmap = null; // going back to region updates starts from a keyframe
+                _screenSurface.Width = h.VideoWidth;
+                _screenSurface.Height = h.VideoHeight;
+                _screenImage.Source = _videoBitmap;
+            }
+            ApplyVideoCursor(h);
+
+            lock (_videoLock)
+            {
+                if (_spareVideo == null) _spareVideo = bgra;
+            }
+
+            double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+            if (elapsed >= 1.5)
+            {
+                _statsText.Text = string.Format("ID: {0}  •  {1}x{2} video  •  {3:0} fps  •  {4:0} KB/s  •  E2E AES-256",
+                    _partnerId, h.VideoWidth, h.VideoHeight, _framesInWindow / elapsed, (_bytesInWindow / 1024.0) / elapsed);
+                _framesInWindow = 0;
+                _bytesInWindow = 0;
+                _statsWindowStart = DateTime.UtcNow;
+            }
+            if (_overlayPanel.Visibility == Visibility.Visible)
+                _overlayPanel.Visibility = Visibility.Collapsed;
+        }
+
+        private void ApplyVideoCursor(VideoFrameHeader h)
+        {
+            if (_screenImage.Source != _videoBitmap || _videoBitmap == null) return;
+            if (h.CursorVisible && !_mouseLocked)
+            {
+                _cursorOffset.X = h.CursorX / 65535.0 * (h.VideoWidth - 1);
+                _cursorOffset.Y = h.CursorY / 65535.0 * (h.VideoHeight - 1);
+                _cursorShape.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _cursorShape.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void ShowHint(string text, int seconds)
+        {
+            _hintText.Text = text;
+            _hintBanner.Visibility = Visibility.Visible;
+            if (_hintTimer == null)
+            {
+                _hintTimer = new DispatcherTimer();
+                _hintTimer.Tick += (s, e) => { _hintTimer.Stop(); _hintBanner.Visibility = Visibility.Collapsed; };
+            }
+            _hintTimer.Stop();
+            _hintTimer.Interval = TimeSpan.FromSeconds(seconds);
+            _hintTimer.Start();
+        }
+
+        // ---- MOUSE LOCK (RAW INPUT) ----
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTDEVICE
+        {
+            public ushort usUsagePage;
+            public ushort usUsage;
+            public uint dwFlags;
+            public IntPtr hwndTarget;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTHEADER
+        {
+            public uint dwType;
+            public uint dwSize;
+            public IntPtr hDevice;
+            public IntPtr wParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterRawInputDevices([In] RAWINPUTDEVICE[] devices, uint count, uint size);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetRawInputData(IntPtr hRawInput, uint command, IntPtr data, ref uint size, uint headerSize);
+
+        [DllImport("user32.dll")]
+        private static extern bool ClipCursor(ref NativeRect rect);
+
+        [DllImport("user32.dll", EntryPoint = "ClipCursor")]
+        private static extern bool ClipCursorNone(IntPtr rect);
+
+        private const int WM_INPUT = 0x00FF;
+        private const uint RID_INPUT = 0x10000003;
+        private const uint RIDEV_REMOVE = 0x00000001;
+        private const int RawMouseOffset = 24; // sizeof(RAWINPUTHEADER) on x64
+        private const int RawBufferSize = 64;
+
+        private void SetMouseLock(bool locked)
+        {
+            if (locked == _mouseLocked) return;
+            if (locked && (!_authenticated || (_hostCaps & HostCapability.RelativeMouse) == 0 || _hwndSource == null)) return;
+
+            var dev = new RAWINPUTDEVICE[1];
+            dev[0].usUsagePage = 0x01; // generic desktop
+            dev[0].usUsage = 0x02;     // mouse
+            if (locked)
+            {
+                dev[0].dwFlags = 0;
+                dev[0].hwndTarget = _hwndSource.Handle;
+                if (!RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)))) return;
+                if (_rawBuffer == IntPtr.Zero) _rawBuffer = Marshal.AllocHGlobal(RawBufferSize);
+                _mouseLocked = true;
+                Focus();
+                Mouse.OverrideCursor = Cursors.None;
+                ConfineCursorToCenter();
+                _cursorShape.Visibility = Visibility.Collapsed;
+                _lockMouseBtn.Content = "Unlock mouse";
+                ShowHint("Mouse locked for game control. Press Ctrl+Alt+M to release it.", 4);
+            }
+            else
+            {
+                _mouseLocked = false;
+                dev[0].dwFlags = RIDEV_REMOVE;
+                dev[0].hwndTarget = IntPtr.Zero;
+                RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+                ClipCursorNone(IntPtr.Zero);
+                Mouse.OverrideCursor = null;
+                // Never leave a button held down on the partner PC
+                if ((_lockedButtons & 1) != 0) SendRelative(RemoteMouseAction.LeftUp, 0);
+                if ((_lockedButtons & 2) != 0) SendRelative(RemoteMouseAction.RightUp, 0);
+                if ((_lockedButtons & 4) != 0) SendRelative(RemoteMouseAction.MiddleUp, 0);
+                _lockedButtons = 0;
+                if (_lockMouseBtn != null) _lockMouseBtn.Content = "Lock mouse";
+            }
+        }
+
+        private void ConfineCursorToCenter()
+        {
+            try
+            {
+                FrameworkElement target = _screenImage.ActualWidth > 1 ? (FrameworkElement)_screenImage : this;
+                Point c = target.PointToScreen(new Point(target.ActualWidth / 2, target.ActualHeight / 2));
+                var r = new NativeRect { Left = (int)c.X, Top = (int)c.Y, Right = (int)c.X + 1, Bottom = (int)c.Y + 1 };
+                ClipCursor(ref r);
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        private void SendRelative(RemoteMouseAction action, int wheel)
+        {
+            SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeRelativeMouseEvent(action, 0, 0, wheel));
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg != WM_INPUT || !_mouseLocked || _rawBuffer == IntPtr.Zero) return IntPtr.Zero;
+
+            uint size = RawBufferSize;
+            uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+            uint read = GetRawInputData(lParam, RID_INPUT, _rawBuffer, ref size, headerSize);
+            if (read == uint.MaxValue || read < RawMouseOffset + 20) return IntPtr.Zero;
+            if (Marshal.ReadInt32(_rawBuffer, 0) != 0) return IntPtr.Zero; // RIM_TYPEMOUSE
+
+            ushort usFlags = (ushort)Marshal.ReadInt16(_rawBuffer, RawMouseOffset);
+            ushort buttons = (ushort)Marshal.ReadInt16(_rawBuffer, RawMouseOffset + 4);
+            short buttonData = Marshal.ReadInt16(_rawBuffer, RawMouseOffset + 6);
+            int lastX = Marshal.ReadInt32(_rawBuffer, RawMouseOffset + 12);
+            int lastY = Marshal.ReadInt32(_rawBuffer, RawMouseOffset + 16);
+
+            if ((usFlags & 0x01) == 0 && (lastX != 0 || lastY != 0)) // relative device (not a tablet / remote session)
+            {
+                Interlocked.Add(ref _relDx, lastX);
+                Interlocked.Add(ref _relDy, lastY);
+                if (Interlocked.Exchange(ref _relFlushQueued, 1) == 0)
+                    EnqueuePacket(new OutgoingPacket { IsRelativeFlush = true });
+            }
+
+            if (buttons != 0)
+            {
+                if ((buttons & 0x0001) != 0) { _lockedButtons |= 1; SendRelative(RemoteMouseAction.LeftDown, 0); }
+                if ((buttons & 0x0002) != 0) { _lockedButtons &= ~1; SendRelative(RemoteMouseAction.LeftUp, 0); }
+                if ((buttons & 0x0004) != 0) { _lockedButtons |= 2; SendRelative(RemoteMouseAction.RightDown, 0); }
+                if ((buttons & 0x0008) != 0) { _lockedButtons &= ~2; SendRelative(RemoteMouseAction.RightUp, 0); }
+                if ((buttons & 0x0010) != 0) { _lockedButtons |= 4; SendRelative(RemoteMouseAction.MiddleDown, 0); }
+                if ((buttons & 0x0020) != 0) { _lockedButtons &= ~4; SendRelative(RemoteMouseAction.MiddleUp, 0); }
+                if ((buttons & 0x0400) != 0) SendRelative(RemoteMouseAction.Wheel, buttonData);
+            }
+            return IntPtr.Zero;
         }
 
         // ---- FILE TRANSFER ----
@@ -1037,6 +1546,9 @@ namespace SecureRdpManager
 
         private void CleanupSession()
         {
+            SetMouseLock(false);
+            if (_rawBuffer != IntPtr.Zero) { Marshal.FreeHGlobal(_rawBuffer); _rawBuffer = IntPtr.Zero; }
+            if (_hwndSource != null) { _hwndSource.RemoveHook(WndProc); _hwndSource = null; }
             _authenticated = false;
             _transfers.CancelAll("Viewer closed.");
             if (_clipboard != null) { _clipboard.Dispose(); _clipboard = null; }
