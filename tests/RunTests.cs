@@ -1203,6 +1203,33 @@ public static class TestRunner
                 }
             });
             host.ChatReceived -= onChat;
+
+            // Restart: only unattended-password sessions may restart the PC (they can reconnect afterwards)
+            int restarts = 0;
+            host.RestartHandler = () => { Interlocked.Increment(ref restarts); return true; };
+            Func<string, string> askRestart = cred =>
+            {
+                string notice = null;
+                RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
+                {
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RestartHost })).GetAwaiter().GetResult();
+                    for (int i = 0; i < 200 && notice == null; i++)
+                    {
+                        byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                        if (m == null) break;
+                        RemotePacketType type; byte[] payload;
+                        if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.HostNotice)
+                            notice = Encoding.UTF8.GetString(payload);
+                    }
+                });
+                return notice ?? "none";
+            };
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            string pinNotice = askRestart("739412");
+            Assert(restarts == 0 && pinNotice.Contains("unattended access password"), "A PIN session can't restart the PC (" + pinNotice + ")");
+            string pwNotice = askRestart("Garden#2026");
+            Assert(restarts == 1 && pwNotice.StartsWith("Restarting"), "An unattended session restarts the PC and is told so (" + pwNotice + ")");
+            host.ClearSessionPin();
             Assert(hostGot == "Hei! Kan du se skjermen?", "Host receives the viewer's chat message (" + (hostGot ?? "null") + ")");
             Assert(viewerGot == "Ja, takk \u2764", "Viewer receives the host's chat reply (" + (viewerGot ?? "null") + ")");
             Assert(host.IsRunning, "Unattended host keeps running");

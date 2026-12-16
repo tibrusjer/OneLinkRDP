@@ -178,10 +178,31 @@ namespace SecureRdpManager
             _engine = new ScreenHostEngine(config.RelayUrl, config.PartnerId, null, config.RelaySecret, null,
                 Path.Combine(Path.GetTempPath(), "OneLink Received"), BeginFileAccess, config.Scalar);
             _engine.SecureAttentionHandler = secureAttention;
+            _engine.RestartHandler = RestartPc;
             _engine.StatusChanged += text => { var h = StatusChanged; if (h != null) h(text); };
         }
 
         public ScreenHostEngine Engine { get { return _engine; } }
+
+        /// <summary>Restarts Windows in 5 seconds (time for the viewer to get the notice). We run as SYSTEM.</summary>
+        private static bool RestartPc()
+        {
+            try
+            {
+                string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
+                var psi = new System.Diagnostics.ProcessStartInfo(exe, "/r /t 5 /d p:0:0 /c \"Restart requested by a OneLink remote session.\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    p.WaitForExit(10000);
+                    return p.HasExited && p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
         public string PartnerId { get { return _config.PartnerId; } }
 
         public bool Serves(string partnerId)

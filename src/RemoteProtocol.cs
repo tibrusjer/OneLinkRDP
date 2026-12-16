@@ -25,7 +25,8 @@ namespace SecureRdpManager
         ScreenUpdate = 13,  // Host -> Viewer: changed regions only (see ScreenUpdate / PacketCodec.EncodeScreenUpdate)
         MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
         // 15-31 are used by game mode (video, sound, direct link, controllers).
-        ChatMessage = 32    // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
+        ChatMessage = 32,   // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
+        HostNotice = 33     // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
     }
 
     /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>
@@ -78,6 +79,9 @@ namespace SecureRdpManager
         public const byte SelectMonitor = 0x11;
         /// <summary>Ctrl+Alt+Del. Only hosts running the OneLink background helper can act on it; older hosts ignore it.</summary>
         public const byte SecureAttention = 0x12;
+        // 0x13-0x1F are used by game mode.
+        /// <summary>Restart the remote PC. Hosts only do it for unattended-password sessions, so the viewer can reconnect.</summary>
+        public const byte RestartHost = 0x20;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>

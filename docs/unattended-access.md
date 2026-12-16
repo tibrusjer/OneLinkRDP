@@ -62,7 +62,15 @@ OneLink Remote Access Helper (service, SYSTEM)
 - **Fallback relay.** The unattended host uses the relay that was set when it was turned on. After changing
   the relay under Settings, click **Change password** to move it.
 - **Proxies.** The agent runs as SYSTEM and doesn't see the user's proxy settings.
-- **Two-factor codes** (TOTP) and **reboot and reconnect** from the viewer are planned.
+- **Two-factor codes** (TOTP) are planned.
+
+## Restart and reconnect
+
+In a session opened with the password, **Restart PC** in the viewer toolbar restarts the remote PC
+(`ControlCommand 0x20`; the SYSTEM agent runs `shutdown /r /t 5`) and the viewer keeps trying to log in again
+with the same password every 10 seconds for up to 6 minutes. The button is greyed out for PIN sessions, and
+hosts refuse the command from them (`HostNotice` packet 33 tells the viewer why), because a PIN session
+couldn't reconnect after a restart.
 
 ## Testing
 

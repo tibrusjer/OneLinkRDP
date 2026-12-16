@@ -29,6 +29,11 @@ namespace SecureRdpManager
         private readonly string _roomToken;
         private readonly string _viewerName;
         private RemoteHandshake _handshake;
+        // Kept so the viewer can log in again by itself after restarting the remote PC.
+        private readonly string _credential;
+        private volatile bool _restartRequested;
+        private DateTime _reconnectDeadlineUtc;
+        private volatile bool _windowClosed;
         private volatile E2ESessionCipher _session;
 
         private ClientWebSocket _ws;
@@ -81,6 +86,7 @@ namespace SecureRdpManager
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _viewerName = string.IsNullOrWhiteSpace(viewerName) ? Environment.MachineName : viewerName.Trim();
             _handshake = RemoteHandshake.ForViewer(partnerId, sessionPin);
+            _credential = sessionPin;
             _transfers = new FileTransferManager(FileTransferManager.DefaultReceiveFolder(), SendEncryptedOrThrowAsync);
             _transfers.Progress += OnTransferProgress;
 
@@ -194,6 +200,19 @@ namespace SecureRdpManager
             winKeyBtn.Margin = new Thickness(0, 0, 6, 0);
             winKeyBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
             rightBtns.Children.Add(winKeyBtn);
+
+            var restartBtn = UiTheme.CreateSecondaryButton("Restart PC");
+            restartBtn.Padding = new Thickness(10, 5, 10, 5);
+            restartBtn.FontSize = 12;
+            restartBtn.Margin = new Thickness(0, 0, 6, 0);
+            bool unattendedSession = RemoteProtocol.ClassifyCredential(_credential) == CredentialKind.UnattendedPassword;
+            restartBtn.IsEnabled = unattendedSession;
+            ToolTipService.SetShowOnDisabled(restartBtn, true);
+            restartBtn.ToolTip = unattendedSession
+                ? "Restart the partner PC and reconnect automatically when it's back"
+                : "Only available when you connect with the PC's unattended access password";
+            restartBtn.Click += (s, e) => RequestRemoteRestart();
+            rightBtns.Children.Add(restartBtn);
 
             var casBtn = UiTheme.CreateSecondaryButton("Ctrl+Alt+Del");
             casBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -409,18 +428,64 @@ namespace SecureRdpManager
             catch (TaskCanceledException) { }
             catch (Exception ex)
             {
-                var op = Dispatcher.BeginInvoke(new Action(() =>
+                if (!(_restartRequested && !_windowClosed && DateTime.UtcNow < _reconnectDeadlineUtc))
                 {
-                    SetStatusPill("● Disconnected", false);
-                    UpdateOverlay("Connection Closed", ex.Message);
-                }));
-                if (op == null) return;
+                    _restartRequested = false;
+                    var op = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        SetStatusPill("● Disconnected", false);
+                        UpdateOverlay("Connection Closed", ex.Message);
+                    }));
+                    if (op == null) return;
+                }
             }
             finally
             {
                 _authenticated = false;
                 _transfers.CancelAll("Session ended.");
             }
+
+            if (_restartRequested && !_windowClosed)
+            {
+                if (DateTime.UtcNow >= _reconnectDeadlineUtc)
+                {
+                    _restartRequested = false;
+                    SetStatusPill("● Disconnected", false);
+                    UpdateOverlay("Remote PC didn't come back", "It hasn't reconnected within " + (int)ReconnectWindow.TotalMinutes +
+                        " minutes. Close this window and connect again later.");
+                    return;
+                }
+                SetStatusPill("● Reconnecting...", false);
+                UpdateOverlay("Waiting for the remote PC to restart", "Reconnecting automatically. This usually takes 1-3 minutes.");
+                ResetForReconnect();
+                try { await Task.Delay(10000); } catch { }
+                if (!_windowClosed) StartSessionAsync();
+            }
+        }
+
+        private static readonly TimeSpan ReconnectWindow = TimeSpan.FromMinutes(6);
+
+        private void RequestRemoteRestart()
+        {
+            if (!_authenticated) return;
+            var answer = MessageBox.Show(this,
+                "Restart the partner PC now?\n\nUnsaved work on that PC will be lost. OneLink reconnects with the same password when it's back.",
+                "Restart remote PC", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.Yes) return;
+            _restartRequested = true;
+            _reconnectDeadlineUtc = DateTime.UtcNow + ReconnectWindow;
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RestartHost });
+        }
+
+        /// <summary>Drops the old connection and keys, and prepares a fresh handshake with the same credential.</summary>
+        private void ResetForReconnect()
+        {
+            if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
+            if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
+            E2ESessionCipher old = _session;
+            _session = null;
+            if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
+            _handshake = RemoteHandshake.ForViewer(_partnerId, _credential);
         }
 
         private async Task<string> ConnectWithFallbackAsync(CancellationToken token)
@@ -545,6 +610,7 @@ namespace SecureRdpManager
                             if (!ok)
                                 throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
                             _authenticated = true;
+                            _restartRequested = false; // back after a restart (or a normal first login)
 
                             await Dispatcher.InvokeAsync(() =>
                             {
@@ -648,6 +714,21 @@ namespace SecureRdpManager
                         else if (!_authenticated)
                         {
                             // Clipboard and files are only accepted once the host has approved the session.
+                        }
+                        else if (type == RemotePacketType.HostNotice)
+                        {
+                            string notice = payload.Length > 0 && payload.Length <= 1024 ? Encoding.UTF8.GetString(payload) : null;
+                            if (!string.IsNullOrWhiteSpace(notice))
+                            {
+                                bool restarting = notice.StartsWith("Restarting", StringComparison.Ordinal);
+                                if (!restarting) _restartRequested = false;
+                                var noticeOp = Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (restarting) UpdateOverlay("Remote PC is restarting", "OneLink reconnects automatically when it's back. This usually takes 1-3 minutes.");
+                                    else MessageBox.Show(this, notice, "Partner PC", MessageBoxButton.OK, MessageBoxImage.Information);
+                                }));
+                                if (noticeOp == null) continue;
+                            }
                         }
                         else if (type == RemotePacketType.ChatMessage)
                         {
@@ -1128,6 +1209,7 @@ namespace SecureRdpManager
 
         private void CleanupSession()
         {
+            _windowClosed = true;
             _authenticated = false;
             _transfers.CancelAll("Viewer closed.");
             if (_clipboard != null) { _clipboard.Dispose(); _clipboard = null; }

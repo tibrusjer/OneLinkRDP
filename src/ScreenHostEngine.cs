@@ -418,6 +418,12 @@ namespace SecureRdpManager
         /// </summary>
         public Func<bool> SecureAttentionHandler { get; set; }
 
+        /// <summary>
+        /// Restarts the PC. Only the unattended host sets it, and it's only used for viewers who got in with the
+        /// unattended password, since they can reconnect after the restart and PIN viewers can't.
+        /// </summary>
+        public Func<bool> RestartHandler { get; set; }
+
         public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback)
             : this(relayUrl, partnerId, sessionPin, relaySecret, consentCallback, null, null)
         {
@@ -771,6 +777,21 @@ namespace SecureRdpManager
                             RaiseStatus(sent
                                 ? "Partner sent Ctrl+Alt+Del."
                                 : "Partner pressed Ctrl+Alt+Del, but that needs admin prompt & lock screen control turned on.");
+                        }
+                        else if (cmd == RemoteControlCommand.RestartHost)
+                        {
+                            Func<bool> restart = RestartHandler;
+                            string notice;
+                            if (restart == null || _sessionKind != CredentialKind.UnattendedPassword)
+                                notice = "This PC can only be restarted remotely in a session opened with its unattended access password.";
+                            else
+                            {
+                                bool ok;
+                                try { ok = restart(); } catch { ok = false; }
+                                notice = ok ? "Restarting now. OneLink reconnects when the PC is back." : "Windows refused to restart the PC.";
+                                RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
+                            }
+                            await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
                         }
                         else if (cmd == RemoteControlCommand.EnableRegionUpdates && !_regionMode)
                         {
