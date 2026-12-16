@@ -60,6 +60,9 @@ namespace SecureRdpManager
         /// <summary>Starts a shell as the user running this process.</summary>
         public static PipeShell StartAsCurrentUser()
         {
+            // On Windows use our own pipes: Process.StandardInput can start with a UTF-8 BOM that cmd reads as part of
+            // the first command.
+            if (IsWindows) return StartAsUser(IntPtr.Zero, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             var psi = IsWindows
                 ? new ProcessStartInfo("cmd.exe", "/Q /K chcp 65001 >nul")
                 : new ProcessStartInfo("/bin/sh", "-i");
@@ -89,14 +92,18 @@ namespace SecureRdpManager
             catch { return false; }
         }
 
-        /// <summary>Starts cmd.exe as the user of <paramref name="userToken"/> (needs SYSTEM), in that user's profile folder.</summary>
+        /// <summary>
+        /// Starts cmd.exe as the user of <paramref name="userToken"/> (needs SYSTEM), in that user's profile folder.
+        /// IntPtr.Zero starts it as this process's user.
+        /// </summary>
         public static PipeShell StartAsUser(IntPtr userToken, string workingDirectory)
         {
             IntPtr primary = IntPtr.Zero, env = IntPtr.Zero;
             IntPtr inRead = IntPtr.Zero, inWrite = IntPtr.Zero, outRead = IntPtr.Zero, outWrite = IntPtr.Zero;
             try
             {
-                if (!DuplicateTokenEx(userToken, MAXIMUM_ALLOWED, IntPtr.Zero, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out primary))
+                if (userToken != IntPtr.Zero &&
+                    !DuplicateTokenEx(userToken, MAXIMUM_ALLOWED, IntPtr.Zero, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out primary))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
                 var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
                 if (!CreatePipe(out inRead, out inWrite, ref sa, 0) || !CreatePipe(out outRead, out outWrite, ref sa, 0))
@@ -104,7 +111,7 @@ namespace SecureRdpManager
                 // Our ends must not be inherited by the child
                 SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
                 SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-                CreateEnvironmentBlock(out env, primary, false);
+                if (primary != IntPtr.Zero) CreateEnvironmentBlock(out env, primary, false);
 
                 var si = new STARTUPINFO
                 {
@@ -119,9 +126,10 @@ namespace SecureRdpManager
                 string cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
                 var cmdLine = new StringBuilder("\"" + cmd + "\" /Q /K chcp 65001 >nul");
                 string dir = !string.IsNullOrEmpty(workingDirectory) && Directory.Exists(workingDirectory) ? workingDirectory : Environment.SystemDirectory;
-                if (!CreateProcessAsUser(primary, null, cmdLine, IntPtr.Zero, IntPtr.Zero, true,
-                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env, dir, ref si, out pi))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                bool started = primary != IntPtr.Zero
+                    ? CreateProcessAsUser(primary, null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env, dir, ref si, out pi)
+                    : CreateProcess(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW, IntPtr.Zero, dir, ref si, out pi);
+                if (!started) throw new Win32Exception(Marshal.GetLastWin32Error());
                 CloseHandle(pi.hThread);
                 CloseHandle(inRead); inRead = IntPtr.Zero;
                 CloseHandle(outWrite); outWrite = IntPtr.Zero;
@@ -255,6 +263,9 @@ namespace SecureRdpManager
         private static extern bool DestroyEnvironmentBlock(IntPtr env);
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern bool CreateProcessAsUser(IntPtr token, string app, StringBuilder cmdLine, IntPtr pa, IntPtr ta, bool inherit,
+            uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcess(string app, StringBuilder cmdLine, IntPtr pa, IntPtr ta, bool inherit,
             uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr h);
