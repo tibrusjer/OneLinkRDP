@@ -1,79 +1,85 @@
 # UAC prompts and the lock screen in Partner ID mode
 
-Status: **not built**. This note records what OneLink would need so the person controlling a PC
-can click through UAC prompts and unlock / log in on the remote PC, the way TeamViewer, AnyDesk or
-RustDesk do.
+Status: **built, opt-in** (helper service + desktop agent). Unattended access after sign-out or a
+reboot is **not** part of it yet; see "Not covered yet" below.
 
-## Why it doesn't work today
+## Why a normal program can't do it
 
 OneLink runs as a normal (medium integrity) program on the signed-in user's default desktop
-(`winsta0\Default`). That blocks three things:
+(`winsta0\Default`):
 
-1. **UAC prompts** are shown on the *secure desktop* (`winsta0\Winlogon`). A program on the
-   default desktop cannot capture it (the viewer sees a frozen or black screen) and cannot inject
-   input into it.
-2. **Elevated windows** (an admin Command Prompt, Task Manager running as admin, an installer)
-   still show up, but Windows' UIPI rule silently drops `SendInput` from a lower-integrity process,
-   so the mouse and keyboard don't work there.
-3. **Lock screen, login screen and Ctrl+Alt+Del** also live on the Winlogon desktop. In addition,
-   OneLink stops when the user logs off, and `SendInput` can never produce a real Ctrl+Alt+Del
-   (the Secure Attention Sequence).
+1. **UAC prompts, the lock screen and the Ctrl+Alt+Del screen** are on the *secure desktop*
+   (`winsta0\Winlogon`). A user program can't capture it (the viewer sees a frozen picture) or send
+   input to it.
+2. **Elevated windows** (admin Command Prompt, installers) are visible, but Windows' UIPI rule drops
+   `SendInput` from a lower-integrity process.
+3. `SendInput` can never produce a real Ctrl+Alt+Del (the Secure Attention Sequence).
 
-## What it would take
+## How it works
 
-### 1. A Windows service running as LocalSystem
+```
+OneLink window (user)  --named pipe-->  desktop agent (SYSTEM, user's session)  --wss-->  relay  -->  viewer
+                                               ^
+                        OneLink Remote Access Helper service (SYSTEM) starts it, and sends Ctrl+Alt+Del
+```
 
-- Install a small `OneLink Remote` service (needs admin once, at install time).
-- The service is what holds the relay connection and Partner ID, so the PC stays reachable at the
-  login screen, while locked, and after a reboot.
-- The current single portable .exe would need an installer (MSI or a self-installing
-  `OneLinkRDP.exe --install-service`), and the binary should live in Program Files and be
-  code-signed.
+- **Turn on** (host card, under the consent checkbox) runs `OneLinkRDP.exe --install-service`
+  elevated. It copies the exe to `C:\Program Files\OneLink\` (admin-only, because a SYSTEM service must
+  never run from a user-writable folder), registers the `OneLinkRemote` service (auto start, restart on
+  failure), and allows services to generate Ctrl+Alt+Del (`SoftwareSASGeneration`, only if it was off;
+  the old value is restored on uninstall). **Turn off** runs `--uninstall-service`.
+- **The service** (`--service`, `src/HostService.cs`) never touches the network. It keeps one
+  *desktop agent* running in the active console session while someone is signed in
+  (`WTSGetActiveConsoleSessionId` → duplicate its SYSTEM token → `SetTokenInformation(TokenSessionId)`
+  → `CreateProcessAsUser` on `winsta0\default`), restarts it after sign-in, user switching and crashes,
+  and calls `SendSAS` when the agent signals an event that only SYSTEM can open.
+- **The desktop agent** (`--desktop-agent`, `src/HostAgent.cs`) waits on a named pipe
+  (`OneLinkHostAgent-<session>`). When OneLink starts sharing and finds the agent (same version), it
+  hands hosting over: the agent runs the very same `ScreenHostEngine` (relay, SPAKE2 PIN check,
+  lockouts, encryption, streaming, input). Its capture and input threads call
+  `OpenInputDesktop`/`SetThreadDesktop` before every capture and input event, so they follow the
+  desktop that is showing; the capturer is rebuilt after each switch (Desktop Duplication also reports
+  `ACCESS_LOST` then). Running as SYSTEM also gets past UIPI.
+- The window keeps the UI: consent prompt, session bar, clipboard and file dialogs. Events and
+  requests go over the pipe.
+- **Ctrl+Alt+Del** button in the viewer toolbar (`ControlCommand 0x12`). Hosts without the helper
+  ignore it and show a status line.
 
-### 2. A helper process in the console session that follows the active desktop
+If the helper isn't installed, isn't running or is a different version, OneLink hosts in-process as
+before and the host card says why.
 
-- The service starts a helper in the active console session with a SYSTEM token:
-  `WTSGetActiveConsoleSessionId` → `OpenProcessToken`/`DuplicateTokenEx` →
-  `SetTokenInformation(TokenSessionId)` → `CreateProcessAsUser` with
-  `lpDesktop = "winsta0\\winlogon"` (or `Default`).
-- Before every capture and every injected input, the helper calls `OpenInputDesktop` and
-  `SetThreadDesktop` so it is always attached to whichever desktop is showing: Default, Winlogon
-  (UAC, lock screen, login), or the screensaver.
-- Running as SYSTEM also gets past UIPI, so elevated windows receive input.
-- The service watches session changes (`WTSRegisterSessionNotification` /
-  `SERVICE_CONTROL_SESSIONCHANGE`) and restarts the helper in the new session after log off, user
-  switching, or an RDP session taking over the console.
-- The service and helper talk over a named pipe with an ACL that only allows SYSTEM.
+## Security
 
-### 3. Ctrl+Alt+Del
+- **Opt-in, admin only.** Nothing changes unless an administrator turns it on.
+- **Only while sharing.** The agent hosts only while the OneLink window that asked for it stays
+  connected to the pipe. Closing OneLink, Stop Sharing or a new PIN ends hosting.
+- **Same authentication.** Viewers still need the Partner ID and PIN, pass the SPAKE2 check and the
+  lockouts, and the consent prompt still appears (it is answered in the window; with nobody at the PC
+  it times out after 2 minutes and denies).
+- **Pipe ACL:** SYSTEM and the signed-in user only, network logons denied, and the client process must
+  be in the same Windows session.
+- **No SYSTEM file access.** File transfer runs while impersonating the signed-in user
+  (`WTSQueryUserToken`), so the agent can only read and write what that user can. Received files go to
+  the user's `Downloads\OneLink Received` as before.
+- **Ctrl+Alt+Del** goes through a randomly named event that only SYSTEM can open.
+- **Residual risk:** another program running as the same user could ask the agent to start sharing
+  and read the PIN, just as it could read the PIN from the OneLink window today. With the helper on,
+  a partner who has the PIN can also answer UAC prompts, so only turn it on for PCs where that is
+  wanted. The secure desktop is never turned off (`PromptOnSecureDesktop` is untouched).
 
-- Add a "Ctrl+Alt+Del" button in the viewer toolbar (like the existing "Win Key" button).
-- The service calls `SendSAS(FALSE)` from `sas.dll`. This only works from a service, and only if
-  the `SoftwareSASGeneration` policy (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,
-  value 1 or 3) allows it, so the installer would set it.
+## Not covered yet
 
-### 4. Screen capture on the Winlogon desktop
+- **Unattended access** at the sign-in screen, after sign-out or after a reboot. That needs the
+  service itself to hold the relay connection and a separate, strong unattended password (not the
+  6-digit PIN).
+- **Session bar on the lock screen.** The bar is drawn by the window on the normal desktop.
+- **Proxies:** the agent runs as SYSTEM and doesn't see the user's proxy settings.
+- **Code signing / installer:** the helper is installed from the portable exe; an MSI and a signed
+  binary would avoid SmartScreen warnings.
 
-- The current GDI `CopyFromScreen` capture works once the thread is on the right desktop.
-- If capture moves to DXGI Desktop Duplication later, it must recreate the duplication object on
-  `DXGI_ERROR_ACCESS_LOST`, which happens on every desktop switch (every UAC prompt).
+## Testing
 
-### 5. Things that need care
-
-- **Security first.** A SYSTEM service reachable through the relay is a much bigger target than
-  today's user-mode app. Before building this, the known auth gaps should be fixed: the session
-  key is derived only from the 6-digit PIN (so it can be brute-forced offline from captured
-  traffic), there is no replay protection, and the relay doesn't limit PIN attempts.
-- **Consent and visibility.** Unattended access at the login screen means nobody is there to click
-  "Allow". That needs its own opt-in (a separate, strong unattended password set by an admin, not
-  the 6-digit PIN), and the session bar should also be drawn on the lock screen.
-- **Clipboard and file transfer** stay tied to the signed-in user's helper (they make no sense on
-  the Winlogon desktop), and received files must still be saved as that user, never as SYSTEM.
-- **Don't turn off the secure desktop** (`PromptOnSecureDesktop = 0`) as a shortcut. It weakens
-  the PC's security and still doesn't fix UIPI.
-
-### Rough size
-
-Service + installer + desktop-following helper + `SendSAS`: roughly 1,500–2,500 lines of C# plus
-an installer, and testing on Windows 10 and 11 with and without UAC, fast user switching, and
-reboots. The auth hardening above is a prerequisite and should be its own change.
+`tests/AgentLiveCheck.cs` is a manual Windows check (not CI): with the helper installed it connects to
+the agent like the window does, joins as a viewer through a local relay, opens real UAC prompts,
+checks the viewer keeps getting pictures and that Escape sent from the viewer cancels them, and sends
+Ctrl+Alt+Del and closes the security screen with Escape.
