@@ -25,15 +25,15 @@ See [`relay-server/README.md`](relay-server/README.md) for Fly.io, Render, Railw
 
 ## Publishing to GitHub & Releasing New Versions
 
-1. Publish initial repo + `v1.0.0` release (opens browser OAuth login via GitHub CLI):
+1. Publish initial repo + release (opens browser OAuth login via GitHub CLI):
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-to-github.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-to-github.ps1 -Tag v0.0.3
    ```
-2. For any future release (e.g. `v1.1.0`):
+2. For any future release (e.g. `v0.0.4`):
    - Bump `Current` and `AssemblyVersion` in `src\AppVersion.cs`
    - Commit and push a Git tag:
      ```powershell
-     git tag v1.1.0
+     git tag v0.0.4
      git push origin main --tags
      ```
    - GitHub Actions (`.github/workflows/release.yml`) automatically builds `OneLinkRDP.exe`, runs all 73+ unit & E2E relay tests, computes SHA-256, and publishes the GitHub Release. Existing users are prompted to update automatically on next launch!
