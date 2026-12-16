@@ -167,14 +167,17 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
             if (!_smokeTestMode)
             {
-                _discovery.PeersUpdated += () => Dispatcher.BeginInvoke(new Action(RebuildCombinedPeers));
-                _discovery.StartListening();
-                RefreshTailscalePeersAsync();
-
-                if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl()))
+                Loaded += (s, e) =>
                 {
-                    CheckForUpdatesAsync(false);
-                }
+                    _discovery.PeersUpdated += () => Dispatcher.BeginInvoke(new Action(RebuildCombinedPeers));
+                    _discovery.StartListening();
+                    RefreshTailscalePeersAsync();
+
+                    if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl()))
+                    {
+                        CheckForUpdatesAsync(false);
+                    }
+                };
             }
         }
 
@@ -1182,33 +1185,37 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
         private async void RefreshTailscalePeersAsync()
         {
-            TailscaleStatusSummary ts = await HostDiscoveryHelper.QueryTailscalePeersAsync();
-            Dispatcher.Invoke(() =>
+            try
             {
-                _tailscalePeers = ts.Peers ?? new List<DiscoveredPeer>();
-                if (ts.Installed && ts.Connected && !string.IsNullOrEmpty(ts.SelfName))
+                TailscaleStatusSummary ts = await HostDiscoveryHelper.QueryTailscalePeersAsync();
+                await Dispatcher.InvokeAsync(() =>
                 {
-                    _shareTailscaleHint.Text = string.Format(
-                        "Tailscale active: internet name '{0}' ({1})",
-                        ts.SelfName, ts.SelfIp);
-                    if (!string.IsNullOrWhiteSpace(ts.SelfIp))
+                    _tailscalePeers = ts.Peers ?? new List<DiscoveredPeer>();
+                    if (ts.Installed && ts.Connected && !string.IsNullOrEmpty(ts.SelfName))
                     {
-                        _isUpdatingShareFields = true;
-                        _shareHostOverrideBox.Text = ts.SelfIp;
-                        _isUpdatingShareFields = false;
-                        UpdateLiveShareLink();
+                        _shareTailscaleHint.Text = string.Format(
+                            "Tailscale active: internet name '{0}' ({1})",
+                            ts.SelfName, ts.SelfIp);
+                        if (!string.IsNullOrWhiteSpace(ts.SelfIp))
+                        {
+                            _isUpdatingShareFields = true;
+                            _shareHostOverrideBox.Text = ts.SelfIp;
+                            _isUpdatingShareFields = false;
+                            UpdateLiveShareLink();
+                        }
                     }
-                }
-                else if (ts.Installed)
-                {
-                    _shareTailscaleHint.Text = "Tailscale installed (sign in for over-the-internet links).";
-                }
-                else
-                {
-                    _shareTailscaleHint.Text = "LAN/VPN ready. Install Tailscale on both PCs for internet-wide links.";
-                }
-                RebuildCombinedPeers();
-            });
+                    else if (ts.Installed)
+                    {
+                        _shareTailscaleHint.Text = "Tailscale installed (sign in for over-the-internet links).";
+                    }
+                    else
+                    {
+                        _shareTailscaleHint.Text = "LAN/VPN ready. Install Tailscale on both PCs for internet-wide links.";
+                    }
+                    RebuildCombinedPeers();
+                });
+            }
+            catch { }
         }
 
         private void RebuildCombinedPeers()
@@ -2031,42 +2038,62 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127
 
         private async void CheckForUpdatesAsync(bool userInitiated)
         {
-            string feedUrl = GetEffectiveUpdateFeedUrl();
-            if (string.IsNullOrWhiteSpace(feedUrl))
+            try
+            {
+                string feedUrl = GetEffectiveUpdateFeedUrl();
+                if (string.IsNullOrWhiteSpace(feedUrl))
+                {
+                    if (userInitiated)
+                    {
+                        MessageBox.Show(
+                            "No update feed URL is configured yet.\n\nOpen the 'Updates & Setup Guide' tab to set your HTTPS latest.json or GitHub Releases API URL (or bake AppVersion.DefaultUpdateFeedUrl into src/AppVersion.cs).",
+                            "Update Feed Not Configured",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    }
+                    return;
+                }
+
+                if (userInitiated)
+                {
+                    SetStatus("Checking for updates...");
+                    if (_updateStatusText != null)
+                    {
+                        _updateStatusText.Text = "Checking " + feedUrl + "...";
+                        _updateStatusText.Foreground = TextMuted;
+                    }
+                }
+
+                UpdateCheckResult res = await UpdateChecker.CheckForUpdateAsync(feedUrl, AppVersion.Current);
+                await Dispatcher.InvokeAsync(() => HandleUpdateCheckResult(res, userInitiated));
+            }
+            catch (Exception ex)
             {
                 if (userInitiated)
                 {
-                    MessageBox.Show(
-                        "No update feed URL is configured yet.\n\nOpen the 'Updates & Setup Guide' tab to set your HTTPS latest.json or GitHub Releases API URL (or bake AppVersion.DefaultUpdateFeedUrl into src/AppVersion.cs).",
-                        "Update Feed Not Configured",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
-                }
-                return;
-            }
-
-            if (userInitiated)
-            {
-                SetStatus("Checking for updates...");
-                if (_updateStatusText != null)
-                {
-                    _updateStatusText.Text = "Checking " + feedUrl + "...";
-                    _updateStatusText.Foreground = TextMuted;
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        SetStatus("Update check failed.");
+                        MessageBox.Show("Could not check for updates:\n\n" + ex.Message, "Update Check Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    });
                 }
             }
+        }
 
-            UpdateCheckResult res = await UpdateChecker.CheckForUpdateAsync(feedUrl, AppVersion.Current);
-            if (!res.Success)
+        private void HandleUpdateCheckResult(UpdateCheckResult res, bool userInitiated)
+        {
+            if (res == null || !res.Success)
             {
+                string errMsg = res != null ? res.ErrorMessage : "Unknown error.";
                 if (_updateStatusText != null)
                 {
-                    _updateStatusText.Text = "Update check failed: " + res.ErrorMessage;
+                    _updateStatusText.Text = "Update check failed: " + errMsg;
                     _updateStatusText.Foreground = CreateBrush("#FCA5A5");
                 }
                 if (userInitiated)
                 {
                     SetStatus("Update check failed.");
-                    MessageBox.Show("Could not check for updates:\n\n" + res.ErrorMessage, "Update Check Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show("Could not check for updates:\n\n" + errMsg, "Update Check Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
                 return;
             }
