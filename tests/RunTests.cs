@@ -413,6 +413,134 @@ public static class TestRunner
         Assert(PacketCodec.TryDecodeKeyEvent(kBytes, out kUp, out kVk) && kUp && kVk == 0x41,
             "KeyEvent codec round-trips key-up and VK code");
 
+        // 15. Change-only screen streaming: ScreenUpdate / MonitorList codecs
+        var upd = new ScreenUpdate
+        {
+            MonitorIndex = 1, IsKeyframe = true, CursorVisible = true,
+            SourceWidth = 2560, SourceHeight = 1440, CanvasWidth = 1600, CanvasHeight = 900,
+            CursorX = 1234, CursorY = 65535
+        };
+        upd.Regions.Add(new ScreenRegion { X = 0, Y = 0, Width = 64, Height = 64, Jpeg = new byte[] { 0xFF, 0xD8, 1, 2, 3 } });
+        upd.Regions.Add(new ScreenRegion { X = 1536, Y = 836, Width = 64, Height = 64, Jpeg = new byte[] { 0xFF, 0xD8, 9, 9 } });
+        byte[] updBytes = PacketCodec.EncodeScreenUpdate(upd);
+        ScreenUpdate updBack;
+        Assert(PacketCodec.TryDecodeScreenUpdate(updBytes, out updBack) && updBack.MonitorIndex == 1 && updBack.IsKeyframe &&
+               updBack.CursorVisible && updBack.SourceWidth == 2560 && updBack.CanvasHeight == 900 && updBack.CursorX == 1234 &&
+               updBack.CursorY == 65535 && updBack.Regions.Count == 2 && updBack.Regions[1].X == 1536 && updBack.Regions[1].Jpeg.Length == 4,
+            "ScreenUpdate codec round-trips header, cursor and regions");
+
+        byte[] truncated = new byte[updBytes.Length - 1];
+        Buffer.BlockCopy(updBytes, 0, truncated, 0, truncated.Length);
+        Assert(!PacketCodec.TryDecodeScreenUpdate(truncated, out updBack), "ScreenUpdate decoder rejects truncated payload");
+
+        byte[] trailing = new byte[updBytes.Length + 3];
+        Buffer.BlockCopy(updBytes, 0, trailing, 0, updBytes.Length);
+        Assert(!PacketCodec.TryDecodeScreenUpdate(trailing, out updBack), "ScreenUpdate decoder rejects trailing bytes");
+
+        upd.Regions[1].X = 1580; // 1580 + 64 > 1600 canvas width
+        Assert(!PacketCodec.TryDecodeScreenUpdate(PacketCodec.EncodeScreenUpdate(upd), out updBack),
+            "ScreenUpdate decoder rejects regions outside the canvas");
+
+        var cursorOnly = new ScreenUpdate { SourceWidth = 800, SourceHeight = 600, CanvasWidth = 800, CanvasHeight = 600, CursorX = 5, CursorY = 6 };
+        byte[] cursorOnlyBytes = PacketCodec.EncodeScreenUpdate(cursorOnly);
+        Assert(cursorOnlyBytes.Length == 25 && PacketCodec.TryDecodeScreenUpdate(cursorOnlyBytes, out updBack) && updBack.Regions.Count == 0,
+            "Pointer-only ScreenUpdate is a 25-byte header");
+
+        var mons = new List<MonitorDescriptor>
+        {
+            new MonitorDescriptor { Left = 0, Top = 0, Width = 1920, Height = 1080, IsPrimary = true, Name = "DISPLAY1" },
+            new MonitorDescriptor { Left = 1920, Top = -200, Width = 2560, Height = 1440, IsPrimary = false, Name = "DISPLAY2" }
+        };
+        List<MonitorDescriptor> monsBack; int activeBack;
+        Assert(PacketCodec.TryDecodeMonitorList(PacketCodec.EncodeMonitorList(mons, 1), out monsBack, out activeBack) &&
+               activeBack == 1 && monsBack.Count == 2 && monsBack[1].Top == -200 && monsBack[1].Width == 2560 &&
+               monsBack[0].IsPrimary && monsBack[1].Name == "DISPLAY2" && monsBack[1].Index == 1,
+            "MonitorList codec round-trips layout, primary flag and names");
+
+        ushort vX, vY;
+        NativeInputAndScreen.MapMonitorToVirtualDesktop(0, 0, mons[1], mons, out vX, out vY);
+        Assert(Math.Abs(vX - 1920 * 65535.0 / 4479) < 2 && vY == 0,
+            "Monitor-relative mouse position maps onto the virtual desktop");
+
+        // 16. Dirty tile tracking
+        int fw = 200, fh = 130, fstride = fw * 4;
+        byte[] surface = new byte[fstride * fh];
+        var surfHandle = System.Runtime.InteropServices.GCHandle.Alloc(surface, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
+        {
+            IntPtr sp = surfHandle.AddrOfPinnedObject();
+            using (var tracker = new DirtyTileTracker(fw, fh, 64))
+            {
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                Assert(tracker.TakeDirtyRects().Count == 0, "Identical frame produces no dirty tiles");
+
+                surface[(70 * fstride) + 130 * 4] = 0xAB; // pixel (130,70) -> tile (2,1)
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                List<PixelRect> d1 = tracker.TakeDirtyRects();
+                Assert(d1.Count == 1 && d1[0].X == 128 && d1[0].Y == 64 && d1[0].Width == 64 && d1[0].Height == 64,
+                    "Single changed pixel marks exactly one tile");
+                Assert(tracker.Pixels[(70 * fstride) + 130 * 4] == 0xAB, "Changed pixels are copied into the frame buffer");
+
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                Assert(tracker.TakeDirtyRects().Count == 0, "Repainting identical pixels costs nothing");
+
+                surface[(10 * fstride) + 199 * 4 + 1] = 1;  // tile (3,0) edge tile, 8px wide
+                surface[(129 * fstride) + 199 * 4 + 2] = 1; // tile (3,2) edge tile, 2px tall
+                surface[(100 * fstride) + 199 * 4] = 1;     // tile (3,1)
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, fw, fh);
+                List<PixelRect> d2 = tracker.TakeDirtyRects();
+                Assert(d2.Count == 1 && d2[0].X == 192 && d2[0].Y == 0 && d2[0].Width == 8 && d2[0].Height == 130,
+                    "Vertically adjacent dirty tiles merge and clip to frame edges");
+
+                surface[5 * fstride + 5 * 4] = 7; surface[5 * fstride + 70 * 4] = 7;
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, 100, 100);
+                List<PixelRect> d3 = tracker.TakeDirtyRects();
+                Assert(d3.Count == 1 && d3[0].X == 0 && d3[0].Width == 128 && d3[0].Height == 64,
+                    "Horizontally adjacent dirty tiles merge into one run");
+
+                surface[120 * fstride + 120 * 4] = 9;
+                tracker.UpdateFromSurface(sp, fstride, 0, 0, 100, 100); // change lies outside the reported rect
+                Assert(tracker.TakeDirtyRects().Count == 0, "Only OS-reported regions are scanned");
+
+                tracker.MarkAllDirty();
+                List<PixelRect> all = tracker.TakeDirtyRects();
+                long allArea = 0; foreach (PixelRect r in all) allArea += r.Area;
+                Assert(allArea == (long)fw * fh && tracker.DirtyTileCount == 0, "MarkAllDirty covers the whole frame once");
+
+                // Encoder: keyframe covers canvas, regions decode to declared sizes
+                var enc = new RegionFrameEncoder();
+                List<ScreenUpdate> kf = enc.Encode(tracker, null, true, StreamQuality.HD, 0, new CursorState { X = 100, Y = 65, Visible = true });
+                long kfArea = 0; bool sizesOk = true;
+                foreach (ScreenRegion r in kf[0].Regions)
+                {
+                    kfArea += (long)r.Width * r.Height;
+                    using (var ms = new MemoryStream(r.Jpeg))
+                    using (var img = System.Drawing.Image.FromStream(ms))
+                        sizesOk &= img.Width == r.Width && img.Height == r.Height;
+                }
+                Assert(kf.Count == 1 && kf[0].IsKeyframe && kfArea == (long)fw * fh && sizesOk && kf[0].CursorVisible,
+                    "Keyframe encodes the whole canvas as valid JPEG bands");
+
+                List<ScreenUpdate> idle = enc.Encode(tracker, new List<PixelRect>(), false, StreamQuality.HD, 0, new CursorState());
+                Assert(idle.Count == 1 && idle[0].Regions.Count == 0 && !idle[0].IsKeyframe, "No changes encode to an empty update");
+
+                List<ScreenUpdate> part = enc.Encode(tracker, new List<PixelRect> { new PixelRect(128, 64, 64, 64) }, false, StreamQuality.HD, 0, new CursorState());
+                Assert(part.Count == 1 && part[0].Regions.Count == 1 && part[0].Regions[0].X == 128 && part[0].Regions[0].Width == 64,
+                    "Partial update sends only the changed rectangle");
+            }
+        }
+        finally
+        {
+            surfHandle.Free();
+        }
+
+        int cw2, ch2;
+        RegionFrameEncoder.GetCanvasSize(StreamQuality.Smooth, 2560, 1440, out cw2, out ch2);
+        Assert(cw2 == 1280 && ch2 == 720, "Smooth quality scales 2560x1440 to 1280x720 canvas");
+        List<PixelRect> mapped = RegionFrameEncoder.MapToCanvas(new List<PixelRect> { new PixelRect(2496, 1408, 64, 32) }, 2560, 1440, 1280, 720);
+        Assert(mapped.Count == 1 && mapped[0].Right == 1280 && mapped[0].Bottom == 720 && mapped[0].X == 1247,
+            "Scaled regions get a 1px blend margin and clamp to the canvas");
+
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }

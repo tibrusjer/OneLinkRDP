@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -35,6 +36,7 @@ namespace SecureRdpManager
         private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
         private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
 
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
@@ -210,9 +212,38 @@ namespace SecureRdpManager
             return null;
         }
 
+        /// <summary>
+        /// Converts a 0..65535 position inside one monitor into 0..65535 across the whole virtual desktop
+        /// (the bounding box of all monitors), as expected by SendInput with MOUSEEVENTF_VIRTUALDESK.
+        /// </summary>
+        public static void MapMonitorToVirtualDesktop(ushort normX, ushort normY, MonitorDescriptor monitor, IList<MonitorDescriptor> all,
+            out ushort virtX, out ushort virtY)
+        {
+            int left = int.MaxValue, top = int.MaxValue, right = int.MinValue, bottom = int.MinValue;
+            for (int i = 0; i < all.Count; i++)
+            {
+                left = Math.Min(left, all[i].Left);
+                top = Math.Min(top, all[i].Top);
+                right = Math.Max(right, all[i].Left + all[i].Width);
+                bottom = Math.Max(bottom, all[i].Top + all[i].Height);
+            }
+            double px = monitor.Left + normX / 65535.0 * (monitor.Width - 1);
+            double py = monitor.Top + normY / 65535.0 * (monitor.Height - 1);
+            double vx = (px - left) * 65535.0 / Math.Max(1, right - left - 1);
+            double vy = (py - top) * 65535.0 / Math.Max(1, bottom - top - 1);
+            virtX = (ushort)Math.Max(0, Math.Min(65535, Math.Round(vx)));
+            virtY = (ushort)Math.Max(0, Math.Min(65535, Math.Round(vy)));
+        }
+
         public static void InjectMouse(RemoteMouseAction action, ushort normX, ushort normY, int wheelDelta)
         {
+            InjectMouse(action, normX, normY, wheelDelta, false);
+        }
+
+        public static void InjectMouse(RemoteMouseAction action, ushort normX, ushort normY, int wheelDelta, bool virtualDesk)
+        {
             uint flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
+            if (virtualDesk) flags |= MOUSEEVENTF_VIRTUALDESK;
             uint mouseData = 0;
 
             switch (action)
@@ -308,6 +339,17 @@ namespace SecureRdpManager
         private volatile bool _viewerAuthenticated;
         private volatile StreamQuality _quality = StreamQuality.Balanced;
         private CancellationTokenSource _streamCts;
+        private Thread _regionThread;
+
+        // Region-update mode (Desktop Duplication + changed rectangles). Off until the viewer announces support,
+        // so older viewers keep receiving full JPEG ScreenFrames.
+        private volatile bool _regionMode;
+        private volatile int _selectedMonitor;
+        private volatile bool _keyframeRequested;
+        private volatile List<MonitorDescriptor> _monitors;
+
+        /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
+        private const int MinUpdateIntervalMs = 33;
 
         public event Action<string> StatusChanged;
         public event Action<string> ViewerConnected;
@@ -400,6 +442,8 @@ namespace SecureRdpManager
                             {
                                 StopStreaming();
                                 _viewerAuthenticated = false;
+                                _regionMode = false;
+                                _selectedMonitor = 0;
                                 RaiseStatus("Viewer connecting — verifying PIN...");
                             }
                             else if (txt.Contains("peer_left"))
@@ -484,7 +528,7 @@ namespace SecureRdpManager
                     ushort nx, ny;
                     int wheel;
                     if (PacketCodec.TryDecodeMouseEvent(payload, out act, out nx, out ny, out wheel))
-                        NativeInputAndScreen.InjectMouse(act, nx, ny, wheel);
+                        InjectMouseForActiveMonitor(act, nx, ny, wheel);
                     break;
 
                 case RemotePacketType.KeyEvent:
@@ -498,13 +542,34 @@ namespace SecureRdpManager
                     if (payload.Length >= 1)
                     {
                         byte cmd = payload[0];
-                        if (cmd == (byte)StreamQuality.Smooth) _quality = StreamQuality.Smooth;
-                        else if (cmd == (byte)StreamQuality.Balanced) _quality = StreamQuality.Balanced;
-                        else if (cmd == (byte)StreamQuality.HD) _quality = StreamQuality.HD;
-                        else if (cmd == 5)
+                        if (cmd == RemoteControlCommand.QualitySmooth) _quality = StreamQuality.Smooth;
+                        else if (cmd == RemoteControlCommand.QualityBalanced) _quality = StreamQuality.Balanced;
+                        else if (cmd == RemoteControlCommand.QualityHD) _quality = StreamQuality.HD;
+                        else if (cmd == RemoteControlCommand.RequestKeyframe) _keyframeRequested = true;
+                        else if (cmd == RemoteControlCommand.WinKey)
                         {
                             NativeInputAndScreen.InjectKey(false, 0x5B); // LWin down
                             NativeInputAndScreen.InjectKey(true, 0x5B);  // LWin up
+                        }
+                        else if (cmd == RemoteControlCommand.EnableRegionUpdates && !_regionMode)
+                        {
+                            _regionMode = true;
+                            _monitors = ScreenCapturerFactory.ListMonitors();
+                            int primary = 0;
+                            for (int i = 0; i < _monitors.Count; i++) if (_monitors[i].IsPrimary) { primary = i; break; }
+                            _selectedMonitor = primary;
+                            await SendEncryptedAsync(RemotePacketType.MonitorList, PacketCodec.EncodeMonitorList(_monitors, primary), token).ConfigureAwait(false);
+                            StartStreaming(token);
+                        }
+                        else if (cmd == RemoteControlCommand.SelectMonitor && payload.Length >= 2 && _regionMode)
+                        {
+                            List<MonitorDescriptor> mons = _monitors;
+                            int idx = payload[1];
+                            if (mons != null && idx < mons.Count && idx != _selectedMonitor)
+                            {
+                                _selectedMonitor = idx;
+                                await SendEncryptedAsync(RemotePacketType.MonitorList, PacketCodec.EncodeMonitorList(mons, idx), token).ConfigureAwait(false);
+                            }
                         }
                     }
                     break;
@@ -518,11 +583,37 @@ namespace SecureRdpManager
             }
         }
 
+        private void InjectMouseForActiveMonitor(RemoteMouseAction act, ushort nx, ushort ny, int wheel)
+        {
+            List<MonitorDescriptor> mons = _monitors;
+            int sel = _selectedMonitor;
+            if (_regionMode && mons != null && mons.Count > 1 && sel >= 0 && sel < mons.Count)
+            {
+                ushort vx, vy;
+                NativeInputAndScreen.MapMonitorToVirtualDesktop(nx, ny, mons[sel], mons, out vx, out vy);
+                NativeInputAndScreen.InjectMouse(act, vx, vy, wheel, true);
+            }
+            else
+            {
+                NativeInputAndScreen.InjectMouse(act, nx, ny, wheel);
+            }
+        }
+
         private void StartStreaming(CancellationToken parentToken)
         {
             StopStreaming();
             _streamCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
             var stToken = _streamCts.Token;
+
+            if (_regionMode)
+            {
+                // Desktop Duplication blocks in AcquireNextFrame, so it gets its own thread instead of the pool
+                _regionThread = new Thread(() => RegionStreamLoop(stToken, parentToken));
+                _regionThread.IsBackground = true;
+                _regionThread.Name = "OneLink screen capture";
+                _regionThread.Start();
+                return;
+            }
 
             var unused = Task.Run(async () =>
             {
@@ -566,6 +657,106 @@ namespace SecureRdpManager
             }, stToken);
         }
 
+        /// <summary>
+        /// Change-driven streaming: capture (Desktop Duplication, falling back to GDI), keep only tiles whose
+        /// pixels changed, and send those as JPEG regions. Idle screens send nothing; pointer-only moves send
+        /// a 25-byte header.
+        /// </summary>
+        private void RegionStreamLoop(CancellationToken streamToken, CancellationToken sessionToken)
+        {
+            IScreenCapturer capturer = null;
+            DirtyTileTracker tracker = null;
+            var encoder = new RegionFrameEncoder();
+            int activeMonitor = -1;
+            StreamQuality activeQuality = _quality;
+            CursorState cursor = new CursorState();
+            CursorState sentCursor = new CursorState { X = -1, Y = -1 };
+            bool keyframe = true;
+            bool haveImage = false;
+            int failures = 0;
+            var sinceSend = System.Diagnostics.Stopwatch.StartNew();
+
+            try
+            {
+                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    int wantMonitor = _selectedMonitor;
+                    if (capturer == null || wantMonitor != activeMonitor)
+                    {
+                        if (capturer != null) { capturer.Dispose(); capturer = null; }
+                        if (tracker != null) { tracker.Dispose(); tracker = null; }
+
+                        string err;
+                        capturer = ScreenCapturerFactory.Create(wantMonitor, out err);
+                        if (capturer == null)
+                        {
+                            // Secure desktop (UAC / lock screen) or a mode change in progress: retry shortly
+                            if (streamToken.WaitHandle.WaitOne(500)) break;
+                            continue;
+                        }
+                        tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
+                        activeMonitor = wantMonitor;
+                        keyframe = true;
+                        haveImage = false;
+                    }
+
+                    if (_keyframeRequested) { _keyframeRequested = false; keyframe = true; }
+                    if (_quality != activeQuality) { activeQuality = _quality; keyframe = true; }
+
+                    // Pace before capturing so the frame we send is as fresh as possible
+                    long waitMs = MinUpdateIntervalMs - sinceSend.ElapsedMilliseconds;
+                    if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
+
+                    CaptureStatus st = capturer.Capture(tracker, 100, ref cursor);
+                    if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
+                    {
+                        capturer.Dispose();
+                        capturer = null;
+                        failures = 0;
+                        continue;
+                    }
+                    if (st == CaptureStatus.Failed)
+                    {
+                        if (streamToken.WaitHandle.WaitOne(100)) break;
+                        continue;
+                    }
+                    failures = 0;
+                    if (st == CaptureStatus.Frame) haveImage = true;
+                    if (!haveImage) continue;
+
+                    List<PixelRect> dirty = tracker.TakeDirtyRects();
+                    bool cursorMoved = !cursor.SameAs(sentCursor);
+                    if (!keyframe && dirty.Count == 0 && !cursorMoved)
+                    {
+                        if (!capturer.BlocksUntilChange && streamToken.WaitHandle.WaitOne(40)) break;
+                        continue;
+                    }
+
+                    List<ScreenUpdate> updates = encoder.Encode(tracker, dirty, keyframe, activeQuality, (byte)activeMonitor, cursor);
+                    for (int i = 0; i < updates.Count && !streamToken.IsCancellationRequested; i++)
+                    {
+                        byte[] payload = PacketCodec.EncodeScreenUpdate(updates[i]);
+                        // Send on the session token: cancelling a ClientWebSocket send aborts the whole socket
+                        SendEncryptedAsync(RemotePacketType.ScreenUpdate, payload, sessionToken).GetAwaiter().GetResult();
+                    }
+                    keyframe = false;
+                    sentCursor = cursor;
+                    sinceSend.Restart();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                RaiseStatus("Screen capture stopped: " + ex.Message);
+            }
+            finally
+            {
+                if (capturer != null) capturer.Dispose();
+                if (tracker != null) tracker.Dispose();
+            }
+        }
+
         private static int QuickSampleHash(byte[] data)
         {
             if (data == null || data.Length == 0) return 0;
@@ -581,6 +772,18 @@ namespace SecureRdpManager
             if (_streamCts != null)
             {
                 try { _streamCts.Cancel(); } catch { }
+            }
+
+            // Let the capture thread release its duplication before a new one is created for the same output
+            Thread t = _regionThread;
+            _regionThread = null;
+            if (t != null && t != Thread.CurrentThread)
+            {
+                try { t.Join(1500); } catch { }
+            }
+
+            if (_streamCts != null)
+            {
                 _streamCts.Dispose();
                 _streamCts = null;
             }
