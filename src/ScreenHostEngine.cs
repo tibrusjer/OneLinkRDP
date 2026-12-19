@@ -1372,7 +1372,7 @@ namespace SecureRdpManager
                 try
                 {
                     if (_ws != null && _ws.State == WebSocketState.Open)
-                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                        await WsSendAsync(reply, WebSocketMessageType.Binary).ConfigureAwait(false);
                     _session = cipher;
                 }
                 finally
@@ -1460,6 +1460,13 @@ namespace SecureRdpManager
             TcpClient client;
             int gen;
             lock (_directLock) { client = _directClient; gen = _directGen; }
+            // The viewer sends its switch marker as soon as its side of the direct handshake is done, which can be
+            // before our accept loop has checked the token and stored the client. Give it a moment.
+            for (int i = 0; i < 50 && client == null && !_directSend && !token.IsCancellationRequested; i++)
+            {
+                await Task.Delay(100).ConfigureAwait(false);
+                lock (_directLock) { client = _directClient; gen = _directGen; }
+            }
             if (client == null || _directSend) return;
             NetworkStream stream = client.GetStream();
             _directStream = stream;
@@ -1472,7 +1479,7 @@ namespace SecureRdpManager
                 if (session != null && _ws != null && _ws.State == WebSocketState.Open)
                 {
                     byte[] marker = session.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0]);
-                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                    await WsSendAsync(marker, WebSocketMessageType.Binary).ConfigureAwait(false);
                     _directSend = true;
                 }
             }
@@ -2240,6 +2247,16 @@ namespace SecureRdpManager
             }
         }
 
+        /// <summary>
+        /// Sends on the relay connection. Never cancelled by a session's token (see below); only a send stuck for 30 s
+        /// gives up, which aborts the connection because it is dead anyway.
+        /// </summary>
+        private async Task WsSendAsync(byte[] data, WebSocketMessageType type)
+        {
+            using (var stuck = new CancellationTokenSource(30000))
+                await _ws.SendAsync(new ArraySegment<byte>(data), type, true, stuck.Token).ConfigureAwait(false);
+        }
+
         // The token only cancels waiting for our turn to send. It is never passed to ClientWebSocket.SendAsync:
         // cancelling a send in progress aborts the whole relay connection (the relay sees a TCP reset and drops
         // this host from its room, so the next viewer gets "host not online"). That happened whenever a session
@@ -2259,7 +2276,7 @@ namespace SecureRdpManager
                 if (_directSend && direct != null)
                     await DirectLink.WriteFrameAsync(direct, encrypted, token).ConfigureAwait(false);
                 else if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                    await WsSendAsync(encrypted, WebSocketMessageType.Binary).ConfigureAwait(false);
             }
             finally
             {
@@ -2274,7 +2291,7 @@ namespace SecureRdpManager
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
+                    await WsSendAsync(data, WebSocketMessageType.Binary).ConfigureAwait(false);
             }
             finally
             {
@@ -2290,7 +2307,7 @@ namespace SecureRdpManager
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).ConfigureAwait(false);
+                    await WsSendAsync(bytes, WebSocketMessageType.Text).ConfigureAwait(false);
             }
             finally
             {
