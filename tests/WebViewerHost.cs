@@ -15,6 +15,9 @@ public static class WebViewerHost
         var scalar = RemoteHandshake.DeriveUnattendedScalar(args[2], args[4]);
         var host = new ScreenHostEngine(args[0], args[2], null, args[1] == "-" ? "" : args[1], null,
             Path.Combine(Path.GetTempPath(), "OneLink WebViewer Test"), null, scalar);
+        // Pretend restarts work (prints RESTART), so the browser viewer's reconnect can be tested
+        host.RestartHandler = () => { Console.WriteLine("RESTART"); Console.Out.Flush(); return true; };
+        host.SafeModeRestartHandler = () => { Console.WriteLine("RESTART:safe"); Console.Out.Flush(); return null; };
         host.StartAsync().GetAwaiter().GetResult();
         host.SetSessionPin(args[3], name => Task.FromResult(true));
         // Report what the browser viewer sent, for the test to check

@@ -31,6 +31,9 @@
   #overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:20px; background:rgba(5,8,15,.92); }
   #overlay b { font-size:18px; margin-bottom:6px; }
   #notice { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); background:#172540; border:1px solid var(--border); border-radius:8px; padding:7px 12px; font-size:13px; display:none; max-width:90%; }
+  #info { position:absolute; right:10px; top:10px; max-width:min(520px,94%); max-height:80%; overflow:auto; background:#111827; border:1px solid var(--border); border-radius:10px; padding:10px 12px; display:none; }
+  #info pre { margin:8px 0 0; white-space:pre-wrap; font-size:12px; }
+  #info button { float:right; }
   #kbd { position:absolute; left:-1000px; top:0; width:10px; height:10px; opacity:0; }
   select { font:inherit; color:var(--text); background:#233044; border:1px solid #364761; border-radius:8px; padding:6px; }
 </style>
@@ -66,6 +69,13 @@
     <button id="btnWin" title="Press the Windows key">Win</button>
     <button id="btnCad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
     <button id="btnView" title="Only watch: send no mouse or keyboard">View only</button>
+    <select id="more" title="More actions">
+      <option value="" selected>More...</option>
+      <option value="info">System info</option>
+      <option value="privacy" data-pw="1">Privacy mode on</option>
+      <option value="restart" data-pw="1">Restart the PC and reconnect</option>
+      <option value="safe" data-pw="1">Restart in Safe Mode and reconnect</option>
+    </select>
     <button id="btnFull" title="Full screen">Full screen</button>
     <button id="btnClose" class="danger">Disconnect</button>
   </div>
@@ -74,6 +84,7 @@
     <svg id="cursor" viewBox="0 0 14 20"><path d="M1,1 L1,18 L5.5,14 L12,14 Z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
     <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
     <div id="notice"></div>
+    <div id="info"><button id="infoClose">Close</button><pre id="infoText"></pre></div>
     <div id="overlay"><b id="ovTitle">Connecting...</b><span id="ovSub"></span></div>
   </div>
 </div>
@@ -90,6 +101,8 @@ $('pid').value = new URLSearchParams(location.hash.slice(1)).get('id') || localS
 let ws = null, cipher = null, hs = null, authed = false, viewOnly = false, closedByUser = false;
 let canvas = $('screen'), ctx = canvas.getContext('2d'), awaitingKey = false, chain = Promise.resolve();
 let lastMove = 0;
+let lastLogin = null, pendingRestart = null;
+let passwordSession = false, privacyOn = false, reconnect = null; // reconnect = { id, cred, relay, until } after a restart
 
 function overlay(title, sub) { $('overlay').style.display = title ? 'flex' : 'none'; $('ovTitle').textContent = title || ''; $('ovSub').textContent = sub || ''; }
 let noticeTimer;
@@ -97,6 +110,17 @@ function notice(text) { const n = $('notice'); n.textContent = text; n.style.dis
 let failed = false;
 function fail(msg) {
   if (closedByUser || failed) return;
+  if (reconnect && Date.now() < reconnect.until && reconnect.attempts < 40) {
+    // The partner PC is restarting: keep logging in again with the same password for a few minutes
+    failed = true;
+    try { ws && ws.close(); } catch (_) {}
+    ws = null; cipher = null; authed = false;
+    overlay('Waiting for the partner PC to restart...', 'OneLink logs in again by itself when it is back.');
+    reconnect.attempts++;
+    setTimeout(() => { if (reconnect) { $('pid').value = reconnect.id; $('relay').value = reconnect.relayInput; $('form').onsubmit({ preventDefault() {} }); } }, 10000);
+    return;
+  }
+  reconnect = null; lastLogin = null;
   failed = true;
   try { ws && ws.close(); } catch (_) {}
   ws = null; cipher = null; authed = false;
@@ -107,7 +131,7 @@ function fail(msg) {
 $('form').onsubmit = async (e) => {
   e.preventDefault();
   $('error').textContent = '';
-  const id = C.digits($('pid').value), cred = $('cred').value;
+  const id = C.digits($('pid').value), cred = reconnect ? reconnect.cred : $('cred').value;
   if (id.length !== 9) { $('error').textContent = 'The Partner ID has 9 digits.'; return; }
   if (!cred) { $('error').textContent = 'Type the session PIN or the unattended password.'; return; }
   let relay = $('relay').value.trim();
@@ -116,6 +140,8 @@ $('form').onsubmit = async (e) => {
   localStorage.setItem('onelink.relay', $('relay').value.trim());
   localStorage.setItem('onelink.lastId', id);
   $('go').disabled = true;
+  passwordSession = !C.isPin(cred);
+  lastLogin = { id, cred: passwordSession ? cred : null, relay };
   closedByUser = false; failed = false; authed = false; cipher = null;
   $('login').style.display = 'none'; $('session').style.display = 'flex';
   overlay('Connecting...', 'Checking the PIN securely. This takes a moment.');
@@ -163,6 +189,7 @@ async function onFrame(data) {
       const msg = C.text(p.subarray(1));
       if (p[0] !== 1) throw new Error(msg || 'The partner PC declined.');
       authed = true;
+      reconnect = null; pendingRestart = null; privacyOn = false; updateMore();
       document.title = (msg || 'OneLink') + ' · OneLink Web Viewer';
       $('status').textContent = (msg ? msg + ' · ' : '') + $('status').textContent;
       overlay('Waiting for the screen...', '');
@@ -181,7 +208,13 @@ async function onFrame(data) {
     case C.T.MonitorList: showMonitors(C.decodeMonitorList(p)); break;
     case C.T.ClipboardText: if (authed) onHostClipboard(C.text(p)); break;
     case C.T.FileOffer: case C.T.FileChunk: case C.T.FileComplete: case C.T.FileCancel: if (authed) await onFilePacket(pkt.type, C.decodeFile(pkt.type, p)); break;
-    case C.T.HostNotice: if (authed) notice('Partner PC: ' + C.text(p)); break;
+    case C.T.HostNotice: if (authed) {
+      const t = C.text(p);
+      if (pendingRestart && t.startsWith('Restarting')) reconnect = pendingRestart;
+      pendingRestart = null;
+      notice('Partner PC: ' + t);
+    } break;
+    case C.T.SystemInfo: if (authed) { $('infoText').textContent = C.text(p); $('info').style.display = 'block'; } break;
     case C.T.ChatMessage: if (authed && p.length) { notice('Message from the partner PC: ' + C.text(p)); if (navigator.vibrate) navigator.vibrate(80); } break;
     case C.T.Disconnect: throw new Error('The partner PC ended the session.');
   }
@@ -409,7 +442,32 @@ $('btnCad').onclick = () => sendCmd(C.CMD.SecureAttention);
 $('btnView').onclick = () => { viewOnly = !viewOnly; $('btnView').classList.toggle('on', viewOnly); notice(viewOnly ? 'View only: your mouse and keyboard are not sent.' : 'You control the partner PC again.'); };
 $('btnFull').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else $('session').requestFullscreen().catch(() => {}); };
 document.addEventListener('fullscreenchange', () => setTimeout(layout, 100));
-$('btnClose').onclick = async () => { closedByUser = true; try { await send(C.T.Disconnect, new Uint8Array(0)); } catch (_) {} try { ws.close(); } catch (_) {} authed = false; cipher = null; $('session').style.display = 'none'; $('login').style.display = 'block'; $('go').disabled = false; };
+function updateMore() {
+  for (const o of $('more').options) if (o.dataset.pw) o.disabled = !passwordSession;
+  $('more').querySelector('[value=privacy]').textContent = privacyOn ? 'Privacy mode off' : 'Privacy mode on';
+  $('more').title = passwordSession ? 'More actions' : 'More actions (restart and privacy mode need the unattended password)';
+}
+$('infoClose').onclick = () => { $('info').style.display = 'none'; };
+$('more').onchange = async () => {
+  const v = $('more').value;
+  $('more').value = '';
+  if (!authed) return;
+  if (v === 'info') await sendCmd(C.CMD.RequestSystemInfo);
+  else if (v === 'privacy') {
+    privacyOn = !privacyOn; updateMore();
+    await sendCmd(privacyOn ? C.CMD.PrivacyOn : C.CMD.PrivacyOff);
+  } else if (v === 'restart' || v === 'safe') {
+    const safe = v === 'safe';
+    const ok = confirm(safe
+      ? 'Restart the partner PC in Safe Mode with networking?\n\nUnsaved work there will be lost. OneLink logs in again by itself when it is back. The restart after that goes back to normal Windows.'
+      : 'Restart the partner PC now?\n\nUnsaved work there will be lost. OneLink logs in again by itself when it is back.');
+    if (!ok || !lastLogin || !lastLogin.cred) return;
+    // Only start reconnecting once the partner PC confirms it is restarting (HostNotice "Restarting ...")
+    pendingRestart = { id: lastLogin.id, cred: lastLogin.cred, relayInput: $('relay').value, until: Date.now() + 6 * 60000, attempts: 0 };
+    await sendCmd(safe ? C.CMD.RestartHostSafeMode : C.CMD.RestartHost);
+  }
+};
+$('btnClose').onclick = async () => { closedByUser = true; reconnect = null; pendingRestart = null; lastLogin = null; try { await send(C.T.Disconnect, new Uint8Array(0)); } catch (_) {} try { ws.close(); } catch (_) {} authed = false; cipher = null; $('session').style.display = 'none'; $('login').style.display = 'block'; $('go').disabled = false; };
 </script>
 </body>
 </html>

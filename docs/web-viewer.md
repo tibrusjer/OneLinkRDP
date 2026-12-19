@@ -22,7 +22,12 @@ from any modern browser, phones included, with nothing installed. The relay serv
 
 - Chat: **Chat** sends a message; messages from the PC show as a notice.
 
-Not in the browser yet: recording, drawing, command prompt, restart, privacy mode.
+- **More...**: *System info* shows the PC's name, Windows version, hardware and disks. In sessions opened
+  with the unattended password it also has *Privacy mode*, *Restart the PC and reconnect* and *Restart in
+  Safe Mode and reconnect*; after the PC confirms the restart, the page keeps logging in again with the same
+  password every 10 seconds for up to 6 minutes. The password stays only in the page's memory for that.
+
+Not in the browser yet: recording, drawing, command prompt.
 
 ## Security
 
