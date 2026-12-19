@@ -17,7 +17,7 @@ A lightweight Windows app for remote control over the internet. Share a **Partne
 | **Browser viewer** | Control a PC from any phone, tablet or computer at `https://relay.limadd.com/web/`, nothing to install. |
 | **Recent & favorites** | Every PC you connected to, with one-click reconnect, names, stars and Wake-on-LAN. |
 | **Chat & drawing** | Message the other person and draw on their screen to point things out. |
-| **Privacy & control** | Consent prompt, pause control, view only, per-session clipboard/file permissions, privacy mode (blacks out the remote screen). |
+| **Privacy & control** | Optional consent prompt, pause control, view only, per-session clipboard/file permissions, privacy mode (blacks out the remote screen). |
 | **Admin tools** | Restart and reconnect, remote command prompt, system info, connection history, session recording with a built-in player. |
 | **Self-hosting** | Run your own relay with one click inside the app, a Linux one-liner, Docker or a standalone exe. |
 | **Windows RDP profiles** | Saved Microsoft Remote Desktop connections for PCs on your network or VPN. |
@@ -40,7 +40,7 @@ The first time OneLink opens it asks one question, **"Get help on this PC"** or 
 
 1. **On the PC that needs help:** open OneLink. The **Allow Remote Control** panel shows **Your ID** (9 digits) and a temporary **PIN** (6 digits). Click **Copy ID & Password** and send them to your helper.
 2. **On the helper's PC:** open OneLink, type the Partner ID and PIN under **Control Remote Computer** (or copy the shared text and click **Paste & Go**), then click **Connect**.
-3. The shared PC asks for permission, and the helper's live view opens in its own window. Stop at any time with **Stop Sharing** on the shared PC or **Disconnect** in the viewer.
+3. The ID and PIN are enough: the shared PC lets the helper in without anyone clicking Allow (turn on **Ask my permission before allowing remote control** to approve each session). The helper's live view opens in its own window. Stop at any time with **Stop Sharing** on the shared PC or **Disconnect** in the viewer.
 
 Both PCs connect outbound to a small relay server, so it works across different networks without opening ports.
 
@@ -99,7 +99,7 @@ Every PC you connect to appears under **Recent & favorites** with its name and w
 
 ### Stay in control of your PC while it's shared
 
-- **Ask my permission before allowing remote control** is on by default: each new session needs your OK.
+- Turn on **Ask my permission before allowing remote control** if you want to approve each new session. It's off by default, because the PIN already proves the helper is the person you gave it to.
 - **Pause control** on the session bar stops the partner's mouse and keyboard for a moment; they still see the screen.
 - **Allow ▾** turns clipboard and file transfer off or on for the session.
 - **Stop Session** on the bar (or **Stop Sharing** in OneLink) ends the session.
@@ -139,7 +139,7 @@ The **Windows RDP** tab keeps Microsoft Remote Desktop profiles (with `/admin`, 
 - **Replay-proof:** every packet carries an authenticated counter.
 - **Wrong-PIN lockouts:** after 5 wrong PINs the host locks new attempts for 30 seconds, doubling up to 30 minutes, and the relay adds its own per-ID and per-IP lockouts.
 - **The relay never sees your Partner ID:** the room name is a one-way hash of it.
-- **Consent prompt** on the shared PC by default.
+- **Optional consent prompt:** the shared PC can ask before each session (**Ask my permission before allowing remote control**). Click **↻ New PIN** to change the PIN so an old one stops working.
 - **TLS required:** the app only talks to remote relays over `wss://`. Self-hosted relays in the app pin their own certificate.
 - **Verified updates:** the updater checks GitHub Releases over HTTPS and verifies the download's PE header and SHA-256 before replacing `OneLinkRDP.exe`.
 

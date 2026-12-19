@@ -273,6 +273,9 @@ public static class TestRunner
             "Built-in DefaultRelayUrl points to wss://relay.limadd.com");
         Assert(new AppSettings().AutoStartInternetShare == true,
             "AutoStartInternetShare defaults to true for automatic internet links");
+        Assert(!new AppSettings().AsksConsent, "A viewer with the ID and PIN gets in without approval by default");
+        Assert(!new AppSettings { RequireConsentPrompt = true }.AsksConsent, "The old ticked-by-default consent setting no longer asks");
+        Assert(new AppSettings { RequireConsentPrompt = true, ConsentPromptSetByUser = true }.AsksConsent, "Consent prompt when the user turned it on");
 
         string httpDowngradeManifest = @"{ ""version"": ""2.0.0"", ""downloadUrl"": ""http://evil.example.com/app.exe"", ""releaseUrl"": ""https://example.com/v2"" }";
         var updHttp = UpdateChecker.ParseManifestJson(httpDowngradeManifest, "1.0.0");
@@ -1212,7 +1215,24 @@ public static class TestRunner
         public readonly List<string> Texts = new List<string>();
         public int StrayFramesSkipped;
 
+        /// <summary>
+        /// Connects like a viewer. After a session ends the host re-joins its relay room, and until it has the relay
+        /// answers 404 ("Unable to connect to the remote server"), so retry for a few seconds as the app does.
+        /// </summary>
         public static async Task<MockViewer> ConnectAsync(string relayUrl, string secret, string partnerId)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { return await ConnectOnceAsync(relayUrl, secret, partnerId).ConfigureAwait(false); }
+                catch (System.Net.WebSockets.WebSocketException)
+                {
+                    if (attempt >= 20) throw;
+                }
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task<MockViewer> ConnectOnceAsync(string relayUrl, string secret, string partnerId)
         {
             var v = new MockViewer();
             if (!string.IsNullOrEmpty(secret)) v._ws.Options.SetRequestHeader("X-Relay-Secret", secret);
@@ -1325,6 +1345,9 @@ public static class TestRunner
                 Assert(unpinned != null, "Self-signed relay certificate refused without a pin");
                 string wrongPin = RelayHelper.CheckRelayAsync("wss://127.0.0.1:" + relay.Port + "#sha256=" + new string('0', 64), secret).GetAwaiter().GetResult();
                 Assert(wrongPin != null, "Self-signed relay certificate refused with the wrong pin");
+                Assert(RelayHosting.ProbeRelayHealth("127.0.0.1", relay.Port, realPin, 5000), "Port probe reaches the hosted relay with its pin");
+                Assert(!RelayHosting.ProbeRelayHealth("127.0.0.1", relay.Port, new string('1', 64), 5000), "Port probe refuses a relay with another certificate");
+                Assert(!RelayHosting.ProbeRelayHealth("127.0.0.1", 1, realPin, 2000), "Port probe fails on a closed port");
                 url = RelayHosting.BuildRelayUrl("127.0.0.1", relay.Port, realPin);
             }
             else

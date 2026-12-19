@@ -30,6 +30,7 @@ namespace SecureRdpManager
         private readonly string _primaryRelayUrl;
         private readonly string _fallbackRelayUrl;
         private readonly string _relaySecret;
+        private readonly string _fallbackRelaySecret;
         private readonly string _partnerId;
         private readonly string _roomToken;
         private readonly string _viewerName;
@@ -157,11 +158,12 @@ namespace SecureRdpManager
         /// <summary>The host's MAC addresses (for Wake-on-LAN), raised on the UI thread.</summary>
         public event Action<List<string>> MacAddressesReceived;
 
-        public RemoteViewerWindow(string primaryRelayUrl, string fallbackRelayUrl, string relaySecret, string partnerId, string sessionPin, string viewerName)
+        public RemoteViewerWindow(string primaryRelayUrl, string fallbackRelayUrl, string relaySecret, string partnerId, string sessionPin, string viewerName, string fallbackRelaySecret = null)
         {
             _primaryRelayUrl = primaryRelayUrl;
             _fallbackRelayUrl = fallbackRelayUrl;
             _relaySecret = (relaySecret ?? "").Trim();
+            _fallbackRelaySecret = fallbackRelaySecret == null ? _relaySecret : fallbackRelaySecret.Trim();
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _viewerName = string.IsNullOrWhiteSpace(viewerName) ? Environment.MachineName : viewerName.Trim();
@@ -632,7 +634,7 @@ namespace SecureRdpManager
                 string relayHost = "";
                 try { relayHost = new Uri(connectedRelay).Host; } catch { relayHost = connectedRelay; }
 
-                UpdateOverlay("Waiting for Host Approval...", "Verifying Session PIN securely over " + relayHost + "...");
+                UpdateOverlay("Checking the PIN...", "Verifying the PIN securely over " + relayHost + ". If the partner PC asks for permission, someone there has to allow it.");
 
                 // Start the SPAKE2 PIN-authenticated key exchange; AuthHello follows once keys are confirmed.
                 await SendRawAsync(_handshake.CreateViewerShare(), token);
@@ -726,37 +728,88 @@ namespace SecureRdpManager
             if (err != null) throw new InvalidOperationException(err);
 
             Exception primaryEx = null;
-            try
+            // Right after a session (or a wrong PIN) the host takes a moment to re-join its relay room; until then
+            // the relay says the partner isn't there, so ask again briefly before giving up on this relay.
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                _ws = await ConnectSingleRelayAsync(primaryNorm, token).ConfigureAwait(false);
-                return primaryNorm;
-            }
-            catch (AuthLockedException)
-            {
-                throw; // the relay is enforcing a wrong-PIN lockout; don't retry elsewhere
-            }
-            catch (Exception ex)
-            {
-                primaryEx = ex;
+                if (attempt > 0) await Task.Delay(1000, token).ConfigureAwait(false);
+                try
+                {
+                    _ws = await ConnectSingleRelayAsync(primaryNorm, _relaySecret, token).ConfigureAwait(false);
+                    return primaryNorm;
+                }
+                catch (AuthLockedException)
+                {
+                    throw; // the relay is enforcing a wrong-PIN lockout; don't retry elsewhere
+                }
+                catch (PartnerNotOnRelayException ex)
+                {
+                    primaryEx = ex;
+                }
+                catch (Exception ex)
+                {
+                    primaryEx = ex;
+                    break;
+                }
             }
 
             string fbErr;
             string fbNorm = RelayHelper.NormalizeAndValidateRelayUrl(_fallbackRelayUrl, out fbErr);
             if (fbErr == null && !string.Equals(primaryNorm, fbNorm, StringComparison.OrdinalIgnoreCase))
             {
-                _ws = await ConnectSingleRelayAsync(fbNorm, token).ConfigureAwait(false);
-                return fbNorm;
+                try
+                {
+                    _ws = await ConnectSingleRelayAsync(fbNorm, _fallbackRelaySecret, token).ConfigureAwait(false);
+                    return fbNorm;
+                }
+                catch (AuthLockedException) { throw; }
+                catch (Exception fbEx)
+                {
+                    // Both failed: "not online" on either relay is the most useful thing to say.
+                    if (fbEx is PartnerNotOnRelayException && primaryEx is PartnerNotOnRelayException)
+                        throw new PartnerNotOnRelayException("Partner PC (" + _partnerId + ") is not online on " +
+                            RelayHostName(primaryNorm) + " or " + RelayHostName(fbNorm) + ". Check that it shows its ID and uses the same relay (Settings > Internet Relay Server).");
+                    throw primaryEx is PartnerNotOnRelayException ? fbEx : primaryEx;
+                }
             }
 
             throw primaryEx;
         }
 
-        private async Task<ClientWebSocket> ConnectSingleRelayAsync(string relayNormUrl, CancellationToken token)
+        private sealed class PartnerNotOnRelayException : IOException
+        {
+            public PartnerNotOnRelayException(string message) : base(message) { }
+        }
+
+        private static string RelayHostName(string relayNormUrl)
+        {
+            Uri u;
+            if (!Uri.TryCreate(RelayHelper.StripPin(relayNormUrl ?? ""), UriKind.Absolute, out u)) return "the relay";
+            if (u.IsLoopback) return "the relay hosted on this PC";
+            return u.IsDefaultPort ? u.Host : u.Host + ":" + u.Port;
+        }
+
+        /// <summary>The HTTP status the relay answered a refused WebSocket upgrade with, or 0 when there was none.</summary>
+        private static int RefusedUpgradeStatus(Exception ex)
+        {
+            for (Exception e = ex; e != null; e = e.InnerException)
+            {
+                var we = e as WebException;
+                if (we != null)
+                {
+                    var hr = we.Response as HttpWebResponse;
+                    if (hr != null) return (int)hr.StatusCode;
+                }
+            }
+            return 0;
+        }
+
+        private async Task<ClientWebSocket> ConnectSingleRelayAsync(string relayNormUrl, string relaySecret, CancellationToken token)
         {
             var ws = new ClientWebSocket();
             ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-            if (!string.IsNullOrEmpty(_relaySecret))
-                ws.Options.SetRequestHeader("X-Relay-Secret", _relaySecret);
+            if (!string.IsNullOrEmpty(relaySecret))
+                ws.Options.SetRequestHeader("X-Relay-Secret", relaySecret);
 
             Uri endpoint = RelayHelper.BuildWsEndpoint(relayNormUrl, "client", _roomToken);
             using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -764,7 +817,19 @@ namespace SecureRdpManager
                 timeoutCts.CancelAfter(45000);
                 try
                 {
-                    await ws.ConnectAsync(endpoint, timeoutCts.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await ws.ConnectAsync(endpoint, timeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (WebSocketException wex)
+                    {
+                        int status = RefusedUpgradeStatus(wex);
+                        if (status == 404)
+                            throw new PartnerNotOnRelayException("Partner PC (" + _partnerId + ") is not online on " + RelayHostName(relayNormUrl) + ".");
+                        if (status == 401)
+                            throw new IOException(RelayHostName(relayNormUrl) + " refused the relay secret. Check Settings > Internet Relay Server.");
+                        throw;
+                    }
                     byte[] buf = new byte[1024];
                     var res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), timeoutCts.Token).ConfigureAwait(false);
                     string msg = res.MessageType == WebSocketMessageType.Text ? Encoding.UTF8.GetString(buf, 0, res.Count) : "";
@@ -777,7 +842,7 @@ namespace SecureRdpManager
                             : "Too many wrong PIN attempts for this Partner ID. Please wait a while and try again.");
                     }
                     if (!msg.Contains("peer_joined"))
-                        throw new IOException("Partner PC (" + _partnerId + ") is not online or not sharing right now.");
+                        throw new PartnerNotOnRelayException("Partner PC (" + _partnerId + ") is not online or not sharing right now.");
                     return ws;
                 }
                 catch
