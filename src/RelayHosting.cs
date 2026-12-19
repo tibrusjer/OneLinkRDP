@@ -142,7 +142,8 @@ namespace SecureRdpManager
 
         /// <summary>
         /// Asks the router over UPnP to forward a TCP port to the relay on this PC. Tries the relay's own port first and,
-        /// when the router refuses it (it may use that port itself, e.g. for remote admin), 8443, 4443 and 10443.
+        /// when the router refuses it (it may use that port itself, e.g. for remote admin), 10443, 4443 and 20443.
+        /// 8443 is left out: ASUS routers serve their own HTTPS settings page there, so a forward on it is accepted but never works.
         /// Never touches another device's forwarding. Can take several seconds; call it off the UI thread.
         /// </summary>
         public static PortForwardResult TryForwardPort(int port)
@@ -165,7 +166,7 @@ namespace SecureRdpManager
             if (mappings == null) { r.Problem = "The router doesn't offer automatic port forwarding (UPnP is off or unsupported)."; return r; }
 
             var candidates = new System.Collections.Generic.List<int> { port };
-            foreach (int alt in new[] { 8443, 4443, 10443 }) if (!candidates.Contains(alt)) candidates.Add(alt);
+            foreach (int alt in new[] { 10443, 4443, 20443 }) if (!candidates.Contains(alt)) candidates.Add(alt);
             string lastError = null;
             foreach (int external in candidates)
             {
