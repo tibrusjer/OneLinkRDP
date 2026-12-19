@@ -1372,7 +1372,7 @@ namespace SecureRdpManager
                 try
                 {
                     if (_ws != null && _ws.State == WebSocketState.Open)
-                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
                     _session = cipher;
                 }
                 finally
@@ -1472,7 +1472,7 @@ namespace SecureRdpManager
                 if (session != null && _ws != null && _ws.State == WebSocketState.Open)
                 {
                     byte[] marker = session.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0]);
-                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
                     _directSend = true;
                 }
             }
@@ -2240,12 +2240,17 @@ namespace SecureRdpManager
             }
         }
 
+        // The token only cancels waiting for our turn to send. It is never passed to ClientWebSocket.SendAsync:
+        // cancelling a send in progress aborts the whole relay connection (the relay sees a TCP reset and drops
+        // this host from its room, so the next viewer gets "host not online"). That happened whenever a session
+        // ended while a screen update was being sent.
         private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
         {
             if (_ws == null || _ws.State != WebSocketState.Open) return;
             await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
+                if (token.IsCancellationRequested) return; // e.g. a screen update for a session that just ended
                 // Encrypt under the send lock so sequence numbers reach the wire in order.
                 E2ESessionCipher session = _session;
                 if (session == null) return;
@@ -2254,7 +2259,7 @@ namespace SecureRdpManager
                 if (_directSend && direct != null)
                     await DirectLink.WriteFrameAsync(direct, encrypted, token).ConfigureAwait(false);
                 else if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -2269,7 +2274,7 @@ namespace SecureRdpManager
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -2285,7 +2290,7 @@ namespace SecureRdpManager
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
