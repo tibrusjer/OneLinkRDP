@@ -114,6 +114,7 @@ namespace SecureRdpManager
         private EmbeddedRelayServer _hostedRelay;
         private string _hostedRelayPin;
         private string _hostedRelayPublicUrl;
+        private int _hostedRelayExternalPort;
         private TextBox _hostRelayPortBox, _hostRelayAddressBox;
         private Button _hostRelayBtn, _hostRelayCopyBtn;
         private TextBlock _hostRelayStatusText;
@@ -977,7 +978,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             _screenHost = active;
             string hostDomain = "";
-            try { hostDomain = new Uri(active.ActiveRelayUrl).Host; } catch { hostDomain = active.ActiveRelayUrl; }
+            hostDomain = RelayDisplayName(active.ActiveRelayUrl);
 
             UpdateHostPills(true, "Ready (" + hostDomain + ")");
             _hostToggleBtn.Content = "Stop Sharing";
@@ -2021,6 +2022,24 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             return GetSavedRelaySecret();
         }
 
+        /// <summary>
+        /// How to show a relay to the user: its host name, or while this PC hosts the relay, the public address other
+        /// PCs use (connecting to 127.0.0.1 is only this PC's own way in).
+        /// </summary>
+        private string RelayDisplayName(string relayUrl)
+        {
+            Uri u;
+            if (!Uri.TryCreate(RelayHelper.StripPin(relayUrl ?? ""), UriKind.Absolute, out u)) return relayUrl ?? "";
+            if (_hostedRelay != null && u.IsLoopback)
+            {
+                Uri pub;
+                if (_hostedRelayPublicUrl != null && Uri.TryCreate(RelayHelper.StripPin(_hostedRelayPublicUrl), UriKind.Absolute, out pub))
+                    return pub.IsDefaultPort ? pub.Host : pub.Host + ":" + pub.Port;
+                return "relay on this PC";
+            }
+            return u.Host;
+        }
+
         private string GetSavedRelayUrl()
         {
             if (_settings != null && !string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
@@ -2279,11 +2298,16 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 string publicIp = fwd.PublicAddress;
                 if (address == null && publicIp == null) publicIp = await Task.Run(() => RelayHosting.LookUpPublicIPv4());
                 string shownAddress = address ?? publicIp;
-                _hostedRelayPublicUrl = shownAddress != null ? RelayHosting.BuildRelayUrl(shownAddress, port, _hostedRelayPin) : null;
+                // Other PCs use the router's port, which differs from the relay's when the router wouldn't forward that one.
+                int publicPort = fwd.Forwarded ? fwd.ExternalPort : port;
+                _hostedRelayExternalPort = fwd.Forwarded ? fwd.ExternalPort : 0;
+                _hostedRelayPublicUrl = shownAddress != null ? RelayHosting.BuildRelayUrl(shownAddress, publicPort, _hostedRelayPin) : null;
 
                 string lan = RelayHosting.GetLanIPv4() ?? "this PC";
                 string routerNote = fwd.Forwarded
-                    ? "Router: port " + port + " forwarded automatically." + (fwd.Problem != null ? " " + fwd.Problem : "")
+                    ? (publicPort == port ? "Router: port " + port + " forwarded automatically."
+                                          : "Router: port " + port + " is taken on your router, so it forwards port " + publicPort + " to this relay instead.") +
+                      (fwd.Problem != null ? " " + fwd.Problem : "")
                     : "Router: " + (fwd.Problem ?? "automatic port forwarding didn't work.") + " In your router's settings, forward TCP port " + port + " to " + lan + ".";
                 string addrNote = _hostedRelayPublicUrl != null
                     ? "Other PCs reach it at " + RelayHelper.StripPin(_hostedRelayPublicUrl).Replace("/ws", "") + ". Press Copy Setup Code and send it to them."
@@ -2309,7 +2333,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             UpdateHostRelayUi();
             try
             {
-                int port = _hostedRelay.Port;
+                int forwarded = _hostedRelayExternalPort;
                 _hostedRelay.Dispose();
                 _hostedRelay = null;
                 _hostedRelayPublicUrl = null;
@@ -2317,7 +2341,8 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 _settingsStore.Save(_settings);
                 SetHostRelayStatus("Relay stopped. This PC uses the relay above again.", UiTheme.TextMuted);
                 UpdateRelayModeText();
-                await Task.Run(() => RelayHosting.TryRemovePortForward(port));
+                if (forwarded > 0) await Task.Run(() => RelayHosting.TryRemovePortForward(forwarded));
+                _hostedRelayExternalPort = 0;
                 await ReconnectHostAsync(false);
             }
             finally

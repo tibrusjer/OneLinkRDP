@@ -130,8 +130,10 @@ namespace SecureRdpManager
 
         public sealed class PortForwardResult
         {
-            /// <summary>The router accepted the forwarding rule.</summary>
+            /// <summary>The router accepted a forwarding rule.</summary>
             public bool Forwarded;
+            /// <summary>The port other PCs use on the router; can differ from the relay's port when that one is taken.</summary>
+            public int ExternalPort;
             /// <summary>The router's public IPv4 address, when it reported a public one.</summary>
             public string PublicAddress;
             /// <summary>What went wrong or needs attention, for the user; null when all is well.</summary>
@@ -139,44 +141,86 @@ namespace SecureRdpManager
         }
 
         /// <summary>
-        /// Asks the router to forward the TCP port (external = internal) to this PC over UPnP.
-        /// Can take several seconds; call it off the UI thread.
+        /// Asks the router over UPnP to forward a TCP port to the relay on this PC. Tries the relay's own port first and,
+        /// when the router refuses it (it may use that port itself, e.g. for remote admin), 8443, 4443 and 10443.
+        /// Never touches another device's forwarding. Can take several seconds; call it off the UI thread.
         /// </summary>
         public static PortForwardResult TryForwardPort(int port)
         {
-            var r = new PortForwardResult();
+            var r = new PortForwardResult { ExternalPort = port };
             string lan = GetLanIPv4();
             if (lan == null) { r.Problem = "This PC has no network address."; return r; }
+            object mappings;
             try
             {
                 Type t = Type.GetTypeFromProgID("HNetCfg.NATUPnP", false);
                 if (t == null) { r.Problem = "UPnP is not available on this PC."; return r; }
-                object mappings = Get(Activator.CreateInstance(t), "StaticPortMappingCollection");
-                if (mappings == null) { r.Problem = "The router doesn't offer automatic port forwarding (UPnP is off or unsupported)."; return r; }
-                try { mappings.GetType().InvokeMember("Remove", BindingFlags.InvokeMethod, null, mappings, new object[] { port, "TCP" }); }
-                catch { }
-                object mapping = mappings.GetType().InvokeMember("Add", BindingFlags.InvokeMethod, null, mappings,
-                    new object[] { port, "TCP", port, lan, true, UpnpDescription });
-                r.Forwarded = true;
-                string external = mapping != null ? Convert.ToString(Get(mapping, "ExternalIPAddress")) : null;
-                IPAddress ip;
-                if (!string.IsNullOrEmpty(external) && IPAddress.TryParse(external, out ip))
-                {
-                    if (IsPrivate(ip))
-                        r.Problem = "Your router is behind another router or your provider's network (its address " + external +
-                                    " is private), so other PCs may not reach this relay. A Cloudflare Tunnel avoids that.";
-                    else
-                        r.PublicAddress = external;
-                }
+                mappings = Get(Activator.CreateInstance(t), "StaticPortMappingCollection");
             }
             catch (Exception ex)
             {
-                Exception inner = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
-                r.Problem = "The router refused automatic port forwarding (" + inner.Message.Trim() + ").";
+                r.Problem = "Automatic port forwarding is not available (" + Unwrap(ex).Message.Trim() + ").";
+                return r;
             }
+            if (mappings == null) { r.Problem = "The router doesn't offer automatic port forwarding (UPnP is off or unsupported)."; return r; }
+
+            var candidates = new System.Collections.Generic.List<int> { port };
+            foreach (int alt in new[] { 8443, 4443, 10443 }) if (!candidates.Contains(alt)) candidates.Add(alt);
+            string lastError = null;
+            foreach (int external in candidates)
+            {
+                object existing = null;
+                try { existing = mappings.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, mappings, new object[] { external, "TCP" }); }
+                catch { }
+                if (existing != null)
+                {
+                    string client = Convert.ToString(Get(existing, "InternalClient"));
+                    int internalPort = Convert.ToInt32(Get(existing, "InternalPort"));
+                    if (!string.Equals(client, lan, StringComparison.OrdinalIgnoreCase)) continue; // another device's forward: leave it alone
+                    if (internalPort == port) { FinishForward(r, existing, external); return r; }
+                    try { mappings.GetType().InvokeMember("Remove", BindingFlags.InvokeMethod, null, mappings, new object[] { external, "TCP" }); }
+                    catch { continue; }
+                }
+                try
+                {
+                    object mapping = mappings.GetType().InvokeMember("Add", BindingFlags.InvokeMethod, null, mappings,
+                        new object[] { external, "TCP", port, lan, true, UpnpDescription });
+                    FinishForward(r, mapping, external);
+                    return r;
+                }
+                catch (Exception ex)
+                {
+                    lastError = Unwrap(ex).Message.Trim();
+                }
+            }
+            r.Problem = "The router refused automatic port forwarding" + (lastError != null ? " (" + lastError + ")" : "") + ".";
             return r;
         }
 
+        private static void FinishForward(PortForwardResult r, object mapping, int external)
+        {
+            r.Forwarded = true;
+            r.ExternalPort = external;
+            string ext = null;
+            try { ext = mapping != null ? Convert.ToString(Get(mapping, "ExternalIPAddress")) : null; }
+            catch { }
+            IPAddress ip;
+            if (!string.IsNullOrEmpty(ext) && IPAddress.TryParse(ext, out ip))
+            {
+                if (IsPrivate(ip))
+                    r.Problem = "Your router is behind another router or your provider's network (its address " + ext +
+                                " is private), so other PCs may not reach this relay. A Cloudflare Tunnel avoids that.";
+                else
+                    r.PublicAddress = ext;
+            }
+        }
+
+        private static Exception Unwrap(Exception ex)
+        {
+            return ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+        }
+
+        /// <summary>Removes the forward TryForwardPort made (pass its ExternalPort).</summary>
         public static void TryRemovePortForward(int port)
         {
             try
@@ -184,7 +228,11 @@ namespace SecureRdpManager
                 Type t = Type.GetTypeFromProgID("HNetCfg.NATUPnP", false);
                 if (t == null) return;
                 object mappings = Get(Activator.CreateInstance(t), "StaticPortMappingCollection");
-                if (mappings != null)
+                if (mappings == null) return;
+                object existing = mappings.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, mappings, new object[] { port, "TCP" });
+                // Only remove our own forward: same description and pointing at this PC.
+                if (existing != null && Convert.ToString(Get(existing, "Description")) == UpnpDescription &&
+                    string.Equals(Convert.ToString(Get(existing, "InternalClient")), GetLanIPv4(), StringComparison.OrdinalIgnoreCase))
                     mappings.GetType().InvokeMember("Remove", BindingFlags.InvokeMethod, null, mappings, new object[] { port, "TCP" });
             }
             catch { }
