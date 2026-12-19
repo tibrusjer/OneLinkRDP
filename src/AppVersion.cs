@@ -35,5 +35,8 @@ namespace SecureRdpManager
         /// Optional shared secret matching RELAY_SECRET on your self-hosted relay server.
         /// </summary>
         public const string DefaultRelaySecret = "";
+
+        /// <summary>How to run your own relay server (opened from Settings).</summary>
+        public const string SelfHostingGuideUrl = "https://github.com/tibrusjer/OneLinkRDP/blob/main/docs/self-hosting.md";
     }
 }

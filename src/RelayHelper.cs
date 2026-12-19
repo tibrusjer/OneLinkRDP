@@ -1,6 +1,11 @@
 using System;
+using System.Net;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace SecureRdpManager
 {
@@ -91,6 +96,139 @@ namespace SecureRdpManager
                 normalizedRelayUrl,
                 Uri.EscapeDataString(role),
                 Uri.EscapeDataString(roomToken)));
+        }
+
+        /// <summary>Prefix of a relay setup code, which carries a self-hosted relay's URL and secret to other PCs.</summary>
+        public const string SetupCodePrefix = "onelink-relay:";
+
+        /// <summary>True when the URL is OneLink's own relay (or its fallback address), not a self-hosted one.</summary>
+        public static bool IsBuiltInRelay(string rawUrl)
+        {
+            string err;
+            string norm = NormalizeAndValidateRelayUrl(rawUrl, out err);
+            if (err != null) return false;
+            foreach (string builtIn in new[] { AppVersion.DefaultRelayUrl, AppVersion.FallbackRelayUrl })
+            {
+                string e2;
+                string b = NormalizeAndValidateRelayUrl(builtIn, out e2);
+                if (e2 == null && string.Equals(norm, b, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The relay a viewer may retry when the chosen one can't be reached: only OneLink's own relay has a
+        /// backup address. A self-hosted relay never falls back, so its users and secret stay on their server.
+        /// </summary>
+        public static string FallbackFor(string rawUrl)
+        {
+            return IsBuiltInRelay(rawUrl) ? AppVersion.FallbackRelayUrl : null;
+        }
+
+        /// <summary>Builds a code like onelink-relay:d3NzOi8v... that another PC can paste to use the same relay.</summary>
+        public static string BuildSetupCode(string relayUrl, string relaySecret)
+        {
+            string payload = (relayUrl ?? "").Trim() + "\n" + (relaySecret ?? "").Trim();
+            return SetupCodePrefix + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload))
+                .Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        }
+
+        /// <summary>Reads a setup code from BuildSetupCode. The URL comes back normalized and validated.</summary>
+        public static bool TryParseSetupCode(string text, out string relayUrl, out string relaySecret, out string error)
+        {
+            relayUrl = null;
+            relaySecret = null;
+            error = null;
+            string t = (text ?? "").Trim();
+            if (!t.StartsWith(SetupCodePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "This is not a OneLink relay setup code.";
+                return false;
+            }
+            string b64 = t.Substring(SetupCodePrefix.Length).Trim().Replace('-', '+').Replace('_', '/');
+            while (b64.Length % 4 != 0) b64 += "=";
+            string payload;
+            try { payload = Encoding.UTF8.GetString(Convert.FromBase64String(b64)); }
+            catch (FormatException)
+            {
+                error = "The relay setup code is incomplete. Copy the whole code and try again.";
+                return false;
+            }
+            int nl = payload.IndexOf('\n');
+            string url = nl >= 0 ? payload.Substring(0, nl) : payload;
+            string secret = nl >= 0 ? payload.Substring(nl + 1) : "";
+            string norm = NormalizeAndValidateRelayUrl(url, out error);
+            if (error != null) return false;
+            for (int i = 0; i < secret.Length; i++)
+            {
+                if (char.IsControl(secret[i]))
+                {
+                    error = "The relay setup code contains an invalid secret.";
+                    return false;
+                }
+            }
+            relayUrl = norm;
+            relaySecret = secret.Trim();
+            return true;
+        }
+
+        /// <summary>
+        /// Checks that a relay answers and accepts the secret by registering a throwaway room on it.
+        /// Returns null when it works, otherwise a message for the user.
+        /// </summary>
+        public static async Task<string> CheckRelayAsync(string rawUrl, string relaySecret)
+        {
+            string err;
+            string norm = NormalizeAndValidateRelayUrl(rawUrl, out err);
+            if (err != null) return err;
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            using (var ws = new ClientWebSocket())
+            using (var cts = new CancellationTokenSource(15000))
+            {
+                if (!string.IsNullOrEmpty(relaySecret))
+                    ws.Options.SetRequestHeader("X-Relay-Secret", relaySecret);
+                try
+                {
+                    await ws.ConnectAsync(BuildWsEndpoint(norm, "host", GenerateRoomToken()), cts.Token).ConfigureAwait(false);
+                    byte[] buf = new byte[1024];
+                    var res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).ConfigureAwait(false);
+                    string txt = res.MessageType == WebSocketMessageType.Text ? Encoding.UTF8.GetString(buf, 0, res.Count) : "";
+                    try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "check", CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                    if (!txt.Contains("registered"))
+                        return "The server answered, but it is not a OneLink relay.";
+                    return null;
+                }
+                catch (OperationCanceledException)
+                {
+                    return "The relay did not answer within 15 seconds.";
+                }
+                catch (Exception ex)
+                {
+                    string all = ex.ToString();
+                    if (all.Contains("503")) return "The relay is full right now (MAX_ROOMS). Try again later.";
+                    // Some runtimes hide the HTTP status of a refused WebSocket upgrade, so ask /health whether the relay itself is up.
+                    if (all.Contains("401") || IsRelayHealthy(norm)) return "The relay is online but refused the secret. Check that it matches RELAY_SECRET on the server.";
+                    Exception inner = ex;
+                    while (inner.InnerException != null) inner = inner.InnerException;
+                    return "Could not reach the relay: " + inner.Message;
+                }
+            }
+        }
+
+        private static bool IsRelayHealthy(string normalizedRelayUrl)
+        {
+            try
+            {
+                var ws = new Uri(normalizedRelayUrl);
+                var health = new UriBuilder(ws) { Scheme = ws.Scheme == "wss" ? "https" : "http", Path = "/health", Query = "" };
+                var req = (HttpWebRequest)WebRequest.Create(health.Uri);
+                req.Timeout = 10000;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var reader = new System.IO.StreamReader(resp.GetResponseStream()))
+                    return resp.StatusCode == HttpStatusCode.OK && reader.ReadToEnd().Contains("\"ok\":true");
+            }
+            catch { return false; }
         }
     }
 }

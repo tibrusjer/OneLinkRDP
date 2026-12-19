@@ -302,6 +302,29 @@ public static class TestRunner
         Assert(RelayHelper.NormalizeAndValidateRelayUrl("ws://127.0.0.1:8080", out rErr) == "ws://127.0.0.1:8080/ws",
             "Loopback ws://127.0.0.1 allowed for local dev/testing");
 
+        // Self-hosted relays: setup codes and no fallback to OneLink's relay
+        string scUrl, scSecret, scErr;
+        string setupCode = RelayHelper.BuildSetupCode("wss://relay.example.org/ws", "s3cret-\u00E6\u00F8\u00E5");
+        Assert(setupCode.StartsWith("onelink-relay:") && setupCode.IndexOf('+') < 0 && setupCode.IndexOf('/') < 0 && setupCode.IndexOf('=') < 0,
+            "Relay setup code is URL-safe text");
+        Assert(RelayHelper.TryParseSetupCode("  " + setupCode + "\r\n", out scUrl, out scSecret, out scErr) &&
+            scUrl == "wss://relay.example.org/ws" && scSecret == "s3cret-\u00E6\u00F8\u00E5" && scErr == null,
+            "Relay setup code round-trips URL and Unicode secret");
+        Assert(RelayHelper.TryParseSetupCode(RelayHelper.BuildSetupCode("https://relay.example.org", ""), out scUrl, out scSecret, out scErr) &&
+            scUrl == "wss://relay.example.org/ws" && scSecret == "", "Relay setup code without secret, https:// normalized");
+        Assert(!RelayHelper.TryParseSetupCode(RelayHelper.BuildSetupCode("ws://evil.example.com", "x"), out scUrl, out scSecret, out scErr) &&
+            scUrl == null && scErr != null, "Relay setup code with plaintext remote ws:// rejected");
+        Assert(!RelayHelper.TryParseSetupCode("onelink-relay:%%%", out scUrl, out scSecret, out scErr) && scErr != null,
+            "Broken relay setup code rejected");
+        Assert(!RelayHelper.TryParseSetupCode("wss://relay.example.org", out scUrl, out scSecret, out scErr) && scErr != null,
+            "Plain URL is not a setup code");
+        Assert(RelayHelper.IsBuiltInRelay(AppVersion.DefaultRelayUrl) && RelayHelper.IsBuiltInRelay("https://relay.limadd.com/") &&
+            RelayHelper.IsBuiltInRelay(AppVersion.FallbackRelayUrl), "OneLink's own relay addresses recognized");
+        Assert(!RelayHelper.IsBuiltInRelay("wss://relay.example.org") && RelayHelper.FallbackFor("wss://relay.example.org") == null,
+            "Self-hosted relay never falls back to OneLink's relay");
+        Assert(RelayHelper.FallbackFor(AppVersion.DefaultRelayUrl) == AppVersion.FallbackRelayUrl,
+            "OneLink's relay keeps its fallback address");
+
         string genToken = RelayHelper.GenerateRoomToken();
         Assert(RelayHelper.IsValidRoomToken(genToken) && genToken.Length >= 40, "Generated 256-bit room token valid");
 
@@ -942,6 +965,12 @@ public static class TestRunner
 
     private static void RunLiveRemoteControlTests(string relayUrl, string secret)
     {
+        Assert(RelayHelper.CheckRelayAsync(relayUrl, secret).GetAwaiter().GetResult() == null,
+            "Check Relay: live relay accepts the right secret");
+        string wrongSecret = RelayHelper.CheckRelayAsync(relayUrl, secret + "-wrong").GetAwaiter().GetResult();
+        Assert(wrongSecret != null && wrongSecret.Contains("secret"), "Check Relay: wrong secret reported (" + wrongSecret + ")");
+        string offline = RelayHelper.CheckRelayAsync("ws://127.0.0.1:1", secret).GetAwaiter().GetResult();
+        Assert(offline != null && offline.StartsWith("Could not reach"), "Check Relay: offline relay reported");
         string partnerId = RemoteProtocol.GeneratePartnerId();
         string pin = "739412";
         var host = new ScreenHostEngine(relayUrl, partnerId, pin, secret, name => Task.FromResult(true));

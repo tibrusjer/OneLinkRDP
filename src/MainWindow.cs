@@ -110,6 +110,7 @@ namespace SecureRdpManager
         private TextBox _settingsRelaySecretBox;
         private CheckBox _autoStartShareCheck;
         private TextBlock _relaySettingsStatusText;
+        private TextBlock _relayModeText;
         private TextBox _updateFeedBox;
         private CheckBox _autoUpdateCheck;
         private TextBlock _updateStatusText;
@@ -1383,7 +1384,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 var viewer = new RemoteViewerWindow(
                     GetEffectiveRelayUrl(),
-                    AppVersion.FallbackRelayUrl,
+                    RelayHelper.FallbackFor(GetEffectiveRelayUrl()),
                     GetEffectiveRelaySecret(),
                     partnerId,
                     pin,
@@ -1851,7 +1852,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             var stack = new StackPanel { MaxWidth = 820, HorizontalAlignment = HorizontalAlignment.Left };
 
-            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Both PCs connect outbound over encrypted WSS (port 443) — zero open firewall ports.");
+            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Both PCs connect outbound over encrypted WSS (port 443), so no firewall ports need opening. OneLink's free relay is used unless you host your own.");
             var rStack = (StackPanel)relayCard.Child;
             var rGrid = new Grid();
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
@@ -1859,10 +1860,20 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
 
             _settingsRelayUrlBox = UiTheme.CreateTextBox(); _settingsRelayUrlBox.Text = GetEffectiveRelayUrl();
-            var ruWrap = UiTheme.WrapField("Relay URL (wss://...)", _settingsRelayUrlBox); Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
+            _settingsRelayUrlBox.TextChanged += (s, e) =>
+            {
+                // Pasting a relay setup code into the URL box fills in the URL and the secret.
+                string t = (_settingsRelayUrlBox.Text ?? "").Trim();
+                if (t.StartsWith(RelayHelper.SetupCodePrefix, StringComparison.OrdinalIgnoreCase)) ApplyRelaySetupCode(t);
+            };
+            var ruWrap = UiTheme.WrapField("Relay URL (wss://...) or setup code", _settingsRelayUrlBox); Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
             _settingsRelaySecretBox = UiTheme.CreateTextBox(); _settingsRelaySecretBox.Text = GetEffectiveRelaySecret();
             var rsWrap = UiTheme.WrapField("Optional Relay Secret", _settingsRelaySecretBox); Grid.SetColumn(rsWrap, 2); rGrid.Children.Add(rsWrap);
             rStack.Children.Add(rGrid);
+
+            _relayModeText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+            rStack.Children.Add(_relayModeText);
+            UpdateRelayModeText();
 
             _autoStartShareCheck = UiTheme.CreateCheckBox("Automatically connect to the internet relay when the app starts");
             _autoStartShareCheck.IsChecked = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
@@ -1871,9 +1882,50 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             var rActions = new StackPanel { Orientation = Orientation.Horizontal };
             var saveRelayBtn = UiTheme.CreatePrimaryButton("Save & Reconnect"); saveRelayBtn.Click += SaveRelaySettings_Click; rActions.Children.Add(saveRelayBtn);
-            _relaySettingsStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+            var checkRelayBtn = UiTheme.CreateSecondaryButton("Check Relay"); checkRelayBtn.Margin = new Thickness(8, 0, 0, 0);
+            checkRelayBtn.Click += CheckRelay_Click; rActions.Children.Add(checkRelayBtn);
+            var builtInRelayBtn = UiTheme.CreateSecondaryButton("Use OneLink's Relay"); builtInRelayBtn.Margin = new Thickness(8, 0, 0, 0);
+            builtInRelayBtn.Click += (s, e) =>
+            {
+                _settingsRelayUrlBox.Text = AppVersion.DefaultRelayUrl;
+                _settingsRelaySecretBox.Text = AppVersion.DefaultRelaySecret;
+                SetRelayStatus("Press Save & Reconnect to switch back to OneLink's free relay.", UiTheme.TextMuted);
+            };
+            rActions.Children.Add(builtInRelayBtn);
+            _relaySettingsStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 0, 0, 0), MaxWidth = 300 };
             rActions.Children.Add(_relaySettingsStatusText);
             rStack.Children.Add(rActions);
+
+            var selfHost = new TextBlock { FontSize = 12, Foreground = UiTheme.TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 16, 0, 6),
+                Text = "Host your own relay: run it on a Linux server or VPS with one command, with Docker, on Render, or as OneLinkRelay.exe on a Windows PC. Every PC that connects to another must use the same relay, so share a setup code with them." };
+            rStack.Children.Add(selfHost);
+            var shareActions = new StackPanel { Orientation = Orientation.Horizontal };
+            var guideBtn = UiTheme.CreateGhostButton("Self-Hosting Guide");
+            guideBtn.Click += (s, e) => { try { Process.Start(new ProcessStartInfo(AppVersion.SelfHostingGuideUrl) { UseShellExecute = true }); } catch { } };
+            shareActions.Children.Add(guideBtn);
+            var copyCodeBtn = UiTheme.CreateGhostButton("Copy Setup Code"); copyCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+            copyCodeBtn.Click += (s, e) =>
+            {
+                string err;
+                string norm = RelayHelper.NormalizeAndValidateRelayUrl(_settingsRelayUrlBox.Text, out err);
+                if (err != null) { MessageBox.Show(err, "Invalid Relay URL", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+                if (SafeClipboard.TrySetText(RelayHelper.BuildSetupCode(norm, _settingsRelaySecretBox.Text), this))
+                    SetRelayStatus("Setup code copied. On the other PC, paste it into the Relay URL box and press Save & Reconnect.", UiTheme.AccentGreenText);
+            };
+            shareActions.Children.Add(copyCodeBtn);
+            var pasteCodeBtn = UiTheme.CreateGhostButton("Paste Setup Code"); pasteCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+            pasteCodeBtn.Click += (s, e) =>
+            {
+                string text;
+                if (!SafeClipboard.TryGetText(out text) || string.IsNullOrWhiteSpace(text))
+                {
+                    SetRelayStatus("The clipboard is empty. Copy the setup code first.", UiTheme.AccentAmberText);
+                    return;
+                }
+                ApplyRelaySetupCode(text);
+            };
+            shareActions.Children.Add(pasteCodeBtn);
+            rStack.Children.Add(shareActions);
             stack.Children.Add(relayCard);
 
             var updCard = UiTheme.CreateCard("App Updates (Current: v" + AppVersion.Current + ")", "Checks GitHub Releases over HTTPS + TLS 1.2 and verifies SHA-256 before updating.");
@@ -1954,6 +2006,51 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             return (AppVersion.DefaultRelaySecret ?? "").Trim();
         }
 
+        private void SetRelayStatus(string text, Brush color)
+        {
+            _relaySettingsStatusText.Text = text;
+            _relaySettingsStatusText.Foreground = color;
+        }
+
+        private void UpdateRelayModeText()
+        {
+            if (_relayModeText == null) return;
+            string url = GetEffectiveRelayUrl();
+            _relayModeText.Text = RelayHelper.IsBuiltInRelay(url)
+                ? "Using OneLink's free relay."
+                : "Using your own relay. Only PCs set to this relay (and its secret) can connect to this PC.";
+        }
+
+        private void ApplyRelaySetupCode(string code)
+        {
+            string url, secret, err;
+            if (!RelayHelper.TryParseSetupCode(code, out url, out secret, out err))
+            {
+                SetRelayStatus(err, UiTheme.AccentAmberText);
+                return;
+            }
+            _settingsRelayUrlBox.Text = url;
+            _settingsRelaySecretBox.Text = secret;
+            SetRelayStatus("Setup code read. Press Save & Reconnect to use this relay.", UiTheme.AccentGreenText);
+        }
+
+        private async void CheckRelay_Click(object sender, RoutedEventArgs e)
+        {
+            var btn = sender as Button;
+            if (btn != null) btn.IsEnabled = false;
+            SetRelayStatus("Checking...", UiTheme.TextMuted);
+            try
+            {
+                string problem = await RelayHelper.CheckRelayAsync(_settingsRelayUrlBox.Text, (_settingsRelaySecretBox.Text ?? "").Trim());
+                if (problem == null) SetRelayStatus("The relay works and accepts the secret.", UiTheme.AccentGreenText);
+                else SetRelayStatus(problem, UiTheme.AccentAmberText);
+            }
+            finally
+            {
+                if (btn != null) btn.IsEnabled = true;
+            }
+        }
+
         private async void SaveRelaySettings_Click(object sender, RoutedEventArgs e)
         {
             string rUrl = (_settingsRelayUrlBox.Text ?? "").Trim();
@@ -1970,6 +2067,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _settings.RelaySecret = (_settingsRelaySecretBox.Text ?? "").Trim();
             _settings.AutoStartInternetShare = _autoStartShareCheck.IsChecked == true;
             _settingsStore.Save(_settings);
+            UpdateRelayModeText();
 
             StopHostAutoLoop();
             CloseSessionBar();

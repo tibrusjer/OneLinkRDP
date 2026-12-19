@@ -108,6 +108,7 @@ jobs:
           # The updater downloads OneLinkRDP.exe by name; versions up to 0.0.8 take the first
           # .exe asset, and GitHub lists assets by name, so the installer's name must sort
           # after "OneLinkRDP.exe" (OneLinkSetup-... does).
+          $version = $env:TAG_NAME -replace '^v', ''
           $notes = @"
           ## OneLink RDP $env:TAG_NAME
 
@@ -116,6 +117,8 @@ jobs:
           **Prefer no install?** Download **``$env:PORTABLE_NAME``**, unzip it anywhere (even a USB stick) and run ``OneLinkRDP.exe``. ``OneLinkRDP.exe`` on its own is the same portable app without the zip.
 
           Share your Partner ID and PIN, or enter a partner's to control their PC over the internet. Existing users are offered this update inside the app.
+
+          **Want your own server?** ``OneLinkRelay-$version-windows-x64.exe`` and ``onelink-relay-$version-linux-x64`` are the relay server as one file each. See the [self-hosting guide](https://github.com/${{ github.repository }}/blob/$env:TAG_NAME/docs/self-hosting.md).
 
           Windows may show a "Windows protected your PC" warning because OneLink isn't code-signed yet. Click **More info**, then **Run anyway**.
 
@@ -140,3 +143,37 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Write-Host "Published https://github.com/${{ github.repository }}/releases/tag/$env:TAG_NAME"
+
+  relay-binaries:
+    # Standalone relay server for self-hosting, added to the release the job above published.
+    needs: release
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            prefix: onelink-relay-
+            suffix: -linux-x64
+          - os: windows-latest
+            prefix: OneLinkRelay-
+            suffix: -windows-x64.exe
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and upload the standalone relay
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          version="${TAG_NAME#v}"
+          file="dist/${{ matrix.prefix }}${version}${{ matrix.suffix }}"
+          node relay-server/build-binary.js "$file"
+          "./$file" --help | head -1 | grep -q "OneLink relay server"
+          gh release upload "$TAG_NAME" "$file" --clobber

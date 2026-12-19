@@ -25,13 +25,76 @@
  *   AUTH_LOCK_MAX_MS       - lockout cap (default: 3600000)
  *   AUTH_FAIL_WINDOW_MS    - failures older than this are forgotten once no lockout is active (default: 3600000)
  *   CLIENT_JOINS_PER_MIN   - client connection attempts per IP per minute (default: 30, 0 = unlimited)
+ *
+ * Self-hosting extras:
+ *   TLS_CERT_FILE / TLS_KEY_FILE - PEM certificate (full chain) and private key. When both are set the relay
+ *                    serves HTTPS/WSS itself, so no reverse proxy is needed.
+ *   Every variable can also be given on the command line, which is handy for the standalone
+ *   OneLinkRelay.exe: --port 443 --relay-secret abc --tls-cert-file cert.pem --tls-key-file key.pem
+ *   (the flag is the variable name in lower case with dashes; --secret, --cert and --key are short forms).
+ *   Run with --help for the list.
  */
 
 const http = require('http');
+const https = require('https');
 const crypto = require('crypto');
 const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
+
+const SETTINGS = [
+  ['PORT', 'TCP port to listen on (default 8080)'],
+  ['HOST', 'address to listen on (default 0.0.0.0 = all)'],
+  ['RELAY_SECRET', 'shared secret the apps must send (enter the same one in OneLink)'],
+  ['TLS_CERT_FILE', 'PEM certificate file, to serve wss:// directly'],
+  ['TLS_KEY_FILE', 'PEM private key file for TLS_CERT_FILE'],
+  ['MAX_ROOMS', 'maximum concurrent rooms (default 50)'],
+  ['TRUST_PROXY', 'reverse proxies in front of the relay (default 0)'],
+  ['AUTH_ROOM_FREE_FAILS', 'wrong PINs per Partner ID before lockouts (default 5)'],
+  ['AUTH_IP_FREE_FAILS', 'wrong PINs per client IP before lockouts (default 10, 0 = off)'],
+  ['AUTH_LOCK_BASE_MS', 'first lockout in ms (default 60000)'],
+  ['AUTH_LOCK_MAX_MS', 'lockout cap in ms (default 3600000)'],
+  ['AUTH_FAIL_WINDOW_MS', 'forget failures after this many ms (default 3600000)'],
+  ['CLIENT_JOINS_PER_MIN', 'connection attempts per IP per minute (default 30, 0 = unlimited)'],
+];
+const SHORT_FLAGS = { secret: 'RELAY_SECRET', cert: 'TLS_CERT_FILE', key: 'TLS_KEY_FILE' };
+
+/** Copies --some-setting value / --some-setting=value command line flags into process.env.SOME_SETTING. */
+function applyCommandLine(argv) {
+  const known = new Set(SETTINGS.map((s) => s[0]));
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h' || arg === '/?') {
+      console.log('OneLink relay server\n\nUsage: OneLinkRelay [--setting value ...]\n');
+      for (const [name, help] of SETTINGS) {
+        console.log('  --' + name.toLowerCase().replace(/_/g, '-').padEnd(24) + help);
+      }
+      console.log('\nEach setting can also be set as an environment variable (PORT, RELAY_SECRET, ...).');
+      console.log('Guide: https://github.com/tibrusjer/OneLinkRDP/blob/main/docs/self-hosting.md');
+      process.exit(0);
+    }
+    if (!arg.startsWith('--')) {
+      console.error('Unknown argument: ' + arg + ' (try --help)');
+      process.exit(2);
+    }
+    let name = arg.slice(2);
+    let value;
+    const eq = name.indexOf('=');
+    if (eq >= 0) {
+      value = name.slice(eq + 1);
+      name = name.slice(0, eq);
+    } else {
+      value = argv[++i];
+    }
+    const envName = SHORT_FLAGS[name] || name.toUpperCase().replace(/-/g, '_');
+    if (!known.has(envName) || value === undefined) {
+      console.error((value === undefined ? 'Missing value for ' : 'Unknown setting: ') + arg + ' (try --help)');
+      process.exit(2);
+    }
+    process.env[envName] = value;
+  }
+}
+applyCommandLine(process.argv.slice(2));
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const BIND_HOST = process.env.HOST || '0.0.0.0';
@@ -396,7 +459,41 @@ const WEB_FILES = {
   '/web/onelink-core.js': { name: 'onelink-core.js', type: 'text/javascript; charset=utf-8' }
 };
 
-const server = http.createServer((req, res) => {
+/** Reads a browser viewer file: bundled inside the standalone OneLinkRelay binary, or from web/ next to server.js. */
+let seaModule = null;
+try {
+  const sea = require('node:sea');
+  if (sea.isSea()) seaModule = sea;
+} catch (_) {}
+function readWebFile(name, cb) {
+  if (seaModule) {
+    try {
+      cb(null, Buffer.from(seaModule.getAsset('web/' + name)));
+    } catch (err) {
+      cb(err);
+    }
+    return;
+  }
+  fs.readFile(path.join(__dirname, 'web', name), cb);
+}
+
+const TLS_CERT_FILE = (process.env.TLS_CERT_FILE || '').trim();
+const TLS_KEY_FILE = (process.env.TLS_KEY_FILE || '').trim();
+let tlsOptions = null;
+if (TLS_CERT_FILE || TLS_KEY_FILE) {
+  if (!TLS_CERT_FILE || !TLS_KEY_FILE) {
+    console.error('Set both TLS_CERT_FILE and TLS_KEY_FILE (or --cert and --key) to serve wss:// directly.');
+    process.exit(2);
+  }
+  try {
+    tlsOptions = { cert: fs.readFileSync(TLS_CERT_FILE), key: fs.readFileSync(TLS_KEY_FILE) };
+  } catch (err) {
+    console.error('Could not read the TLS certificate or key: ' + err.message);
+    process.exit(2);
+  }
+}
+
+const handleRequest = (req, res) => {
   if (req.url === '/health' || req.url === '/') {
     const body = JSON.stringify({ ok: true, service: 'secure-rdp-relay', activeRooms: rooms.size });
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -412,7 +509,7 @@ const server = http.createServer((req, res) => {
   const webFile = WEB_FILES[pathname];
   if (webFile && (req.method === 'GET' || req.method === 'HEAD')) {
     // Browser viewer (web/): static, and locked down so the page can only talk to this relay over WebSocket.
-    fs.readFile(path.join(__dirname, 'web', webFile.name), (err, body) => {
+    readWebFile(webFile.name, (err, body) => {
       if (err) {
         res.writeHead(404, { 'Content-Type': 'text/plain' });
         res.end('Not found');
@@ -432,7 +529,8 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('Not found');
-});
+};
+const server = tlsOptions ? https.createServer(tlsOptions, handleRequest) : http.createServer(handleRequest);
 
 server.on('upgrade', (req, socket, head) => {
   try {
@@ -604,6 +702,21 @@ const pruner = setInterval(() => {
 }, 60000);
 pruner.unref();
 
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') console.error(`Port ${PORT} is already in use. Pick another one with --port.`);
+  else if (err.code === 'EACCES') console.error(`No permission to listen on port ${PORT}. Pick a port above 1024 with --port, or run as administrator.`);
+  else console.error('Relay failed to start: ' + err.message);
+  process.exit(1);
+});
+
 server.listen(PORT, BIND_HOST, () => {
-  console.log(`Secure RDP Relay listening on http://${BIND_HOST}:${PORT} (ws path: /ws)`);
+  const scheme = tlsOptions ? 'https' : 'http';
+  console.log(`Secure RDP Relay listening on ${scheme}://${BIND_HOST}:${PORT} (ws path: /ws)`);
+  if (tlsOptions) {
+    console.log(`In OneLink, enter wss://<this server's domain>${PORT === 443 ? '' : ':' + PORT} under Settings > Internet Relay Server.`);
+  } else {
+    console.log('OneLink needs wss:// (TLS) for relays on other machines: put HTTPS in front (Caddy, a Cloudflare Tunnel,');
+    console.log('Render) or start with --cert and --key. Guide: https://github.com/tibrusjer/OneLinkRDP/blob/main/docs/self-hosting.md');
+  }
+  console.log(RELAY_SECRET ? 'Relay secret: on (enter the same secret in OneLink).' : 'Relay secret: off (anyone who knows the URL can use this relay).');
 });
