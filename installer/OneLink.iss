@@ -32,6 +32,8 @@ PrivilegesRequired=lowest
 DefaultDirName={autopf}\OneLink
 DefaultGroupName={#AppName}
 UsePreviousAppDir=yes
+; Session recordings (.onelinkrec) open in OneLink's player
+ChangesAssociations=yes
 
 ; Keep the wizard as short as possible for non-technical users:
 ; one page with the desktop shortcut choice, then install, then "Open OneLink now".
@@ -70,6 +72,13 @@ Source: "..\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Get help or help someone over the internet"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; Comment: "Get help or help someone over the internet"
+
+[Registry]
+; Per-user file association for session recordings (HKCU, so no admin rights)
+Root: HKCU; Subkey: "Software\Classes\.onelinkrec"; ValueType: string; ValueName: ""; ValueData: "OneLink.Recording"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\OneLink.Recording"; ValueType: string; ValueName: ""; ValueData: "OneLink session recording"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\OneLink.Recording\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"
+Root: HKCU; Subkey: "Software\Classes\OneLink.Recording\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" --play ""%1"""
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Open OneLink now"; Flags: nowait postinstall skipifsilent

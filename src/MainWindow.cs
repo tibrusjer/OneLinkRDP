@@ -22,6 +22,9 @@ namespace SecureRdpManager
         private IRemoteHost _screenHost;
         private TextBlock _elevatedStatusText;
         private Button _elevatedToggleBtn;
+        private Button _unattendedSetupBtn;
+        private Button _unattendedOffBtn;
+        private TextBlock _unattendedStatusText;
         private string _elevatedNote;
         private HostSessionBar _sessionBar;
         private ClipboardWatcher _hostClipboard;
@@ -64,6 +67,17 @@ namespace SecureRdpManager
         private TextBox _partnerIdInput;
         private TextBox _partnerPinInput;
         private TextBlock _connectHintText;
+        private HostChatWindow _hostChat;
+        private PrivacyMode _privacy;
+        private AnnotationOverlay _annotation;
+        private DateTime _hostSessionStartUtc;
+        private bool _hostSessionLogged;
+        private string _hostViewerName;
+        private readonly AddressBookStore _addressBookStore = new AddressBookStore();
+        private List<AddressBookEntry> _addressBook;
+        private StackPanel _addressBookPanel;
+        private TextBlock _addressBookEmptyText;
+        private CheckBox _rememberPasswordCheck;
 
         // Home — Bottom Quick Info
         private TextBlock _homeFooterHint;
@@ -517,6 +531,33 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             };
             elevRow.Children.Add(_elevatedStatusText);
             hStack.Children.Add(elevRow);
+
+            // Unattended access: a permanent password that works with nobody at the PC, even after a restart.
+            var unRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var unButtons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _unattendedOffBtn = UiTheme.CreateSecondaryButton("Turn off");
+            _unattendedOffBtn.Padding = new Thickness(10, 4, 10, 4);
+            _unattendedOffBtn.FontSize = 12;
+            _unattendedOffBtn.Margin = new Thickness(0, 0, 6, 0);
+            _unattendedOffBtn.Click += UnattendedOff_Click;
+            _unattendedSetupBtn = UiTheme.CreateSecondaryButton("Set up");
+            _unattendedSetupBtn.Padding = new Thickness(10, 4, 10, 4);
+            _unattendedSetupBtn.FontSize = 12;
+            _unattendedSetupBtn.Click += UnattendedSetup_Click;
+            unButtons.Children.Add(_unattendedOffBtn);
+            unButtons.Children.Add(_unattendedSetupBtn);
+            DockPanel.SetDock(unButtons, Dock.Right);
+            unRow.Children.Add(unButtons);
+            _unattendedStatusText = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            unRow.Children.Add(_unattendedStatusText);
+            hStack.Children.Add(unRow);
             RefreshElevatedHelperUi();
 
             var hostFoot = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
@@ -526,6 +567,13 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _hostToggleBtn.Click += ToggleHostSharing_Click;
             DockPanel.SetDock(_hostToggleBtn, Dock.Right);
             hostFoot.Children.Add(_hostToggleBtn);
+            var historyBtn = UiTheme.CreateGhostButton("History");
+            historyBtn.FontSize = 12;
+            historyBtn.Margin = new Thickness(0, 0, 6, 0);
+            historyBtn.ToolTip = "Who connected to this PC, and where you connected to";
+            historyBtn.Click += (s, e) => ShowConnectionHistory();
+            DockPanel.SetDock(historyBtn, Dock.Right);
+            hostFoot.Children.Add(historyBtn);
 
             _hostStatusHint = new TextBlock
             {
@@ -579,8 +627,8 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _partnerPinInput.FontFamily = new FontFamily("Consolas");
             _partnerPinInput.Padding = new Thickness(12, 10, 12, 10);
             _partnerPinInput.KeyDown += (s, e) => { if (e.Key == Key.Enter) ConnectToPartner_Click(s, e); };
-            var pinInHint = UiTheme.CreateInputWithPlaceholder(_partnerPinInput, "6-digit Session PIN");
-            var pinInWrap = UiTheme.WrapField("Session Password (PIN)", pinInHint);
+            var pinInHint = UiTheme.CreateInputWithPlaceholder(_partnerPinInput, "6-digit Session PIN, or unattended password");
+            var pinInWrap = UiTheme.WrapField("Session PIN or password", pinInHint);
             pinInWrap.Margin = new Thickness(0, 12, 0, 0);
             cStack.Children.Add(pinInWrap);
 
@@ -613,6 +661,50 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             Grid.SetColumn(pasteGoBtn, 2);
             cBtnGrid.Children.Add(pasteGoBtn);
             cStack.Children.Add(cBtnGrid);
+
+            _rememberPasswordCheck = UiTheme.CreateCheckBox("Remember unattended passwords on this PC");
+            _rememberPasswordCheck.Margin = new Thickness(2, 10, 0, 0);
+            _rememberPasswordCheck.IsChecked = true;
+            _rememberPasswordCheck.ToolTip = "Saved in Windows Credential Manager for your Windows account. Session PINs are never saved.";
+            cStack.Children.Add(_rememberPasswordCheck);
+
+            // Address book: favorites and recent partner PCs
+            var abHeader = new DockPanel { Margin = new Thickness(2, 14, 0, 4) };
+            var recordingsBtn = UiTheme.CreateGhostButton("Recordings");
+            recordingsBtn.FontSize = 11.5;
+            recordingsBtn.Padding = new Thickness(8, 2, 8, 2);
+            recordingsBtn.ToolTip = "Play a session you recorded (More \u25BE \u2192 Record this session in the viewer)";
+            recordingsBtn.Click += (s, e) => PickAndPlayRecording(this);
+            DockPanel.SetDock(recordingsBtn, Dock.Right);
+            abHeader.Children.Add(recordingsBtn);
+            abHeader.Children.Add(new TextBlock
+            {
+                Text = "Recent & favorites",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = UiTheme.TextMuted,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 2)
+            });
+            cStack.Children.Add(abHeader);
+            _addressBookEmptyText = new TextBlock
+            {
+                Text = "Computers you connect to show up here. Star the ones you use often.",
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 0, 0, 0)
+            };
+            cStack.Children.Add(_addressBookEmptyText);
+            _addressBookPanel = new StackPanel();
+            cStack.Children.Add(new ScrollViewer
+            {
+                Content = _addressBookPanel,
+                MaxHeight = 260,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            });
+            _addressBook = _smokeTestMode ? new List<AddressBookEntry>() : _addressBookStore.Load();
+            RefreshAddressBookUi();
 
             Grid.SetColumn(ctrlCard, 2);
             twoCol.Children.Add(ctrlCard);
@@ -795,11 +887,20 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             };
             active.ViewerConnected += viewerName =>
             {
+                // Unattended sessions are logged by the helper itself (tamper-proof log in Program Files)
+                _hostSessionLogged = !active.IsViewerUnattended;
+                _hostSessionStartUtc = DateTime.UtcNow;
+                if (_hostSessionLogged) LogConnection("in", viewerName, "pin", "connected", 0);
                 var op = Dispatcher.BeginInvoke(new Action(() => ShowSessionBar(viewerName)));
                 if (op == null) return;
             };
             active.ViewerDisconnected += () =>
             {
+                if (_hostSessionLogged)
+                {
+                    _hostSessionLogged = false;
+                    LogConnection("in", _hostViewerName, "pin", "ended", (int)(DateTime.UtcNow - _hostSessionStartUtc).TotalSeconds);
+                }
                 var op = Dispatcher.BeginInvoke(new Action(CloseSessionBar));
                 if (op == null) return;
             };
@@ -808,6 +909,43 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 var op = Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_hostClipboard != null) _hostClipboard.SetFromRemote(text);
+                }));
+                if (op == null) return;
+            };
+            active.AnnotationReceived += a =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_annotation == null)
+                    {
+                        if (a.Op == AnnotationOp.Clear) return;
+                        _annotation = new AnnotationOverlay();
+                        _annotation.Show();
+                    }
+                    _annotation.Apply(a);
+                }));
+                if (op == null) return;
+            };
+            active.ViewerRecordingChanged += on =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_sessionBar != null) _sessionBar.SetRecording(on);
+                    SetStatus(on ? "The partner is recording this session." : "The partner stopped recording this session.");
+                }));
+                if (op == null) return;
+            };
+            active.PrivacyModeRequested += on =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() => SetPrivacyMode(active, on)));
+                if (op == null) return;
+            };
+            active.ChatReceived += text =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    ShowHostChat(false);
+                    _hostChat.Panel.AddMessage(false, _hostViewerName ?? "Partner", text);
                 }));
                 if (op == null) return;
             };
@@ -868,6 +1006,62 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             else
                 _elevatedStatusText.Text = "Admin prompts & lock screen: on (starts with the next sharing session).";
             _elevatedToggleBtn.Content = installed ? "Turn off" : "Turn on";
+
+            if (_unattendedStatusText == null) return;
+            bool unattended = !_smokeTestMode && UnattendedConfig.Exists();
+            _unattendedStatusText.Text = unattended
+                ? "Unattended access: on. Connect from anywhere with this PC's ID and your password, even after a restart and with OneLink closed."
+                : "Unattended access: off. Set a permanent password to reach this PC when nobody is at it.";
+            _unattendedSetupBtn.Content = unattended ? "Change password" : "Set up";
+            _unattendedOffBtn.Visibility = unattended ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private async void UnattendedSetup_Click(object sender, RoutedEventArgs e)
+        {
+            await RunUnattendedChangeAsync(() =>
+                HostServiceManager.RequestUnattendedSetupAsync(_myPartnerId, GetEffectiveRelayUrl(), GetEffectiveRelaySecret()),
+                UnattendedConfig.Exists() ? "Changed the unattended access password." : "Turned on unattended access.");
+        }
+
+        private async void UnattendedOff_Click(object sender, RoutedEventArgs e)
+        {
+            var answer = MessageBox.Show(
+                "Turn off unattended access? This PC can then only be reached with the Session PIN while OneLink is open.\n\n" +
+                "Windows will ask for administrator rights.",
+                "Unattended access", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (answer != MessageBoxResult.Yes) return;
+            await RunUnattendedChangeAsync(HostServiceManager.RequestUnattendedOffAsync, "Turned off unattended access.");
+        }
+
+        /// <summary>Runs an elevated unattended-access change. The helper restarts, so hosting is restarted around it.</summary>
+        private async Task RunUnattendedChangeAsync(Func<Task<string>> change, string doneMessage)
+        {
+            _unattendedSetupBtn.IsEnabled = false;
+            _unattendedOffBtn.IsEnabled = false;
+            _elevatedToggleBtn.IsEnabled = false;
+            bool wasSharing = _screenHost != null && _screenHost.IsRunning;
+
+            StopHostAutoLoop();
+            CloseSessionBar();
+            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+
+            string error = await change();
+            if (error == null) await Task.Delay(2500); // the helper restarts its agent
+            _elevatedNote = null;
+            _unattendedSetupBtn.IsEnabled = true;
+            _unattendedOffBtn.IsEnabled = true;
+            _elevatedToggleBtn.IsEnabled = true;
+
+            if (error != null && error != "Cancelled.")
+                MessageBox.Show(error, "Unattended access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetStatus(error == null ? doneMessage : "Unattended access: " + error);
+
+            if (wasSharing)
+            {
+                await TryStartScreenHostAsync(false);
+                StartHostAutoLoop();
+            }
+            RefreshElevatedHelperUi();
         }
 
         private async void ToggleElevatedHelper_Click(object sender, RoutedEventArgs e)
@@ -883,6 +1077,13 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     "  • use programs running as administrator,\n" +
                     "  • see the lock screen, unlock this PC and press Ctrl+Alt+Del.\n\n" +
                     "It does nothing when OneLink is closed or sharing is stopped. Windows will ask for administrator rights.\n\nTurn it on?",
+                    "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return;
+            }
+            else if (UnattendedConfig.Exists())
+            {
+                var answer = MessageBox.Show(
+                    "Turning off the helper also turns off unattended access, so this PC can then only be reached with the Session PIN while OneLink is open.\n\nTurn it off?",
                     "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (answer != MessageBoxResult.Yes) return;
             }
@@ -915,10 +1116,66 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             RefreshElevatedHelperUi();
         }
 
+        private void SetPrivacyMode(IRemoteHost host, bool on)
+        {
+            if (!on)
+            {
+                if (_privacy != null)
+                {
+                    _privacy.Dispose();
+                    _privacy = null;
+                    host.SendNotice("Privacy mode is off. The screen on the partner PC is visible again.");
+                    SetStatus("Privacy mode off.");
+                }
+                return;
+            }
+            if (_privacy != null || !host.IsViewerConnected) return;
+            string error;
+            _privacy = PrivacyMode.TryStart(out error);
+            host.SendNotice(_privacy != null
+                ? "Privacy mode is on: the partner PC's screen is black and its own mouse and keyboard are ignored."
+                : error);
+            SetStatus(_privacy != null ? "Privacy mode on (requested by the remote viewer)." : "Privacy mode refused: " + error);
+        }
+
+        private void ShowHostChat(bool activate)
+        {
+            if (_hostChat == null)
+            {
+                _hostChat = new HostChatWindow(_hostViewerName ?? "partner");
+                _hostChat.Panel.SendRequested += text =>
+                {
+                    var host = _screenHost;
+                    if (host == null || !host.IsViewerConnected) { _hostChat.Panel.AddNotice("Nobody is connected."); return; }
+                    host.SendChat(text);
+                    _hostChat.Panel.AddMessage(true, null, ChatCodec.Clean(text));
+                };
+                _hostChat.Closed += (s, e) => _hostChat = null;
+                _hostChat.ShowActivated = activate;
+                _hostChat.Show();
+            }
+            else if (activate)
+            {
+                _hostChat.Activate();
+            }
+        }
+
         private void ShowSessionBar(string viewerName)
         {
             CloseSessionBar();
+            _hostViewerName = viewerName;
             _sessionBar = new HostSessionBar(viewerName);
+            _sessionBar.ChatRequested += () => ShowHostChat(true);
+            _sessionBar.PauseInputRequested += paused =>
+            {
+                if (_screenHost != null) _screenHost.SetInputPaused(paused);
+                SetStatus(paused ? "Paused the partner's mouse and keyboard." : "Gave the partner back mouse and keyboard control.");
+            };
+            _sessionBar.PermissionsChanged += (clipboard, files) =>
+            {
+                if (_screenHost != null) _screenHost.SetTransferPermissions(clipboard, files);
+                SetStatus("Partner may use: " + (clipboard ? "clipboard" : "no clipboard") + ", " + (files ? "file transfer" : "no file transfer") + ".");
+            };
             _sessionBar.StopRequested += async () =>
             {
                 if (_screenHost != null)
@@ -957,6 +1214,19 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             }
         }
 
+        /// <summary>Lets the user pick a .onelinkrec file (starting in Videos\OneLink Recordings) and plays it.</summary>
+        internal static void PickAndPlayRecording(Window owner)
+        {
+            string folder = SessionRecordingWriter.DefaultFolder();
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Open a OneLink recording",
+                Filter = "OneLink recordings (*.onelinkrec)|*.onelinkrec|All files (*.*)|*.*",
+                InitialDirectory = System.IO.Directory.Exists(folder) ? folder : Environment.GetFolderPath(Environment.SpecialFolder.MyVideos)
+            };
+            if (dlg.ShowDialog(owner) == true) RecordingPlayerWindow.TryOpen(owner, dlg.FileName);
+        }
+
         internal static void OpenFolder(string folder)
         {
             try
@@ -969,6 +1239,12 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
         private void CloseSessionBar()
         {
+            if (_privacy != null) { _privacy.Dispose(); _privacy = null; } // never outlive the session
+            if (_annotation != null) { _annotation.Close(); _annotation = null; }
+            if (_hostChat != null)
+            {
+                try { _hostChat.Panel.AddNotice("Session ended."); } catch { }
+            }
             if (_sessionBar != null)
             {
                 try { _sessionBar.Close(); } catch { }
@@ -992,7 +1268,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 _screenHost = null;
                 UpdateHostPills(false, "Stopped");
                 _hostToggleBtn.Content = "Start Sharing";
-                _hostStatusHint.Text = "Remote control sharing paused.";
+                _hostStatusHint.Text = UnattendedConfig.Exists()
+                    ? "PIN sharing paused. Unattended access stays on (your password still works)."
+                    : "Remote control sharing paused.";
                 SetStatus("Stopped remote control sharing.");
                 return;
             }
@@ -1087,9 +1365,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 return;
             }
 
-            if (!RemoteProtocol.IsValidPin(pin))
+            bool isPin = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.SessionPin;
+            if (isPin ? !RemoteProtocol.IsValidPin(pin) : pin.Length < RemoteProtocol.MinUnattendedPasswordLength)
             {
-                MessageBox.Show("Enter the 6-digit Session Password (PIN) shown on the remote PC.", "PIN Required", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Enter the 6-digit Session PIN shown on the remote PC, or its unattended access password.", "PIN Required", MessageBoxButton.OK, MessageBoxImage.Information);
                 _partnerPinInput.Focus();
                 return;
             }
@@ -1109,6 +1388,37 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     partnerId,
                     pin,
                     Environment.MachineName);
+                bool isPassword = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.UnattendedPassword;
+                bool remember = isPassword && _rememberPasswordCheck.IsChecked == true;
+                DateTime? connectedAt = null;
+                string via = isPassword ? "password" : "pin";
+                string shownId = RemoteProtocol.FormatPartnerId(partnerId);
+                viewer.Closed += (s2, e2) =>
+                {
+                    if (connectedAt.HasValue)
+                        LogConnection("out", shownId, via, "ended", (int)(DateTime.UtcNow - connectedAt.Value).TotalSeconds);
+                };
+                viewer.Authenticated += remoteName =>
+                {
+                    if (!connectedAt.HasValue) LogConnection("out", shownId, via, "connected", 0);
+                    connectedAt = DateTime.UtcNow;
+                    AddressBookStore.RecordConnection(_addressBook, partnerId, remoteName, DateTime.UtcNow);
+                    _addressBookStore.Save(_addressBook);
+                    if (remember)
+                    {
+                        try { CredentialVault.SaveOneLinkPassword(partnerId, pin); }
+                        catch (Exception ex) { SetStatus("Could not remember the password: " + ex.Message); }
+                    }
+                    RefreshAddressBookUi();
+                };
+                viewer.MacAddressesReceived += macs =>
+                {
+                    AddressBookEntry known = AddressBookStore.Find(_addressBook, partnerId);
+                    if (known == null) return;
+                    known.MacAddresses = macs;
+                    _addressBookStore.Save(_addressBook);
+                    RefreshAddressBookUi();
+                };
                 viewer.Show();
                 SetStatus("Opened internet remote control session for " + RemoteProtocol.FormatPartnerId(partnerId) + ".");
             }
@@ -1116,6 +1426,273 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 MessageBox.Show("Could not open remote viewer:\n\n" + ex.Message, "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        // ------------------------------------------------------------------ connection history
+
+        private static void LogConnection(string direction, string peer, string via, string ev, int seconds)
+        {
+            ConnectionLog.Append(ConnectionLog.UserLogPath, new ConnectionLogEntry
+            {
+                Utc = DateTime.UtcNow,
+                Direction = direction,
+                Peer = peer,
+                Via = via,
+                Event = ev,
+                Seconds = seconds
+            });
+        }
+
+        private void ShowConnectionHistory()
+        {
+            var w = new Window
+            {
+                Title = "OneLink connection history",
+                Width = 560,
+                Height = 520,
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = UiTheme.BgCanvas
+            };
+            var stack = new StackPanel { Margin = new Thickness(18) };
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Sessions to and from this PC, newest first. Unattended sessions are recorded by the background helper, so they're listed even when OneLink was closed.",
+                Foreground = UiTheme.TextMuted,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            });
+            List<ConnectionLogEntry> entries = ConnectionLog.ReadAll(300);
+            if (entries.Count == 0)
+                stack.Children.Add(new TextBlock { Text = "No sessions yet.", Foreground = UiTheme.TextSecondary });
+            foreach (ConnectionLogEntry entry in entries)
+            {
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var when = new TextBlock
+                {
+                    Text = entry.Utc.ToLocalTime().ToString("d MMM HH:mm"),
+                    Foreground = UiTheme.TextMuted,
+                    FontSize = 12,
+                    Width = 96
+                };
+                DockPanel.SetDock(when, Dock.Left);
+                row.Children.Add(when);
+                bool alert = entry.Event == "wrong-credential" || entry.Event == "restart";
+                row.Children.Add(new TextBlock
+                {
+                    Text = (entry.Direction == "in" ? "⬇ " : "⬆ ") + entry.Describe(),
+                    Foreground = alert ? UiTheme.AccentAmberText : UiTheme.TextPrimary,
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                stack.Children.Add(row);
+            }
+            w.Content = new ScrollViewer { Content = stack, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            w.ShowDialog();
+        }
+
+        // ------------------------------------------------------------------ address book
+
+        private void RefreshAddressBookUi()
+        {
+            if (_addressBookPanel == null) return;
+            _addressBookPanel.Children.Clear();
+            _addressBookEmptyText.Visibility = _addressBook.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            foreach (AddressBookEntry entry in _addressBook)
+                _addressBookPanel.Children.Add(BuildAddressBookRow(entry));
+        }
+
+        private UIElement BuildAddressBookRow(AddressBookEntry entry)
+        {
+            bool hasPassword = !_smokeTestMode && CredentialVault.HasOneLinkPassword(entry.PartnerId);
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var star = UiTheme.CreateGhostButton(entry.Favorite ? "★" : "☆");
+            star.FontSize = 15;
+            star.Padding = new Thickness(6, 2, 6, 2);
+            star.Foreground = entry.Favorite ? UiTheme.AccentAmberText : UiTheme.TextMuted;
+            star.ToolTip = entry.Favorite ? "Remove from favorites" : "Add to favorites";
+            star.Click += (s, e) =>
+            {
+                entry.Favorite = !entry.Favorite;
+                AddressBookStore.Sort(_addressBook);
+                _addressBookStore.Save(_addressBook);
+                RefreshAddressBookUi();
+            };
+            Grid.SetColumn(star, 0);
+            grid.Children.Add(star);
+
+            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) };
+            text.Children.Add(new TextBlock
+            {
+                Text = entry.DisplayName,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiTheme.TextPrimary,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            string sub = entry.DisplayId;
+            if (entry.LastConnectedUtc > DateTime.MinValue) sub += "  ·  " + FormatLastUsed(entry.LastConnectedUtc);
+            if (hasPassword) sub += "  ·  password saved";
+            text.Children.Add(new TextBlock { Text = sub, FontSize = 11.5, Foreground = UiTheme.TextMuted });
+            Grid.SetColumn(text, 1);
+            grid.Children.Add(text);
+
+            var connect = UiTheme.CreateSecondaryButton("Connect");
+            connect.FontSize = 12;
+            connect.Padding = new Thickness(10, 4, 10, 4);
+            connect.Click += (s, e) => ConnectToAddressBookEntry(entry);
+            Grid.SetColumn(connect, 2);
+            grid.Children.Add(connect);
+
+            var more = UiTheme.CreateGhostButton("⋯");
+            more.FontSize = 14;
+            more.Padding = new Thickness(8, 2, 8, 2);
+            more.Margin = new Thickness(4, 0, 0, 0);
+            more.ToolTip = "Rename, forget password, remove";
+            var menu = new ContextMenu();
+            var rename = new MenuItem { Header = "Rename..." };
+            rename.Click += (s, e) => RenameAddressBookEntry(entry);
+            menu.Items.Add(rename);
+            if (hasPassword)
+            {
+                var forget = new MenuItem { Header = "Forget saved password" };
+                forget.Click += (s, e) =>
+                {
+                    CredentialVault.DeleteOneLinkPassword(entry.PartnerId);
+                    SetStatus("Forgot the saved password for " + entry.DisplayName + ".");
+                    RefreshAddressBookUi();
+                };
+                menu.Items.Add(forget);
+            }
+            if (entry.CanWake)
+            {
+                var wake = new MenuItem { Header = "Wake up (Wake-on-LAN)" };
+                wake.Click += (s, e) => WakeAddressBookEntry(entry);
+                menu.Items.Insert(0, wake);
+            }
+            var remove = new MenuItem { Header = "Remove from list" };
+            remove.Click += (s, e) =>
+            {
+                CredentialVault.DeleteOneLinkPassword(entry.PartnerId);
+                _addressBook.Remove(entry);
+                _addressBookStore.Save(_addressBook);
+                RefreshAddressBookUi();
+            };
+            menu.Items.Add(remove);
+            more.ContextMenu = menu;
+            more.Click += (s, e) => { menu.PlacementTarget = more; menu.IsOpen = true; };
+            Grid.SetColumn(more, 3);
+            grid.Children.Add(more);
+
+            var row = new Border
+            {
+                Background = UiTheme.BgInput,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 6, 8, 6),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = grid,
+                ToolTip = "Double-click to connect"
+            };
+            row.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) ConnectToAddressBookEntry(entry); };
+            return row;
+        }
+
+        private static string FormatLastUsed(DateTime utc)
+        {
+            TimeSpan ago = DateTime.UtcNow - utc;
+            if (ago.TotalMinutes < 1) return "just now";
+            if (ago.TotalHours < 1) return (int)ago.TotalMinutes + " min ago";
+            if (ago.TotalDays < 1) return (int)ago.TotalHours + " h ago";
+            if (ago.TotalDays < 2) return "yesterday";
+            return utc.ToLocalTime().ToString("d MMM");
+        }
+
+        /// <summary>Fills in the ID (and a saved password). Connects at once when a password is saved.</summary>
+        private void ConnectToAddressBookEntry(AddressBookEntry entry)
+        {
+            _partnerIdInput.Text = entry.DisplayId;
+            string saved;
+            if (CredentialVault.TryGetOneLinkPassword(entry.PartnerId, out saved))
+            {
+                _partnerPinInput.Text = saved;
+                ConnectToPartner_Click(this, new RoutedEventArgs());
+                _partnerPinInput.Clear(); // don't leave the password on screen
+                return;
+            }
+            _partnerPinInput.Clear();
+            _partnerPinInput.Focus();
+            SetStatus("Enter the PIN or password for " + entry.DisplayName + ", then click Connect.");
+        }
+
+        private void RenameAddressBookEntry(AddressBookEntry entry)
+        {
+            string name = PromptForText("Rename computer", "Name for " + entry.DisplayId + ":", entry.DisplayName);
+            if (name == null) return;
+            AddressBookStore.Rename(entry, name);
+            _addressBookStore.Save(_addressBook);
+            RefreshAddressBookUi();
+        }
+
+        private void WakeAddressBookEntry(AddressBookEntry entry)
+        {
+            try
+            {
+                int sent = WakeOnLan.Send(entry.MacAddresses);
+                SetStatus(sent > 0
+                    ? "Sent a wake-up signal to " + entry.DisplayName + ". It works when that PC is on the same network as this one and has Wake-on-LAN turned on. Give it a minute, then connect."
+                    : "Could not send a wake-up signal (no usable network).");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Could not send a wake-up signal: " + ex.Message);
+            }
+        }
+
+        /// <summary>Small modal text prompt. Returns null when cancelled.</summary>
+        private string PromptForText(string title, string label, string initial)
+        {
+            var w = new Window
+            {
+                Title = title,
+                Width = 380,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var stack = new StackPanel { Margin = new Thickness(20) };
+            var box = UiTheme.CreateTextBox();
+            box.Text = initial ?? "";
+            box.MaxLength = AddressBookStore.MaxNameLength;
+            stack.Children.Add(UiTheme.WrapField(label, box));
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = UiTheme.CreateSecondaryButton("Cancel");
+            cancel.Padding = new Thickness(12, 6, 12, 6);
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            cancel.IsCancel = true;
+            var ok = UiTheme.CreatePrimaryButton("Save");
+            ok.Padding = new Thickness(12, 6, 12, 6);
+            ok.IsDefault = true;
+            string result = null;
+            ok.Click += (s, e) => { result = box.Text; w.Close(); };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(ok);
+            stack.Children.Add(buttons);
+            w.Content = stack;
+            w.Loaded += (s, e) => { box.Focus(); box.SelectAll(); };
+            w.ShowDialog();
+            return result;
         }
 
         // =========================================================================

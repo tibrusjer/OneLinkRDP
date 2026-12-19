@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>OneLink Web Viewer</title>
+<style>
+  :root { --bg:#0B1120; --card:#151F32; --input:#0A101D; --border:#263449; --text:#F8FAFC; --muted:#8B9BB4; --blue:#2563EB; --red:#EF4444; --amber:#F59E0B; --green:#10B981; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.45 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; }
+  #login { max-width:420px; margin:8vh auto; padding:28px; background:var(--card); border:1px solid var(--border); border-radius:14px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; font-size:13px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:14px 0 5px; }
+  input { width:100%; padding:10px 12px; font-size:16px; color:var(--text); background:var(--input); border:1px solid var(--border); border-radius:8px; outline:none; }
+  input:focus { border-color:#3B82F6; }
+  button { font:inherit; color:var(--text); background:#233044; border:1px solid #364761; border-radius:8px; padding:7px 12px; cursor:pointer; white-space:nowrap; }
+  button:hover { background:#30415A; }
+  button.primary { background:var(--blue); border-color:var(--blue); width:100%; margin-top:20px; padding:11px; font-weight:600; }
+  button.danger { background:#B91C1C; border-color:#B91C1C; }
+  button.on { background:var(--blue); border-color:var(--blue); }
+  details { margin-top:16px; color:var(--muted); font-size:12px; }
+  #error { color:#FCA5A5; margin-top:14px; min-height:1em; }
+  .note { color:var(--muted); font-size:12px; margin-top:18px; }
+  #session { display:none; position:fixed; inset:0; flex-direction:column; }
+  #bar { display:flex; gap:6px; align-items:center; padding:6px 8px; background:#111827; border-bottom:1px solid var(--border); overflow-x:auto; flex:none; }
+  #status { color:var(--muted); font-size:12px; margin-right:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #stage { position:relative; flex:1; overflow:hidden; background:#05080F; touch-action:none; }
+  #screen { position:absolute; left:0; top:0; image-rendering:auto; cursor:default; }
+  #cursor { position:absolute; width:14px; height:20px; pointer-events:none; display:none; }
+  #overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:20px; background:rgba(5,8,15,.92); }
+  #overlay b { font-size:18px; margin-bottom:6px; }
+  #notice { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); background:#172540; border:1px solid var(--border); border-radius:8px; padding:7px 12px; font-size:13px; display:none; max-width:90%; }
+  #kbd { position:absolute; left:-1000px; top:0; width:10px; height:10px; opacity:0; }
+  select { font:inherit; color:var(--text); background:#233044; border:1px solid #364761; border-radius:8px; padding:6px; }
+</style>
+</head>
+<body>
+<div id="login">
+  <h1>OneLink Web Viewer</h1>
+  <p class="sub">Control a PC running OneLink from this browser. Nothing to install.</p>
+  <form id="form" autocomplete="off">
+    <label for="pid">Partner ID</label>
+    <input id="pid" inputmode="numeric" placeholder="123 456 789" required>
+    <label for="cred">Session PIN or unattended password</label>
+    <input id="cred" type="password" required>
+    <details><summary>Relay</summary>
+      <label for="relay">Relay address</label>
+      <input id="relay" placeholder="wss://relay.example.com/ws">
+    </details>
+    <button class="primary" id="go" type="submit">Connect</button>
+    <div id="error"></div>
+  </form>
+  <p class="note">End-to-end encrypted: the PIN or password never leaves this page, and the relay only passes encrypted data along. Relays that need a relay secret can't be used from a browser.</p>
+</div>
+
+<div id="session">
+  <div id="bar">
+    <span id="status">Connecting...</span>
+    <select id="monitors" style="display:none" title="Monitor"></select>
+    <button id="btnKbd" title="Show the on-screen keyboard (phones and tablets)">Keyboard</button>
+     <button id="btnClip" title="Send this device's copied text to the partner PC's clipboard">Paste text</button>
+    <button id="btnFile" title="Send files to the partner PC (they arrive in its Downloads\OneLink Received folder)">Send file</button>
+    <input id="filePick" type="file" multiple style="display:none">
+    <button id="btnChat" title="Send a message to the person at the partner PC">Chat</button>
+    <button id="btnWin" title="Press the Windows key">Win</button>
+    <button id="btnCad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
+    <button id="btnView" title="Only watch: send no mouse or keyboard">View only</button>
+    <button id="btnFull" title="Full screen">Full screen</button>
+    <button id="btnClose" class="danger">Disconnect</button>
+  </div>
+  <div id="stage">
+    <canvas id="screen"></canvas>
+    <svg id="cursor" viewBox="0 0 14 20"><path d="M1,1 L1,18 L5.5,14 L12,14 Z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
+    <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+    <div id="notice"></div>
+    <div id="overlay"><b id="ovTitle">Connecting...</b><span id="ovSub"></span></div>
+  </div>
+</div>
+
+<script src="onelink-core.js"></script>
+<script>
+'use strict';
+const C = window.OneLinkCore;
+const $ = (id) => document.getElementById(id);
+const sameOriginRelay = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+$('relay').value = localStorage.getItem('onelink.relay') || (location.protocol.startsWith('http') ? sameOriginRelay : 'wss://relay.limadd.com/ws');
+$('pid').value = new URLSearchParams(location.hash.slice(1)).get('id') || localStorage.getItem('onelink.lastId') || '';
+
+let ws = null, cipher = null, hs = null, authed = false, viewOnly = false, closedByUser = false;
+let canvas = $('screen'), ctx = canvas.getContext('2d'), awaitingKey = false, chain = Promise.resolve();
+let lastMove = 0;
+
+function overlay(title, sub) { $('overlay').style.display = title ? 'flex' : 'none'; $('ovTitle').textContent = title || ''; $('ovSub').textContent = sub || ''; }
+let noticeTimer;
+function notice(text) { const n = $('notice'); n.textContent = text; n.style.display = 'block'; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => n.style.display = 'none', 8000); }
+let failed = false;
+function fail(msg) {
+  if (closedByUser || failed) return;
+  failed = true;
+  try { ws && ws.close(); } catch (_) {}
+  ws = null; cipher = null; authed = false;
+  $('session').style.display = 'none'; $('login').style.display = 'block';
+  $('error').textContent = msg; $('go').disabled = false;
+}
+
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('error').textContent = '';
+  const id = C.digits($('pid').value), cred = $('cred').value;
+  if (id.length !== 9) { $('error').textContent = 'The Partner ID has 9 digits.'; return; }
+  if (!cred) { $('error').textContent = 'Type the session PIN or the unattended password.'; return; }
+  let relay = $('relay').value.trim();
+  if (!/^wss?:\/\//.test(relay)) { $('error').textContent = 'The relay address starts with wss://'; return; }
+  if (!/\/ws$/.test(relay)) relay = relay.replace(/\/+$/, '') + '/ws';
+  localStorage.setItem('onelink.relay', $('relay').value.trim());
+  localStorage.setItem('onelink.lastId', id);
+  $('go').disabled = true;
+  closedByUser = false; failed = false; authed = false; cipher = null;
+  $('login').style.display = 'none'; $('session').style.display = 'flex';
+  overlay('Connecting...', 'Checking the PIN securely. This takes a moment.');
+  try {
+    hs = await C.ViewerHandshake.create(id, cred);
+    $('cred').value = '';
+    ws = new WebSocket(relay + '?role=client&room=' + encodeURIComponent(await C.roomToken(id)));
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { overlay('Waiting for the partner PC...', 'Verifying the PIN end to end.'); ws.send(hs.firstMessage()); };
+    ws.onerror = () => {};
+    // Through the same queue as messages, so a refusal that arrived just before the close is shown instead.
+    ws.onclose = () => { chain = chain.then(() => fail(authed ? 'The connection to the partner PC ended.' : 'Could not reach the partner PC. Check the Partner ID, and that OneLink is running and sharing there.')); };
+    ws.onmessage = (ev) => { chain = chain.then(() => onFrame(ev.data)).catch((err) => fail(err.message || String(err))); };
+    $('status').textContent = 'ID ' + id.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3') + ' · E2E AES-256';
+  } catch (err) { fail(err.message || String(err)); }
+};
+
+async function send(type, payload) { if (ws && cipher && ws.readyState === 1) ws.send(await cipher.encrypt(type, payload)); }
+const sendCmd = (cmd, extra) => send(C.T.ControlCommand, extra ? Uint8Array.of(cmd, ...extra) : Uint8Array.of(cmd));
+
+async function onFrame(data) {
+  if (typeof data === 'string') {
+    if (data.includes('auth_locked')) throw new Error('Too many wrong attempts for this Partner ID. Wait a while and try again.');
+    if (data.includes('peer_left')) throw new Error(authed ? 'The partner PC disconnected.' : 'The partner PC refused the PIN or password, or disconnected.');
+    return;
+  }
+  const f = new Uint8Array(data);
+  if (!cipher) {
+    const r = await hs.handle(f);
+    if (r.skip) return;
+    if (r.error) {
+      const m = { WrongPin: 'Wrong PIN or password.', LockedOut: 'Too many wrong attempts. Try again in ' + r.retryAfter + ' s.',
+        CredentialNotAvailable: hs.password ? 'Unattended access is not turned on for that PC.' : 'That PC is not sharing with a PIN right now.', Protocol: 'The partner PC runs an incompatible OneLink version.' };
+      throw new Error(m[r.error] || 'The partner PC refused the connection.');
+    }
+    if (r.reply) ws.send(r.reply);
+    if (r.cipher) { cipher = r.cipher; hs = null; await send(C.T.AuthHello, C.utf8('Web viewer (' + (navigator.platform || 'browser') + ')')); overlay('Waiting for approval...', 'The person at the partner PC may need to accept.'); }
+    return;
+  }
+  const pkt = await cipher.decrypt(f);
+  if (!pkt) throw new Error('Received a tampered or replayed packet. The session was closed for your safety.');
+  const p = pkt.payload;
+  switch (pkt.type) {
+    case C.T.AuthResult: {
+      const msg = C.text(p.subarray(1));
+      if (p[0] !== 1) throw new Error(msg || 'The partner PC declined.');
+      authed = true;
+      document.title = (msg || 'OneLink') + ' · OneLink Web Viewer';
+      $('status').textContent = (msg ? msg + ' · ' : '') + $('status').textContent;
+      overlay('Waiting for the screen...', '');
+      await sendCmd(C.CMD.EnableRegionUpdates);
+      break;
+    }
+    case C.T.TotpRequired: {
+      const code = prompt('Enter the 6-digit code from your authenticator app:');
+      const clean = C.digits(code);
+      if (!code || clean.length !== 6) throw new Error('Connection cancelled.');
+      await send(C.T.TotpCode, C.utf8(clean));
+      break;
+    }
+    case C.T.ScreenUpdate: if (authed) await drawUpdate(C.decodeScreenUpdate(p)); break;
+    case C.T.ScreenFrame: if (authed) await drawFrame(C.decodeScreenFrame(p)); break;
+    case C.T.MonitorList: showMonitors(C.decodeMonitorList(p)); break;
+    case C.T.ClipboardText: if (authed) onHostClipboard(C.text(p)); break;
+    case C.T.FileOffer: case C.T.FileChunk: case C.T.FileComplete: case C.T.FileCancel: if (authed) await onFilePacket(pkt.type, C.decodeFile(pkt.type, p)); break;
+    case C.T.HostNotice: if (authed) notice('Partner PC: ' + C.text(p)); break;
+    case C.T.ChatMessage: if (authed && p.length) { notice('Message from the partner PC: ' + C.text(p)); if (navigator.vibrate) navigator.vibrate(80); } break;
+    case C.T.Disconnect: throw new Error('The partner PC ended the session.');
+  }
+}
+
+async function decodeJpeg(bytes) { return createImageBitmap(new Blob([bytes], { type: 'image/jpeg' })); }
+function resize(w, h) { if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; layout(); } }
+async function drawUpdate(u) {
+  if (!u) return;
+  if (u.keyframe) { resize(u.canvasWidth, u.canvasHeight); awaitingKey = false; }
+  else if (canvas.width !== u.canvasWidth || canvas.height !== u.canvasHeight) {
+    if (!awaitingKey) { awaitingKey = true; await sendCmd(C.CMD.RequestKeyframe); }
+    return;
+  }
+  const imgs = await Promise.all(u.regions.map((r) => decodeJpeg(r.jpeg).catch(() => null)));
+  u.regions.forEach((r, i) => { if (imgs[i]) { ctx.drawImage(imgs[i], r.x, r.y, r.w, r.h); imgs[i].close(); } });
+  const cur = $('cursor');
+  if (u.cursorVisible) {
+    const b = canvas.getBoundingClientRect(), st = $('stage').getBoundingClientRect();
+    cur.style.left = (b.left - st.left + u.cursorX / 65535 * b.width) + 'px';
+    cur.style.top = (b.top - st.top + u.cursorY / 65535 * b.height) + 'px';
+    cur.style.display = 'block';
+  } else cur.style.display = 'none';
+  overlay(null);
+}
+async function drawFrame(fr) {
+  if (!fr) return;
+  const img = await decodeJpeg(fr.jpeg).catch(() => null);
+  if (!img) return;
+  resize(img.width, img.height); ctx.drawImage(img, 0, 0); img.close();
+  $('cursor').style.display = 'none';
+  overlay(null);
+}
+function layout() {
+  const st = $('stage').getBoundingClientRect();
+  if (!canvas.width || !st.width) return;
+  const s = Math.min(st.width / canvas.width, st.height / canvas.height);
+  const w = canvas.width * s, h = canvas.height * s;
+  Object.assign(canvas.style, { width: w + 'px', height: h + 'px', left: (st.width - w) / 2 + 'px', top: (st.height - h) / 2 + 'px' });
+}
+window.addEventListener('resize', layout);
+function showMonitors(ml) {
+  const sel = $('monitors');
+  if (!ml || ml.monitors.length < 2) { sel.style.display = 'none'; return; }
+  sel.innerHTML = '';
+  ml.monitors.forEach((m) => { const o = document.createElement('option'); o.value = m.index; o.textContent = 'Monitor ' + (m.index + 1) + (m.primary ? ' (main)' : '') + ' ' + m.width + 'x' + m.height; sel.appendChild(o); });
+  sel.value = ml.active; sel.style.display = '';
+}
+$('monitors').onchange = () => { sendCmd(C.CMD.SelectMonitor, [+$('monitors').value]); };
+
+// ---- mouse and touch ----
+function norm(e) {
+  const b = canvas.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)), y = Math.min(1, Math.max(0, (e.clientY - b.top) / b.height));
+  return [Math.round(x * 65535), Math.round(y * 65535)];
+}
+const mouse = (action, e, wheel) => { if (!authed || viewOnly) return; const [x, y] = norm(e); send(C.T.MouseEvent, C.encodeMouse(action, x, y, wheel || 0)); };
+const DOWN = [C.MOUSE.LeftDown, C.MOUSE.MiddleDown, C.MOUSE.RightDown], UP = [C.MOUSE.LeftUp, C.MOUSE.MiddleUp, C.MOUSE.RightUp];
+let touch = null; // touch: tap = click, long press = right click, drag = left drag
+const stage = $('stage');
+stage.addEventListener('contextmenu', (e) => e.preventDefault());
+stage.addEventListener('pointerdown', (e) => {
+  if (e.target === $('kbd')) return;
+  e.preventDefault();
+  if (e.pointerType === 'touch') {
+    touch = { e, moved: false, dragging: false, timer: setTimeout(() => { if (touch && !touch.moved) { mouse(C.MOUSE.Move, e); mouse(C.MOUSE.RightDown, e); mouse(C.MOUSE.RightUp, e); touch.done = true; } }, 600) };
+    return;
+  }
+  stage.setPointerCapture(e.pointerId);
+  mouse(C.MOUSE.Move, e); if (DOWN[e.button] !== undefined) mouse(DOWN[e.button], e);
+});
+stage.addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'touch') {
+    if (!touch || touch.done) return;
+    const dx = e.clientX - touch.e.clientX, dy = e.clientY - touch.e.clientY;
+    if (!touch.moved && dx * dx + dy * dy > 100) { touch.moved = true; clearTimeout(touch.timer); touch.dragging = true; mouse(C.MOUSE.Move, touch.e); mouse(C.MOUSE.LeftDown, touch.e); }
+    if (touch.dragging) mouse(C.MOUSE.Move, e);
+    return;
+  }
+  const now = performance.now(); if (now - lastMove < 30) return; lastMove = now;
+  mouse(C.MOUSE.Move, e);
+});
+stage.addEventListener('pointerup', (e) => {
+  if (e.pointerType === 'touch') {
+    if (!touch) return;
+    clearTimeout(touch.timer);
+    if (touch.dragging) mouse(C.MOUSE.LeftUp, e);
+    else if (!touch.done) { mouse(C.MOUSE.Move, e); mouse(C.MOUSE.LeftDown, e); mouse(C.MOUSE.LeftUp, e); }
+    touch = null; return;
+  }
+  if (UP[e.button] !== undefined) mouse(UP[e.button], e);
+});
+stage.addEventListener('wheel', (e) => { e.preventDefault(); mouse(C.MOUSE.Wheel, e, e.deltaY > 0 ? -120 : 120); }, { passive: false });
+
+// ---- keyboard ----
+const key = (up, vk) => { if (authed && !viewOnly && vk) send(C.T.KeyEvent, C.encodeKey(up, vk)); };
+function onKey(e, up) {
+  if (!authed || $('session').style.display === 'none') return;
+  if (e.target === $('kbd') && (e.key === 'Unidentified' || e.keyCode === 229)) return; // phone keyboards: use 'input'
+  const vk = C.vkFromCode(e.code);
+  if (!vk) return;
+  e.preventDefault();
+  key(up, vk);
+}
+document.addEventListener('keydown', (e) => onKey(e, false));
+document.addEventListener('keyup', (e) => onKey(e, true));
+// Phone keyboards send text, not key codes: type it with the US layout's keys.
+// Shifted character -> the unshifted key it is on (US layout).
+const SHIFTED = { '~': '`', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0', '_': '-', '+': '=',
+  '{': '[', '}': ']', '|': '\\', ':': ';', '"': '\'', '<': ',', '>': '.', '?': '/' };
+const BASE = { '`': 0xC0, '-': 0xBD, '=': 0xBB, '[': 0xDB, ']': 0xDD, '\\': 0xDC, ';': 0xBA, '\'': 0xDE, ',': 0xBC, '.': 0xBE, '/': 0xBF };
+function typeChar(ch) {
+  let shift = false, vk = 0;
+  if (/[a-z]/.test(ch)) vk = ch.toUpperCase().charCodeAt(0);
+  else if (/[A-Z]/.test(ch)) { vk = ch.charCodeAt(0); shift = true; }
+  else if (/[0-9]/.test(ch)) vk = ch.charCodeAt(0);
+  else if (ch === ' ') vk = 0x20;
+  else if (ch === '\n') vk = 0x0D;
+  else if (BASE[ch]) vk = BASE[ch];
+  else if (SHIFTED[ch]) { const p = SHIFTED[ch]; shift = true; vk = /[0-9]/.test(p) ? p.charCodeAt(0) : BASE[p]; }
+  if (!vk) return;
+  if (shift) key(false, 0xA0);
+  key(false, vk); key(true, vk);
+  if (shift) key(true, 0xA0);
+}
+const kbd = $('kbd');
+kbd.addEventListener('input', (e) => {
+  if (e.inputType === 'deleteContentBackward') { key(false, 8); key(true, 8); }
+  else if (e.data) for (const ch of e.data) typeChar(ch);
+  else if (e.inputType === 'insertLineBreak') typeChar('\n');
+  kbd.value = '';
+});
+$('btnKbd').onclick = () => { kbd.focus(); };
+
+// ---- clipboard ----
+let hostClip = '';
+async function onHostClipboard(text) {
+  if (!text) return;
+  hostClip = text;
+  try { await navigator.clipboard.writeText(text); notice('Copied text from the partner PC to this device.'); }
+  catch (_) { notice('The partner PC copied text. Tap here to copy it to this device.'); $('notice').onclick = async () => { try { await navigator.clipboard.writeText(hostClip); notice('Copied.'); } catch (_) { prompt('Copy this text:', hostClip); } }; }
+}
+$('btnClip').onclick = async () => {
+  let text = null;
+  try { text = await navigator.clipboard.readText(); } catch (_) {}
+  if (!text) text = prompt('Text to put on the partner PC\'s clipboard (then press Ctrl+V there):');
+  if (!text) return;
+  if (C.utf8(text).length > 1024 * 1024) { notice('That text is too long (1 MB at most).'); return; }
+  await send(C.T.ClipboardText, C.utf8(text));
+  notice('Text is on the partner PC\'s clipboard. Press Ctrl+V there to paste it.');
+};
+
+// ---- files ----
+const MAX_BROWSER_FILE = 512 * 1024 * 1024; // the page holds a file in memory
+let nextFileId = 1 + Math.floor(Math.random() * 1000000);
+const outgoing = new Map(), incoming = new Map();
+const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+async function waitForBuffer() { while (ws && ws.bufferedAmount > 4 * 1048576) await new Promise((r) => setTimeout(r, 50)); }
+async function sendFile(file) {
+  if (!authed) return;
+  if (file.size > MAX_BROWSER_FILE) { notice(file.name + ' is too big to send from a browser (512 MB at most). Use the OneLink app.'); return; }
+  const id = (nextFileId++) >>> 0, job = { cancelled: false };
+  outgoing.set(id, job);
+  try {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const hash = await C.sha256(data);
+    await send(C.T.FileOffer, C.encodeFileOffer(id, data.length, file.name));
+    let last = 0;
+    for (let off = 0; off < data.length; off += C.FILE_CHUNK) {
+      if (job.cancelled || !authed) return;
+      await send(C.T.FileChunk, C.encodeFileChunk(id, off, data.subarray(off, Math.min(data.length, off + C.FILE_CHUNK))));
+      await waitForBuffer();
+      if (performance.now() - last > 500) { last = performance.now(); notice('Sending ' + file.name + ': ' + Math.floor(off * 100 / data.length) + '%'); }
+    }
+    await send(C.T.FileComplete, C.encodeFileComplete(id, hash));
+    notice('Sent ' + file.name + ' (' + mb(data.length) + ') to Downloads\\OneLink Received on the partner PC.');
+  } catch (err) { notice('Could not send ' + file.name + ': ' + (err.message || err)); }
+  finally { outgoing.delete(id); }
+}
+$('btnFile').onclick = () => $('filePick').click();
+$('filePick').onchange = async () => { const files = Array.from($('filePick').files); $('filePick').value = ''; for (const f of files) await sendFile(f); };
+stage.addEventListener('dragover', (e) => e.preventDefault());
+stage.addEventListener('drop', async (e) => { e.preventDefault(); for (const f of Array.from(e.dataTransfer.files || [])) await sendFile(f); });
+
+async function onFilePacket(type, m) {
+  if (!m) return;
+  if (type === C.T.FileOffer) {
+    if (m.size > MAX_BROWSER_FILE) { await send(C.T.FileCancel, C.encodeFileCancel(m.id, true, 'Too big for the browser viewer (512 MB at most).')); notice(m.name + ' is too big to receive in a browser.'); return; }
+    incoming.set(m.id, { name: C.safeFileName(m.name), size: m.size, buf: new Uint8Array(m.size), got: 0, last: 0 });
+    notice('Receiving ' + C.safeFileName(m.name) + ' (' + mb(m.size) + ')...');
+  } else if (type === C.T.FileChunk) {
+    const f = incoming.get(m.id);
+    if (!f) return;
+    if (m.offset !== f.got || m.offset + m.data.length > f.size) { incoming.delete(m.id); await send(C.T.FileCancel, C.encodeFileCancel(m.id, true, 'Out-of-order data.')); notice('Receiving ' + f.name + ' failed.'); return; }
+    f.buf.set(m.data, m.offset); f.got += m.data.length;
+    if (performance.now() - f.last > 500) { f.last = performance.now(); notice('Receiving ' + f.name + ': ' + Math.floor(f.got * 100 / Math.max(1, f.size)) + '%'); }
+  } else if (type === C.T.FileComplete) {
+    const f = incoming.get(m.id);
+    if (!f) return;
+    incoming.delete(m.id);
+    const hash = await C.sha256(f.buf);
+    if (f.got !== f.size || hash.some((b, i) => b !== m.sha256[i])) { notice(f.name + ' arrived damaged and was thrown away.'); return; }
+    const url = URL.createObjectURL(new Blob([f.buf]));
+    const a = document.createElement('a'); a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    notice('Received ' + f.name + ' (' + mb(f.size) + '). Your browser saved it to its downloads.');
+  } else if (type === C.T.FileCancel) {
+    const out = outgoing.get(m.id); if (out) out.cancelled = true;
+    const f = incoming.get(m.id); incoming.delete(m.id);
+    notice('File transfer stopped' + (f ? ' (' + f.name + ')' : '') + (m.reason ? ': ' + m.reason : '.'));
+  }
+}
+
+// ---- chat ----
+$('btnChat').onclick = async () => {
+  const text = (prompt('Message to the person at the partner PC:') || '').replace(/[\u0000-\u0008\u000B-\u001F]/g, '').trim();
+  if (!text) return;
+  await send(C.T.ChatMessage, C.utf8(text.slice(0, 2000)));
+  notice('You: ' + text.slice(0, 200));
+};
+
+// ---- toolbar ----
+$('btnWin').onclick = () => sendCmd(C.CMD.WinKey);
+$('btnCad').onclick = () => sendCmd(C.CMD.SecureAttention);
+$('btnView').onclick = () => { viewOnly = !viewOnly; $('btnView').classList.toggle('on', viewOnly); notice(viewOnly ? 'View only: your mouse and keyboard are not sent.' : 'You control the partner PC again.'); };
+$('btnFull').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else $('session').requestFullscreen().catch(() => {}); };
+document.addEventListener('fullscreenchange', () => setTimeout(layout, 100));
+$('btnClose').onclick = async () => { closedByUser = true; try { await send(C.T.Disconnect, new Uint8Array(0)); } catch (_) {} try { ws.close(); } catch (_) {} authed = false; cipher = null; $('session').style.display = 'none'; $('login').style.display = 'block'; $('go').disabled = false; };
+</script>
+</body>
+</html>

@@ -23,7 +23,54 @@ namespace SecureRdpManager
         FileComplete = 11,  // Either side: uint32 id, 32-byte SHA-256 of the whole file
         FileCancel = 12,    // Either side: uint32 id, byte direction, UTF-8 reason
         ScreenUpdate = 13,  // Host -> Viewer: changed regions only (see ScreenUpdate / PacketCodec.EncodeScreenUpdate)
-        MonitorList = 14    // Host -> Viewer: monitors the host can share + which one is active
+        MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
+        // 15-31 are used by game mode (video, sound, direct link, controllers).
+        ChatMessage = 32,   // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
+        HostNotice = 33,    // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
+        TotpRequired = 34,  // Host -> Viewer: unattended access also needs an authenticator code (answer with TotpCode)
+        TotpCode = 35,      // Viewer -> Host: 6-digit authenticator code, ASCII
+        HostMacAddresses = 36, // Host -> Viewer after login: comma-separated MACs for Wake-on-LAN
+        SystemInfo = 37,    // Host -> Viewer, answer to RequestSystemInfo: "label TAB value" lines (see SystemInfo.cs)
+        Annotation = 38,    // Viewer -> Host: drawing on the host's screen (see AnnotationCodec)
+        ShellOutput = 39,   // Host -> Viewer: UTF-8 text the remote command prompt printed
+        ShellInput = 40,    // Viewer -> Host: one UTF-8 command line
+        ShellClosed = 41    // Host -> Viewer: the command prompt ended or was refused (UTF-8 reason)
+    }
+
+    /// <summary>Chat messages: plain UTF-8 text, at most <see cref="MaxChars"/> characters, no control characters.</summary>
+    public static class ChatCodec
+    {
+        public const int MaxChars = 2000;
+
+        public static byte[] Encode(string text)
+        {
+            string clean = Clean(text);
+            if (clean.Length == 0) throw new ArgumentException("Empty chat message.");
+            return Encoding.UTF8.GetBytes(clean);
+        }
+
+        public static bool TryDecode(byte[] payload, out string text)
+        {
+            text = null;
+            if (payload == null || payload.Length == 0 || payload.Length > MaxChars * 4) return false;
+            try { text = Clean(new UTF8Encoding(false, true).GetString(payload)); }
+            catch { return false; }
+            return text.Length > 0;
+        }
+
+        /// <summary>Trims, drops control characters (keeps line breaks and tabs) and caps the length.</summary>
+        public static string Clean(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var sb = new StringBuilder(Math.Min(text.Length, MaxChars));
+            foreach (char c in text)
+            {
+                if (char.IsControl(c) && c != '\n' && c != '\t') continue;
+                if (sb.Length >= MaxChars) break;
+                sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
     }
 
     /// <summary>First byte of a ControlCommand payload.</summary>
@@ -40,6 +87,20 @@ namespace SecureRdpManager
         public const byte SelectMonitor = 0x11;
         /// <summary>Ctrl+Alt+Del. Only hosts running the OneLink background helper can act on it; older hosts ignore it.</summary>
         public const byte SecureAttention = 0x12;
+        // 0x13-0x1F are used by game mode.
+        /// <summary>Restart the remote PC. Hosts only do it for unattended-password sessions, so the viewer can reconnect.</summary>
+        public const byte RestartHost = 0x20;
+        /// <summary>Privacy mode: black out the remote PC's own screen and ignore its local mouse/keyboard (unattended sessions only).</summary>
+        public const byte PrivacyOn = 0x21;
+        public const byte PrivacyOff = 0x22;
+        /// <summary>The viewer started / stopped recording the session (on the viewer's PC). The host shows it.</summary>
+        public const byte RecordingStarted = 0x23;
+        public const byte RecordingStopped = 0x24;
+        /// <summary>Viewer asks for the host's system info (packet 37 answers).</summary>
+        public const byte RequestSystemInfo = 0x25;
+        /// <summary>Open / close a command prompt on the host (unattended-password sessions only, runs as the signed-in user).</summary>
+        public const byte ShellOpen = 0x26;
+        public const byte ShellClose = 0x27;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>
@@ -151,6 +212,35 @@ namespace SecureRdpManager
         {
             string d = NormalizeDigits(raw);
             return d.Length >= 4 && d.Length <= 12;
+        }
+
+        /// <summary>
+        /// A session PIN is digits only (spaces and dashes allowed). Anything else is an unattended password,
+        /// which must contain a letter or symbol, so the two can never be confused.
+        /// </summary>
+        public static CredentialKind ClassifyCredential(string raw)
+        {
+            string t = (raw ?? "").Trim();
+            foreach (char c in t)
+            {
+                if (!(c >= '0' && c <= '9') && c != ' ' && c != '-') return CredentialKind.UnattendedPassword;
+            }
+            return CredentialKind.SessionPin;
+        }
+
+        public const int MinUnattendedPasswordLength = 8;
+        public const int MaxUnattendedPasswordLength = 128;
+
+        /// <summary>Returns null if the password is acceptable, otherwise a message for the user.</summary>
+        public static string ValidateUnattendedPassword(string password)
+        {
+            string p = password ?? "";
+            if (p.Length != p.Trim().Length) return "The password can't start or end with a space.";
+            if (p.Length < MinUnattendedPasswordLength) return "Use at least " + MinUnattendedPasswordLength + " characters.";
+            if (p.Length > MaxUnattendedPasswordLength) return "Use at most " + MaxUnattendedPasswordLength + " characters.";
+            if (ClassifyCredential(p) != CredentialKind.UnattendedPassword) return "Include at least one letter or symbol, so it can't be mistaken for a PIN.";
+            if (new HashSet<char>(p).Count < 4) return "That password is too easy to guess. Mix in more different characters.";
+            return null;
         }
 
         /// <summary>
@@ -409,6 +499,7 @@ namespace SecureRdpManager
         HostShare = 2,     // Host -> Viewer: pB (65 bytes)
         ViewerConfirm = 3, // Viewer -> Host: cA (32 bytes)
         HostConfirm = 4,   // Host -> Viewer: cB (32 bytes)
+        ViewerSharePassword = 5, // Viewer -> Host: pA (65 bytes), keyed with the unattended password instead of the PIN
         Error = 0x7F       // Host -> Viewer: byte HandshakeErrorCode, uint32 BE retry-after seconds (unauthenticated, informational)
     }
 
@@ -416,7 +507,16 @@ namespace SecureRdpManager
     {
         WrongPin = 1,
         LockedOut = 2,
-        Protocol = 3
+        Protocol = 3,
+        /// <summary>The host has no PIN (or no unattended password) set, so that kind of credential can't work.</summary>
+        CredentialNotAvailable = 4
+    }
+
+    /// <summary>What a viewer typed to get in: the temporary session PIN or the host's unattended password.</summary>
+    public enum CredentialKind
+    {
+        SessionPin,
+        UnattendedPassword
     }
 
     /// <summary>
@@ -442,11 +542,13 @@ namespace SecureRdpManager
 
         private readonly bool _isHost;
         private readonly Spake2 _spake;
+        private readonly CredentialKind _kind;
         private bool _finished;
 
-        private RemoteHandshake(bool isHost, string partnerId, BigInteger w)
+        private RemoteHandshake(bool isHost, string partnerId, BigInteger w, CredentialKind kind)
         {
             _isHost = isHost;
+            _kind = kind;
             string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
             if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
             _spake = new Spake2(!isHost,
@@ -465,21 +567,46 @@ namespace SecureRdpManager
             return Spake2.DerivePasswordScalar(cleanPin, cleanId);
         }
 
-        public static RemoteHandshake ForViewer(string partnerId, string sessionPin)
+        /// <summary>
+        /// Derives the scalar for an unattended password. Domain-separated from PINs, so a password can never
+        /// open a PIN session or the other way round.
+        /// </summary>
+        public static BigInteger DeriveUnattendedScalar(string partnerId, string password)
         {
-            return new RemoteHandshake(false, partnerId, DerivePinScalar(partnerId, sessionPin));
+            string cleanId = RemoteProtocol.NormalizeDigits(partnerId);
+            if (cleanId.Length != 9) throw new ArgumentException("Partner ID must be 9 digits.");
+            if (string.IsNullOrEmpty(password)) throw new ArgumentException("Password is empty.");
+            return Spake2.DerivePasswordScalar("unattended-password:" + password, cleanId);
+        }
+
+        /// <summary>Viewer side. A digits-only credential is the session PIN, anything else the unattended password.</summary>
+        public static RemoteHandshake ForViewer(string partnerId, string credential)
+        {
+            CredentialKind kind = RemoteProtocol.ClassifyCredential(credential);
+            BigInteger w = kind == CredentialKind.SessionPin
+                ? DerivePinScalar(partnerId, credential)
+                : DeriveUnattendedScalar(partnerId, credential);
+            return new RemoteHandshake(false, partnerId, w, kind);
         }
 
         public static RemoteHandshake ForHost(string partnerId, BigInteger pinScalar)
         {
-            return new RemoteHandshake(true, partnerId, pinScalar);
+            return new RemoteHandshake(true, partnerId, pinScalar, CredentialKind.SessionPin);
         }
+
+        public static RemoteHandshake ForHost(string partnerId, BigInteger scalar, CredentialKind kind)
+        {
+            return new RemoteHandshake(true, partnerId, scalar, kind);
+        }
+
+        public CredentialKind Kind { get { return _kind; } }
 
         /// <summary>Viewer: first message.</summary>
         public byte[] CreateViewerShare()
         {
             if (_isHost) throw new InvalidOperationException("Host does not send ViewerShare.");
-            return Encode(HandshakeMessageType.ViewerShare, _spake.MyShare);
+            return Encode(_kind == CredentialKind.UnattendedPassword ? HandshakeMessageType.ViewerSharePassword : HandshakeMessageType.ViewerShare,
+                _spake.MyShare);
         }
 
         /// <summary>Host: handles ViewerShare and returns HostShare. False on malformed input.</summary>
@@ -561,6 +688,18 @@ namespace SecureRdpManager
             code = (HandshakeErrorCode)body[0];
             uint s = ((uint)body[1] << 24) | ((uint)body[2] << 16) | ((uint)body[3] << 8) | body[4];
             retryAfterSeconds = (int)Math.Min(s, int.MaxValue);
+            return true;
+        }
+
+        /// <summary>
+        /// True when the frame starts with the handshake magic, whatever its version. A binary frame without it
+        /// that reaches a viewer before the handshake is an encrypted packet the host sent to the previous viewer
+        /// just before that viewer left (the relay forwards it to whoever is in the room): skip it.
+        /// </summary>
+        public static bool HasHandshakeMagic(byte[] frame)
+        {
+            if (frame == null || frame.Length < 4) return false;
+            for (int i = 0; i < 4; i++) if (frame[i] != Magic[i]) return false;
             return true;
         }
 

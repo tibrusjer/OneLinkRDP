@@ -1,7 +1,7 @@
 # UAC prompts and the lock screen in Partner ID mode
 
-Status: **built, opt-in** (helper service + desktop agent). Unattended access after sign-out or a
-reboot is **not** part of it yet; see "Not covered yet" below.
+Status: **built, opt-in** (helper service + desktop agent). Unattended access (sign-in screen, after a
+restart, OneLink closed) builds on it; see [`unattended-access.md`](unattended-access.md).
 
 ## Why a normal program can't do it
 
@@ -69,9 +69,8 @@ before and the host card says why.
 
 ## Not covered yet
 
-- **Unattended access** at the sign-in screen, after sign-out or after a reboot. That needs the
-  service itself to hold the relay connection and a separate, strong unattended password (not the
-  6-digit PIN).
+- **Unattended access** at the sign-in screen, after sign-out or after a reboot: now built, see
+  [`unattended-access.md`](unattended-access.md).
 - **Session bar on the lock screen.** The bar is drawn by the window on the normal desktop.
 - **Proxies:** the agent runs as SYSTEM and doesn't see the user's proxy settings.
 - **Code signing / installer:** the helper is installed from the portable exe; an MSI and a signed

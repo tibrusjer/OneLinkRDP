@@ -197,7 +197,7 @@ namespace SecureRdpManager
             public SHA256 Hash;
         }
 
-        private readonly string _receiveFolder;
+        private volatile string _receiveFolder;
         private readonly Func<RemotePacketType, byte[], CancellationToken, Task> _send;
         private readonly object _lock = new object();
         private readonly Dictionary<uint, Incoming> _incoming = new Dictionary<uint, Incoming>();
@@ -214,7 +214,16 @@ namespace SecureRdpManager
             _send = send;
         }
 
-        public string ReceiveFolder { get { return _receiveFolder; } }
+        /// <summary>Where incoming files go. The unattended host changes it when someone signs in to the PC.</summary>
+        public string ReceiveFolder
+        {
+            get { return _receiveFolder; }
+            set
+            {
+                if (string.IsNullOrWhiteSpace(value)) throw new ArgumentException("Receive folder required.");
+                _receiveFolder = value;
+            }
+        }
 
         /// <summary>
         /// Optional: wraps every file-system call (open, create, rename, delete). The SYSTEM desktop agent
@@ -548,6 +557,12 @@ namespace SecureRdpManager
         /// <summary>Cancels every transfer in both directions (session ended). Partial files are deleted.</summary>
         public void CancelAll(string reason)
         {
+            CancelAll(reason, false);
+        }
+
+        /// <summary>Cancels every transfer; with <paramref name="notifyPeer"/> the other side is told why.</summary>
+        public void CancelAll(string reason, bool notifyPeer)
+        {
             List<Incoming> incoming;
             List<CancellationTokenSource> outgoing;
             lock (_lock)
@@ -555,7 +570,7 @@ namespace SecureRdpManager
                 incoming = new List<Incoming>(_incoming.Values);
                 outgoing = new List<CancellationTokenSource>(_outgoing.Values);
             }
-            foreach (var inc in incoming) AbortIncoming(inc, reason, false);
+            foreach (var inc in incoming) AbortIncoming(inc, reason, notifyPeer);
             foreach (var cts in outgoing)
             {
                 try { cts.Cancel(); } catch (ObjectDisposedException) { }

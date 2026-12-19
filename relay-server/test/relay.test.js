@@ -261,3 +261,20 @@ test('client join rate limit per IP', async (t) => {
   // No host online -> 404 for the allowed attempts, then 429.
   assert.deepStrictEqual(statuses, [404, 404, 404, 429]);
 });
+
+test('serves the browser viewer at /web/ with a strict content security policy', async (t) => {
+  const { port, child } = await startRelay({});
+  t.after(() => child.kill());
+  const page = await fetch(`http://127.0.0.1:${port}/web/`);
+  assert.strictEqual(page.status, 200);
+  assert.match(page.headers.get('content-security-policy') || '', /default-src 'none'/);
+  assert.strictEqual(page.headers.get('x-frame-options'), 'DENY');
+  assert.match(await page.text(), /OneLink Web Viewer/);
+  const js = await fetch(`http://127.0.0.1:${port}/web/onelink-core.js`);
+  assert.strictEqual(js.status, 200);
+  assert.match(js.headers.get('content-type') || '', /javascript/);
+  const redirect = await fetch(`http://127.0.0.1:${port}/web`, { redirect: 'manual' });
+  assert.strictEqual(redirect.status, 301);
+  const other = await fetch(`http://127.0.0.1:${port}/web/../server.js`);
+  assert.strictEqual(other.status, 404);
+});

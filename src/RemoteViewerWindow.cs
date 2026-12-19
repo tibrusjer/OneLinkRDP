@@ -12,6 +12,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace SecureRdpManager
 {
@@ -29,6 +30,11 @@ namespace SecureRdpManager
         private readonly string _roomToken;
         private readonly string _viewerName;
         private RemoteHandshake _handshake;
+        // Kept so the viewer can log in again by itself after restarting the remote PC.
+        private readonly string _credential;
+        private volatile bool _restartRequested;
+        private DateTime _reconnectDeadlineUtc;
+        private volatile bool _windowClosed;
         private volatile E2ESessionCipher _session;
 
         private ClientWebSocket _ws;
@@ -51,8 +57,25 @@ namespace SecureRdpManager
         private TextBlock _overlayTitle;
         private TextBlock _overlaySub;
         private Button _clipboardBtn;
+        private Button _chatBtn;
+        private volatile bool _viewOnly;
+        private bool _drawMode;
+        private bool _drawing;
+        private long _lastDrawFlush;
+        private readonly List<ushort> _pendingDraw = new List<ushort>();
+        private MenuItem _drawItem;
+        private ShellWindow _shellWindow;
+        private bool _privacyOn;
+        private ChatPanel _chatPanel;
+        private int _unreadChats;
         private Border _transferBar;
         private TextBlock _transferText;
+        private volatile SessionRecordingWriter _recorder;
+        private DispatcherTimer _recTimer;
+        private TextBlock _recIndicator;
+        private MenuItem _recItem;
+        private string _remoteName;
+        private string _lastRecordingPath;
 
         private volatile bool _authenticated;
         private readonly FileTransferManager _transfers;
@@ -66,6 +89,11 @@ namespace SecureRdpManager
         private long _bytesInWindow;
         private DateTime _statsWindowStart = DateTime.UtcNow;
 
+        /// <summary>The partner PC accepted us. Argument: its computer name. Raised on the UI thread.</summary>
+        public event Action<string> Authenticated;
+        /// <summary>The host's MAC addresses (for Wake-on-LAN), raised on the UI thread.</summary>
+        public event Action<List<string>> MacAddressesReceived;
+
         public RemoteViewerWindow(string primaryRelayUrl, string fallbackRelayUrl, string relaySecret, string partnerId, string sessionPin, string viewerName)
         {
             _primaryRelayUrl = primaryRelayUrl;
@@ -75,6 +103,7 @@ namespace SecureRdpManager
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _viewerName = string.IsNullOrWhiteSpace(viewerName) ? Environment.MachineName : viewerName.Trim();
             _handshake = RemoteHandshake.ForViewer(partnerId, sessionPin);
+            _credential = sessionPin;
             _transfers = new FileTransferManager(FileTransferManager.DefaultReceiveFolder(), SendEncryptedOrThrowAsync);
             _transfers.Progress += OnTransferProgress;
 
@@ -174,12 +203,87 @@ namespace SecureRdpManager
             sendFilesBtn.Click += (s, e) => PickAndSendFiles();
             rightBtns.Children.Add(sendFilesBtn);
 
-            var winKeyBtn = UiTheme.CreateSecondaryButton("Win Key");
-            winKeyBtn.Padding = new Thickness(10, 5, 10, 5);
-            winKeyBtn.FontSize = 12;
-            winKeyBtn.Margin = new Thickness(0, 0, 6, 0);
-            winKeyBtn.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
-            rightBtns.Children.Add(winKeyBtn);
+            _chatBtn = UiTheme.CreateSecondaryButton("Chat");
+            _chatBtn.Padding = new Thickness(10, 5, 10, 5);
+            _chatBtn.FontSize = 12;
+            _chatBtn.Margin = new Thickness(0, 0, 6, 0);
+            _chatBtn.ToolTip = "Chat with the person at the partner PC";
+            _chatBtn.Click += (s, e) => ToggleChat(_chatPanel.Visibility != Visibility.Visible);
+            rightBtns.Children.Add(_chatBtn);
+
+            // Less common actions live in a "More" menu to keep the toolbar short
+            bool unattendedSession = RemoteProtocol.ClassifyCredential(_credential) == CredentialKind.UnattendedPassword;
+            var moreMenu = new ContextMenu();
+
+            var viewOnlyItem = new MenuItem { Header = "View only (send no mouse or keyboard)", IsCheckable = true };
+            viewOnlyItem.Click += (s, e) => { _viewOnly = viewOnlyItem.IsChecked; };
+            moreMenu.Items.Add(viewOnlyItem);
+
+            var winKeyItem = new MenuItem { Header = "Press the Windows key" };
+            winKeyItem.Click += (s, e) => SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.WinKey });
+            moreMenu.Items.Add(winKeyItem);
+
+            _drawItem = new MenuItem { Header = "Draw on the partner's screen", IsCheckable = true };
+            _drawItem.Click += (s, e) => SetDrawMode(_drawItem.IsChecked);
+            moreMenu.Items.Add(_drawItem);
+            var clearDrawItem = new MenuItem { Header = "Clear drawings" };
+            clearDrawItem.Click += (s, e) => SendDrawing(AnnotationOp.Clear, null);
+            moreMenu.Items.Add(clearDrawItem);
+
+            var shellItem = new MenuItem
+            {
+                Header = unattendedSession ? "Command prompt on the partner PC..." : "Command prompt (needs the unattended password)",
+                IsEnabled = unattendedSession
+            };
+            shellItem.Click += (s, e) => OpenRemoteShell();
+            moreMenu.Items.Add(shellItem);
+
+            var infoItem = new MenuItem { Header = "System info of the partner PC..." };
+            infoItem.Click += (s, e) =>
+            {
+                if (!_authenticated) return;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestSystemInfo });
+            };
+            moreMenu.Items.Add(infoItem);
+
+            _recItem = new MenuItem { Header = "Record this session", IsCheckable = true };
+            _recItem.Click += (s, e) => { if (_recItem.IsChecked) StartRecording(); else StopRecording(null); };
+            moreMenu.Items.Add(_recItem);
+            var playItem = new MenuItem { Header = "Open a recording..." };
+            playItem.Click += (s, e) => MainWindow.PickAndPlayRecording(this);
+            moreMenu.Items.Add(playItem);
+
+            moreMenu.Items.Add(new Separator());
+
+            var privacyItem = new MenuItem
+            {
+                Header = unattendedSession ? "Privacy mode (black out the partner's screen)" : "Privacy mode (needs the unattended password)",
+                IsCheckable = true,
+                IsEnabled = unattendedSession
+            };
+            privacyItem.Click += (s, e) =>
+            {
+                _privacyOn = privacyItem.IsChecked;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand,
+                    new byte[] { _privacyOn ? RemoteControlCommand.PrivacyOn : RemoteControlCommand.PrivacyOff });
+            };
+            moreMenu.Items.Add(privacyItem);
+
+            var restartItem = new MenuItem
+            {
+                Header = unattendedSession ? "Restart the partner PC and reconnect" : "Restart the partner PC (needs the unattended password)",
+                IsEnabled = unattendedSession
+            };
+            restartItem.Click += (s, e) => RequestRemoteRestart();
+            moreMenu.Items.Add(restartItem);
+
+            var moreBtn = UiTheme.CreateSecondaryButton("More ▾");
+            moreBtn.Padding = new Thickness(10, 5, 10, 5);
+            moreBtn.FontSize = 12;
+            moreBtn.Margin = new Thickness(0, 0, 6, 0);
+            moreBtn.ContextMenu = moreMenu;
+            moreBtn.Click += (s, e) => { moreMenu.PlacementTarget = moreBtn; moreMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; moreMenu.IsOpen = true; };
+            rightBtns.Children.Add(moreBtn);
 
             var casBtn = UiTheme.CreateSecondaryButton("Ctrl+Alt+Del");
             casBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -222,6 +326,17 @@ namespace SecureRdpManager
                 Margin = new Thickness(10, 0, 0, 0)
             };
             leftInfo.Children.Add(_statsText);
+            _recIndicator = new TextBlock
+            {
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiTheme.AccentRedText,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+                Visibility = Visibility.Collapsed,
+                ToolTip = "This session is being recorded on this PC. More \u25BE \u2192 Stop recording."
+            };
+            leftInfo.Children.Add(_recIndicator);
             dock.Children.Add(leftInfo);
             bar.Child = dock;
             Grid.SetRow(bar, 0);
@@ -232,8 +347,11 @@ namespace SecureRdpManager
             _screenImage = new Image
             {
                 Stretch = Stretch.Fill,
-                Cursor = Cursors.Arrow
+                Cursor = Cursors.Arrow,
+                Focusable = true
             };
+            // Clicking the remote screen takes the keyboard back from the chat box
+            _screenImage.PreviewMouseDown += (s, e) => { if (!_screenImage.IsKeyboardFocused) Keyboard.Focus(_screenImage); };
             RenderOptions.SetBitmapScalingMode(_screenImage, BitmapScalingMode.HighQuality);
 
             _screenImage.MouseMove += OnImageMouseMove;
@@ -303,8 +421,22 @@ namespace SecureRdpManager
             _overlayPanel.Child = ovStack;
             canvasGrid.Children.Add(_overlayPanel);
 
-            Grid.SetRow(canvasGrid, 1);
-            root.Children.Add(canvasGrid);
+            // Screen on the left, chat (hidden until opened or a message arrives) on the right
+            var middle = new Grid();
+            middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            middle.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            middle.Children.Add(canvasGrid);
+            _chatPanel = new ChatPanel("Chat with " + _partnerId) { Width = 300, Visibility = Visibility.Collapsed };
+            _chatPanel.SendRequested += text =>
+            {
+                if (!_authenticated) { _chatPanel.AddNotice("Not connected."); return; }
+                SendPacketFireAndForget(RemotePacketType.ChatMessage, ChatCodec.Encode(text));
+                _chatPanel.AddMessage(true, null, ChatCodec.Clean(text));
+            };
+            Grid.SetColumn(_chatPanel, 1);
+            middle.Children.Add(_chatPanel);
+            Grid.SetRow(middle, 1);
+            root.Children.Add(middle);
 
             _transferBar = new Border
             {
@@ -318,11 +450,47 @@ namespace SecureRdpManager
             };
             _transferText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted };
             _transferBar.Child = _transferText;
-            _transferBar.MouseLeftButtonUp += (s, e) => MainWindow.OpenFolder(_transfers.ReceiveFolder);
+            _transferBar.MouseLeftButtonUp += (s, e) =>
+            {
+                if (_lastRecordingPath != null && _transferText.Text.StartsWith("Recording", StringComparison.Ordinal))
+                    MainWindow.OpenFolder(Path.GetDirectoryName(_lastRecordingPath));
+                else
+                    MainWindow.OpenFolder(_transfers.ReceiveFolder);
+            };
             Grid.SetRow(_transferBar, 2);
             root.Children.Add(_transferBar);
 
             Content = root;
+        }
+
+        private void ToggleChat(bool show)
+        {
+            _chatPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (show)
+            {
+                _unreadChats = 0;
+                _chatBtn.Content = "Chat";
+                _chatPanel.FocusInput();
+            }
+            else
+            {
+                Focus(); // keys go to the remote PC again
+            }
+        }
+
+        private void OnChatReceived(string text)
+        {
+            _chatPanel.AddMessage(false, "Partner", text);
+            if (_chatPanel.Visibility != Visibility.Visible)
+            {
+                // Open it so the message is seen, but don't steal the keyboard from the remote session
+                _chatPanel.Visibility = Visibility.Visible;
+            }
+            if (!_chatPanel.IsKeyboardFocusWithin)
+            {
+                _unreadChats++;
+                _chatBtn.Content = "Chat (" + _unreadChats + ")";
+            }
         }
 
         private async void StartSessionAsync()
@@ -348,18 +516,68 @@ namespace SecureRdpManager
             catch (TaskCanceledException) { }
             catch (Exception ex)
             {
-                var op = Dispatcher.BeginInvoke(new Action(() =>
+                if (!(_restartRequested && !_windowClosed && DateTime.UtcNow < _reconnectDeadlineUtc))
                 {
-                    SetStatusPill("● Disconnected", false);
-                    UpdateOverlay("Connection Closed", ex.Message);
-                }));
-                if (op == null) return;
+                    _restartRequested = false;
+                    var op = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        SetStatusPill("● Disconnected", false);
+                        UpdateOverlay("Connection Closed", ex.Message);
+                    }));
+                    if (op == null) return;
+                }
             }
             finally
             {
                 _authenticated = false;
                 _transfers.CancelAll("Session ended.");
             }
+
+            if (_restartRequested && !_windowClosed)
+            {
+                if (DateTime.UtcNow >= _reconnectDeadlineUtc)
+                {
+                    _restartRequested = false;
+                    SetStatusPill("● Disconnected", false);
+                    UpdateOverlay("Remote PC didn't come back", "It hasn't reconnected within " + (int)ReconnectWindow.TotalMinutes +
+                        " minutes. Close this window and connect again later.");
+                    return;
+                }
+                SetStatusPill("● Reconnecting...", false);
+                UpdateOverlay("Waiting for the remote PC to restart", "Reconnecting automatically. This usually takes 1-3 minutes.");
+                ResetForReconnect();
+                try { await Task.Delay(10000); } catch { }
+                if (!_windowClosed) StartSessionAsync();
+            }
+        }
+
+        private static readonly TimeSpan ReconnectWindow = TimeSpan.FromMinutes(6);
+
+        private void RequestRemoteRestart()
+        {
+            if (!_authenticated) return;
+            var answer = MessageBox.Show(this,
+                "Restart the partner PC now?\n\nUnsaved work on that PC will be lost. OneLink reconnects with the same password when it's back.",
+                "Restart remote PC", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.Yes) return;
+            _restartRequested = true;
+            _reconnectDeadlineUtc = DateTime.UtcNow + ReconnectWindow;
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RestartHost });
+        }
+
+        /// <summary>Drops the old connection and keys, and prepares a fresh handshake with the same credential.</summary>
+        private void ResetForReconnect()
+        {
+            var shellWin = _shellWindow;
+            if (shellWin != null)
+                Dispatcher.BeginInvoke(new Action(() => { if (!shellWin.IsEnded) shellWin.MarkEnded("Disconnected from the partner PC."); }));
+            if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
+            if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
+            E2ESessionCipher old = _session;
+            _session = null;
+            if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
+            _handshake = RemoteHandshake.ForViewer(_partnerId, _credential);
+            _strayPreHandshakeFrames = 0;
         }
 
         private async Task<string> ConnectWithFallbackAsync(CancellationToken token)
@@ -477,6 +695,18 @@ namespace SecureRdpManager
                             throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
                         }
 
+                        SessionRecordingWriter recorder = _recorder;
+                        if (recorder != null && SessionRecordingWriter.IsRecordedType(type))
+                        {
+                            try { recorder.Write(type, payload); }
+                            catch (Exception recEx)
+                            {
+                                string why = recEx.Message;
+                                var recOp = Dispatcher.BeginInvoke(new Action(() => StopRecording("Recording stopped: " + why)));
+                                if (recOp == null) continue;
+                            }
+                        }
+
                         if (type == RemotePacketType.AuthResult)
                         {
                             bool ok = payload.Length > 0 && payload[0] == 1;
@@ -484,12 +714,16 @@ namespace SecureRdpManager
                             if (!ok)
                                 throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
                             _authenticated = true;
+                            _remoteName = msg;
+                            _restartRequested = false; // back after a restart (or a normal first login)
 
                             await Dispatcher.InvokeAsync(() =>
                             {
                                 Title = AppVersion.ProductName + " — " + (string.IsNullOrWhiteSpace(msg) ? _partnerId : msg) + " (" + _partnerId + ")";
                                 SetStatusPill("● Live (" + relayHost + ")", true);
                                 _overlayPanel.Visibility = Visibility.Collapsed;
+                                var h = Authenticated;
+                                if (h != null) { try { h(msg); } catch { } }
                             });
 
                             // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames
@@ -582,9 +816,76 @@ namespace SecureRdpManager
                         {
                             throw new IOException("Partner PC stopped the remote control session.");
                         }
+                        else if (type == RemotePacketType.TotpRequired && !_authenticated)
+                        {
+                            // Unattended access with a second factor: ask for the code from the authenticator app.
+                            string code = await Dispatcher.InvokeAsync(() =>
+                            {
+                                UpdateOverlay("Authenticator code needed", "Enter the 6-digit code from your authenticator app.");
+                                return PromptForTotpCode();
+                            });
+                            if (code == null) throw new IOException("Connection cancelled.");
+                            await Dispatcher.InvokeAsync(() => UpdateOverlay("Checking code...", "Verifying the authenticator code with the partner PC."));
+                            await SendEncryptedAsync(RemotePacketType.TotpCode, Encoding.ASCII.GetBytes(code), token).ConfigureAwait(false);
+                        }
                         else if (!_authenticated)
                         {
                             // Clipboard and files are only accepted once the host has approved the session.
+                        }
+                        else if (type == RemotePacketType.HostNotice)
+                        {
+                            string notice = payload.Length > 0 && payload.Length <= 1024 ? Encoding.UTF8.GetString(payload) : null;
+                            if (!string.IsNullOrWhiteSpace(notice))
+                            {
+                                bool restarting = notice.StartsWith("Restarting", StringComparison.Ordinal);
+                                if (!restarting) _restartRequested = false;
+                                var noticeOp = Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (restarting) UpdateOverlay("Remote PC is restarting", "OneLink reconnects automatically when it's back. This usually takes 1-3 minutes.");
+                                    else ShowHostNotice(notice);
+                                }));
+                                if (noticeOp == null) continue;
+                            }
+                        }
+                        else if (type == RemotePacketType.ShellOutput || type == RemotePacketType.ShellClosed)
+                        {
+                            string shellText = Encoding.UTF8.GetString(payload);
+                            bool closed = type == RemotePacketType.ShellClosed;
+                            var shellOp = Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                if (_shellWindow == null) return;
+                                if (closed) _shellWindow.MarkEnded(shellText);
+                                else _shellWindow.Append(shellText);
+                            }));
+                            if (shellOp == null) continue;
+                        }
+                        else if (type == RemotePacketType.SystemInfo)
+                        {
+                            List<KeyValuePair<string, string>> info = SystemInfo.Decode(payload);
+                            var infoOp = Dispatcher.BeginInvoke(new Action(() => ShowSystemInfo(info)));
+                            if (infoOp == null) continue;
+                        }
+                        else if (type == RemotePacketType.HostMacAddresses)
+                        {
+                            List<string> macs = WakeOnLan.DecodeList(payload);
+                            if (macs.Count > 0)
+                            {
+                                var macOp = Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    var h = MacAddressesReceived;
+                                    if (h != null) { try { h(macs); } catch { } }
+                                }));
+                                if (macOp == null) continue;
+                            }
+                        }
+                        else if (type == RemotePacketType.ChatMessage)
+                        {
+                            string chatText;
+                            if (ChatCodec.TryDecode(payload, out chatText))
+                            {
+                                var chatOp = Dispatcher.BeginInvoke(new Action(() => OnChatReceived(chatText)));
+                                if (chatOp == null) continue;
+                            }
                         }
                         else if (type == RemotePacketType.ClipboardText)
                         {
@@ -607,24 +908,42 @@ namespace SecureRdpManager
             }
         }
 
+        private const int MaxStrayPreHandshakeFrames = 32;
+        private int _strayPreHandshakeFrames;
+
         private async Task HandleHandshakeFrameAsync(byte[] raw, CancellationToken token)
         {
             HandshakeMessageType hsType;
             byte[] body;
             if (!RemoteHandshake.TryDecode(raw, out hsType, out body))
+            {
+                // A leftover encrypted packet meant for the viewer before us (it left just as we joined): skip a
+                // few of those. A real handshake frame we can't read means an incompatible version.
+                if (!RemoteHandshake.HasHandshakeMagic(raw) && ++_strayPreHandshakeFrames <= MaxStrayPreHandshakeFrames)
+                    return;
                 throw new IOException("The partner PC runs an incompatible OneLink version. Update both PCs to the latest version.");
+            }
 
             if (hsType == HandshakeMessageType.Error)
             {
                 HandshakeErrorCode code;
                 int retry;
                 RemoteHandshake.TryDecodeError(body, out code, out retry);
+                bool usedPassword = _handshake != null && _handshake.Kind == CredentialKind.UnattendedPassword;
                 if (code == HandshakeErrorCode.WrongPin)
-                    throw new IOException(retry > 0
-                        ? "Wrong Session PIN. Too many wrong attempts: try again in " + FormatWait(retry) + "."
-                        : "Wrong Session PIN — check the PIN shown on the partner PC.");
+                    throw new IOException(usedPassword
+                        ? (retry > 0
+                            ? "Wrong unattended password. Too many wrong attempts: try again in " + FormatWait(retry) + "."
+                            : "Wrong unattended password for this PC.")
+                        : (retry > 0
+                            ? "Wrong Session PIN. Too many wrong attempts: try again in " + FormatWait(retry) + "."
+                            : "Wrong Session PIN — check the PIN shown on the partner PC."));
                 if (code == HandshakeErrorCode.LockedOut)
-                    throw new IOException("Too many wrong PIN attempts. Try again in " + FormatWait(retry) + ".");
+                    throw new IOException("Too many wrong " + (usedPassword ? "passwords" : "PIN attempts") + ". Try again in " + FormatWait(retry) + ".");
+                if (code == HandshakeErrorCode.CredentialNotAvailable)
+                    throw new IOException(usedPassword
+                        ? "Unattended access isn't turned on for that PC. Use the Session PIN shown on it instead."
+                        : "That PC is only reachable with its unattended password right now (OneLink isn't sharing a PIN there).");
                 throw new IOException("The partner PC rejected the connection. Make sure both PCs run the latest OneLink version.");
             }
 
@@ -813,8 +1132,68 @@ namespace SecureRdpManager
             return true;
         }
 
+        // ---- REMOTE COMMAND PROMPT ----
+        private void OpenRemoteShell()
+        {
+            if (!_authenticated) return;
+            if (_shellWindow != null && !_shellWindow.IsEnded) { _shellWindow.Activate(); return; }
+            if (_shellWindow != null) _shellWindow.Close();
+            var w = new ShellWindow(this, "Command prompt: " + (string.IsNullOrWhiteSpace(_remoteName) ? _partnerId : _remoteName));
+            w.CommandEntered += line => SendPacketFireAndForget(RemotePacketType.ShellInput, Encoding.UTF8.GetBytes(line));
+            w.Closed += (s, e) =>
+            {
+                if (_shellWindow != w) return;
+                _shellWindow = null;
+                if (!w.IsEnded && _authenticated)
+                    SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.ShellClose });
+            };
+            _shellWindow = w;
+            w.Show();
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.ShellOpen });
+        }
+
+        // ---- DRAWING ON THE PARTNER'S SCREEN ----
+        private void SetDrawMode(bool on)
+        {
+            if (on && !_authenticated) on = false;
+            _drawMode = on;
+            if (_drawItem != null) _drawItem.IsChecked = on;
+            _screenImage.Cursor = on ? Cursors.Pen : Cursors.Arrow;
+            if (!on)
+            {
+                _drawing = false;
+                if (_screenImage.IsMouseCaptured) _screenImage.ReleaseMouseCapture();
+                SendDrawing(AnnotationOp.Clear, null);
+            }
+            else ShowHostNotice("Drawing: hold the left mouse button and draw. Your mouse doesn't control the partner PC until you turn drawing off (More \u25BE).");
+        }
+
+        private void SendDrawing(AnnotationOp op, List<ushort> points)
+        {
+            if (!_authenticated) return;
+            SendPacketFireAndForget(RemotePacketType.Annotation, AnnotationCodec.Encode(op, AnnotationCodec.DefaultColor, points));
+        }
+
+        private void FlushDrawing(AnnotationOp op)
+        {
+            if (_pendingDraw.Count == 0 && op != AnnotationOp.StrokeStart) return;
+            SendDrawing(op, new List<ushort>(_pendingDraw));
+            _pendingDraw.Clear();
+            _lastDrawFlush = Stopwatch.GetTimestamp();
+        }
+
         private void OnImageMouseMove(object sender, MouseEventArgs e)
         {
+            if (_drawMode)
+            {
+                ushort dx, dy;
+                if (!_drawing || !TryGetNormalizedMouse(e, out dx, out dy)) return;
+                _pendingDraw.Add(dx);
+                _pendingDraw.Add(dy);
+                if ((Stopwatch.GetTimestamp() - _lastDrawFlush) * 1000 / Stopwatch.Frequency >= 32 || _pendingDraw.Count >= AnnotationCodec.MaxPoints * 2)
+                    FlushDrawing(AnnotationOp.StrokePoints);
+                return;
+            }
             long now = Stopwatch.GetTimestamp();
             // Throttle move events to ~30/sec to keep internet latency snappy
             if ((now - _lastMoveTicks) * 1000 / Stopwatch.Frequency < 32) return;
@@ -830,6 +1209,17 @@ namespace SecureRdpManager
             Focus();
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
+            if (_drawMode)
+            {
+                if (e.ChangedButton != MouseButton.Left) return;
+                _drawing = true;
+                _screenImage.CaptureMouse();
+                _pendingDraw.Clear();
+                _pendingDraw.Add(nx);
+                _pendingDraw.Add(ny);
+                FlushDrawing(AnnotationOp.StrokeStart);
+                return;
+            }
 
             RemoteMouseAction act;
             if (e.ChangedButton == MouseButton.Left) act = RemoteMouseAction.LeftDown;
@@ -842,6 +1232,14 @@ namespace SecureRdpManager
 
         private void OnImageMouseUp(object sender, MouseButtonEventArgs e)
         {
+            if (_drawMode)
+            {
+                if (e.ChangedButton != MouseButton.Left || !_drawing) return;
+                _drawing = false;
+                FlushDrawing(AnnotationOp.StrokePoints);
+                if (_screenImage.IsMouseCaptured) _screenImage.ReleaseMouseCapture();
+                return;
+            }
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
 
@@ -856,6 +1254,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            if (_drawMode) return;
             ushort nx, ny;
             if (TryGetNormalizedMouse(e, out nx, out ny))
                 SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, nx, ny, e.Delta));
@@ -871,6 +1270,7 @@ namespace SecureRdpManager
                 return;
             }
             if (_overlayPanel.Visibility == Visibility.Visible) return;
+            if (_chatPanel != null && _chatPanel.IsKeyboardFocusWithin) return; // typing a chat message
 
             int vk = KeyInterop.VirtualKeyFromKey(key);
             if (vk > 0 && vk <= 0xFE)
@@ -883,6 +1283,7 @@ namespace SecureRdpManager
         private void OnViewerKeyUp(object sender, KeyEventArgs e)
         {
             if (_overlayPanel.Visibility == Visibility.Visible) return;
+            if (_chatPanel != null && _chatPanel.IsKeyboardFocusWithin) return;
             Key key = (e.Key == Key.System) ? e.SystemKey : e.Key;
             int vk = KeyInterop.VirtualKeyFromKey(key);
             if (vk > 0 && vk <= 0xFE)
@@ -933,9 +1334,64 @@ namespace SecureRdpManager
 
         private void SendPacketFireAndForget(RemotePacketType type, byte[] payload)
         {
+            if (_viewOnly && IsInputPacket(type, payload)) return;
             if (_ws == null || _ws.State != WebSocketState.Open || _cts == null || _cts.IsCancellationRequested) return;
             var token = _cts.Token;
             var unused = Task.Run(() => SendEncryptedAsync(type, payload, token), token);
+        }
+
+        private static bool IsInputPacket(RemotePacketType type, byte[] payload)
+        {
+            if (type == RemotePacketType.MouseEvent || type == RemotePacketType.KeyEvent) return true;
+            if (type != RemotePacketType.ControlCommand || payload == null || payload.Length == 0) return false;
+            byte cmd = payload[0];
+            return cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention;
+        }
+
+        /// <summary>One-line notice from the host in the bottom bar (no dialog, so it never interrupts).</summary>
+        /// <summary>Modal prompt for a 6-digit authenticator code. Returns null when cancelled.</summary>
+        private string PromptForTotpCode()
+        {
+            var w = new Window
+            {
+                Title = "Authenticator code",
+                Width = 360,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var stack = new StackPanel { Margin = new Thickness(20) };
+            var box = UiTheme.CreateTextBox();
+            box.MaxLength = 7;
+            stack.Children.Add(UiTheme.WrapField("Code from the authenticator app for " + _partnerId + ":", box));
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = UiTheme.CreateSecondaryButton("Cancel");
+            cancel.Padding = new Thickness(12, 6, 12, 6);
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            cancel.IsCancel = true;
+            var ok = UiTheme.CreatePrimaryButton("Connect");
+            ok.Padding = new Thickness(12, 6, 12, 6);
+            ok.IsDefault = true;
+            ok.IsEnabled = false;
+            box.TextChanged += (s, e) => { ok.IsEnabled = Totp.Normalize(box.Text) != null; };
+            string result = null;
+            ok.Click += (s, e) => { result = Totp.Normalize(box.Text); if (result != null) w.Close(); };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(ok);
+            stack.Children.Add(buttons);
+            w.Content = stack;
+            w.Loaded += (s, e) => box.Focus();
+            w.ShowDialog();
+            return result;
+        }
+
+        private void ShowHostNotice(string text)
+        {
+            _transferText.Text = "Partner PC: " + text;
+            _transferBar.Visibility = Visibility.Visible;
         }
 
         // ---- FILE TRANSFER ----
@@ -1043,8 +1499,117 @@ namespace SecureRdpManager
             }
         }
 
+        private void ShowSystemInfo(List<KeyValuePair<string, string>> info)
+        {
+            if (info.Count == 0) { ShowHostNotice("No system info was sent."); return; }
+            var w = new Window
+            {
+                Title = "System info: " + (string.IsNullOrWhiteSpace(_remoteName) ? _partnerId : _remoteName),
+                Width = 560,
+                SizeToContent = SizeToContent.Height,
+                MaxHeight = 700,
+                ResizeMode = ResizeMode.CanResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var grid = new Grid { Margin = new Thickness(20, 16, 20, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var text = new StringBuilder();
+            for (int i = 0; i < info.Count; i++)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var label = new TextBlock { Text = info[i].Key, Foreground = UiTheme.TextMuted, FontSize = 12.5, Margin = new Thickness(0, 3, 16, 3) };
+                var value = new TextBox
+                {
+                    Text = info[i].Value, IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent,
+                    Foreground = UiTheme.TextPrimary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 3)
+                };
+                Grid.SetRow(label, i); Grid.SetRow(value, i); Grid.SetColumn(value, 1);
+                grid.Children.Add(label); grid.Children.Add(value);
+                text.Append(info[i].Key).Append(": ").Append(info[i].Value).Append("\r\n");
+            }
+            var copy = UiTheme.CreateSecondaryButton("Copy all");
+            copy.Padding = new Thickness(12, 5, 12, 5);
+            copy.HorizontalAlignment = HorizontalAlignment.Right;
+            copy.Margin = new Thickness(20, 4, 20, 16);
+            copy.Click += (s, e) => { try { Clipboard.SetText(text.ToString()); } catch { } };
+            var stack = new StackPanel();
+            stack.Children.Add(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 600 });
+            stack.Children.Add(copy);
+            w.Content = stack;
+            w.Show();
+        }
+
+        // ---- SESSION RECORDING ----
+        private void StartRecording()
+        {
+            if (_recorder != null) return;
+            if (!_authenticated)
+            {
+                _recItem.IsChecked = false;
+                MessageBox.Show(this, "Wait until the session is live before recording.", "Record session", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            try
+            {
+                string path = SessionRecordingWriter.NewFilePath(SessionRecordingWriter.DefaultFolder(), _partnerId, DateTime.Now);
+                _recorder = new SessionRecordingWriter(path, _partnerId, _remoteName, DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                _recItem.IsChecked = false;
+                MessageBox.Show(this, "Could not start recording:\n\n" + ex.Message, "Record session", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            _recItem.IsChecked = true;
+            // A recording starts with a full picture; the host also gets told so it can show the person there.
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStarted });
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+            int seconds = 0;
+            _recTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _recTimer.Tick += (s, e) =>
+            {
+                SessionRecordingWriter rec = _recorder;
+                if (rec == null) return;
+                seconds++;
+                // A full picture every 30 s keeps seeking in the player quick.
+                if (seconds % 30 == 0)
+                    SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+                _recIndicator.Text = "\u25CF REC " + RecordingPlayerWindow.FormatTime(rec.Duration.TotalMilliseconds) +
+                                     "  " + (rec.BytesWritten / (1024.0 * 1024.0)).ToString("0.0") + " MB";
+            };
+            _recTimer.Start();
+            _recIndicator.Text = "\u25CF REC 0:00";
+            _recIndicator.Visibility = Visibility.Visible;
+        }
+
+        private void StopRecording(string reason)
+        {
+            SessionRecordingWriter rec = _recorder;
+            _recorder = null;
+            if (_recTimer != null) { _recTimer.Stop(); _recTimer = null; }
+            if (_recItem != null) _recItem.IsChecked = false;
+            if (_recIndicator != null) _recIndicator.Visibility = Visibility.Collapsed;
+            if (rec == null) return;
+            rec.Dispose();
+            if (!_windowClosed && _authenticated)
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStopped });
+            _lastRecordingPath = rec.FilePath;
+            if (!_windowClosed)
+            {
+                _transferText.Text = (reason ?? "Recording saved") + ": " + Path.GetFileName(rec.FilePath) + " (Videos\\OneLink Recordings)";
+                _transferBar.Visibility = Visibility.Visible;
+            }
+        }
+
         private void CleanupSession()
         {
+            StopRecording(null);
+            if (_shellWindow != null) { var sw = _shellWindow; _shellWindow = null; try { sw.Close(); } catch { } }
+            _windowClosed = true;
             _authenticated = false;
             _transfers.CancelAll("Viewer closed.");
             if (_clipboard != null) { _clipboard.Dispose(); _clipboard = null; }

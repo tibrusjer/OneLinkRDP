@@ -323,6 +323,7 @@ public static class TestRunner
             Assert(peerLeft, "Viewer is told peer_left when the host disconnects");
 
             RunLiveRemoteControlTests(liveRelayUrl, liveSecret);
+            RunLiveUnattendedTests(liveRelayUrl, liveSecret);
         }
 
         // 14. TeamViewer-style Partner ID, PIN, SPAKE2 + E2E session cipher, and PacketCodec tests
@@ -340,6 +341,9 @@ public static class TestRunner
             "Parsed 'ID: ... | PIN: ...' clipboard invite text cleanly");
 
         RunRemoteSecurityTests();
+        RunUnattendedTests();
+        RunAddressBookTests();
+        RunRecordingTests();
 
         byte[] mBytes = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Wheel, 32768, 16384, -120);
         RemoteMouseAction mAct; ushort mx, my; int mw;
@@ -825,6 +829,18 @@ public static class TestRunner
                ht == HandshakeMessageType.Error && RemoteHandshake.TryDecodeError(hb, out ec, out retry) &&
                ec == HandshakeErrorCode.LockedOut && retry == 120,
             "Handshake error message round-trips code and retry-after");
+        {
+            var k = new byte[32]; new Random(7).NextBytes(k);
+            byte[] stale;
+            using (var c = new E2ESessionCipher(k, new byte[32], true))
+                stale = c.EncryptPacket(RemotePacketType.HostMacAddresses, WakeOnLan.EncodeList(new[] { "00-1A-2B-3C-4D-5E" }));
+            byte[] futureVersion = RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, 1);
+            futureVersion[4] = 99;
+            Assert(!RemoteHandshake.HasHandshakeMagic(stale) && RemoteHandshake.HasHandshakeMagic(futureVersion) &&
+                   RemoteHandshake.HasHandshakeMagic(RemoteHandshake.EncodeError(HandshakeErrorCode.WrongPin, 0)) &&
+                   !RemoteHandshake.HasHandshakeMagic(null) && !RemoteHandshake.HasHandshakeMagic(new byte[] { 0x4F, 0x4C }),
+                "Viewer tells a leftover encrypted packet from a handshake frame of any version");
+        }
 
         // Host-side wrong-PIN limiter with a fake clock
         DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -850,6 +866,7 @@ public static class TestRunner
     {
         private readonly System.Net.WebSockets.ClientWebSocket _ws = new System.Net.WebSockets.ClientWebSocket();
         public readonly List<string> Texts = new List<string>();
+        public int StrayFramesSkipped;
 
         public static async Task<MockViewer> ConnectAsync(string relayUrl, string secret, string partnerId)
         {
@@ -903,6 +920,12 @@ public static class TestRunner
         await v.SendAsync(hs.CreateViewerShare()).ConfigureAwait(false);
         HandshakeMessageType t; byte[] body; HandshakeErrorCode code; int retry;
         byte[] msg = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+        // Like the real viewer: skip leftover encrypted packets meant for the viewer before us.
+        for (int stray = 0; msg != null && !RemoteHandshake.HasHandshakeMagic(msg) && stray < 32; stray++)
+        {
+            v.StrayFramesSkipped++;
+            msg = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+        }
         if (msg == null || !RemoteHandshake.TryDecode(msg, out t, out body)) return "no-host-share";
         if (t == HandshakeMessageType.Error) { RemoteHandshake.TryDecodeError(body, out code, out retry); return "error:" + code; }
         byte[] confirm;
@@ -978,6 +1001,665 @@ public static class TestRunner
         catch (Exception ex)
         {
             Assert(false, "Live remote-control tests threw: " + ex.Message);
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
+    // 18. Address book: recents and favorites
+    private static void RunAddressBookTests()
+    {
+        // Wake-on-LAN
+        byte[] wm = WakeOnLan.ParseMac("00:1a:2B-3c.4d5e");
+        Assert(wm != null && WakeOnLan.FormatMac(wm) == "00-1A-2B-3C-4D-5E", "MAC addresses parse in the usual spellings");
+        Assert(WakeOnLan.ParseMac("00-00-00-00-00-00") == null && WakeOnLan.ParseMac("FF-FF-FF-FF-FF-FF") == null &&
+               WakeOnLan.ParseMac("01-00-5E-00-00-01") == null && WakeOnLan.ParseMac("00-1A-2B-3C-4D") == null &&
+               WakeOnLan.ParseMac("00-1A-2B-3C-4D-ZZ") == null, "Broadcast, multicast and malformed MACs are refused");
+        byte[] magic = WakeOnLan.BuildMagicPacket(wm);
+        bool magicOk = magic.Length == 102;
+        for (int i = 0; i < 6 && magicOk; i++) magicOk = magic[i] == 0xFF;
+        for (int i = 6; i < 102 && magicOk; i++) magicOk = magic[i] == wm[(i - 6) % 6];
+        Assert(magicOk, "Magic packet is 6 x FF + the MAC 16 times");
+        var wl = WakeOnLan.DecodeList(WakeOnLan.EncodeList(new[] { "00-1A-2B-3C-4D-5E", "bogus", "00:1a:2b:3c:4d:5e", "AC-DE-48-00-11-22" }));
+        Assert(wl.Count == 2 && wl[0] == "00-1A-2B-3C-4D-5E" && wl[1] == "AC-DE-48-00-11-22", "MAC list packet drops junk and duplicates");
+        Assert(WakeOnLan.SubnetBroadcast(IPAddress.Parse("192.168.1.37"), IPAddress.Parse("255.255.255.0")).ToString() == "192.168.1.255" &&
+               WakeOnLan.SubnetBroadcast(IPAddress.Parse("10.4.0.9"), IPAddress.Parse("255.255.0.0")).ToString() == "10.4.255.255" &&
+               WakeOnLan.SubnetBroadcast(IPAddress.Parse("127.0.0.1"), IPAddress.Parse("255.0.0.0")) == null,
+            "Wake-up goes to each local subnet's broadcast address");
+
+        var list = new List<AddressBookEntry>();
+        DateTime t0 = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+        AddressBookStore.RecordConnection(list, "482 915 307", "OFFICE-PC", t0);
+        AddressBookStore.RecordConnection(list, "111222333", "LAPTOP", t0.AddMinutes(5));
+        Assert(list.Count == 2 && list[0].PartnerId == "111222333" && list[1].Name == "OFFICE-PC",
+            "Address book: newest connection first, named after the remote computer");
+        AddressBookStore.RecordConnection(list, "482915307", "OFFICE-PC", t0.AddMinutes(10));
+        Assert(list.Count == 2 && list[0].PartnerId == "482915307", "Address book: reconnecting moves a PC to the top without duplicating it");
+
+        AddressBookStore.Rename(list[0], "  Mum's PC\n ");
+        AddressBookStore.RecordConnection(list, "482915307", "DESKTOP-XYZ", t0.AddMinutes(20));
+        Assert(list[0].Name == "Mum's PC" && list[0].NameSetByUser, "Address book: a user's name is kept and cleaned of control characters");
+
+        list[1].Favorite = true; // LAPTOP
+        for (int i = 0; i < AddressBookStore.MaxRecents + 5; i++)
+            AddressBookStore.RecordConnection(list, (500000000 + i).ToString(), "PC" + i, t0.AddHours(1 + i));
+        Assert(list[0].PartnerId == "111222333" && list[0].Favorite, "Address book: favorites stay on top");
+        Assert(list.Count == AddressBookStore.MaxRecents + 1 && AddressBookStore.Find(list, "111222333") != null &&
+               AddressBookStore.Find(list, "482915307") == null,
+            "Address book: only the newest recents are kept, favorites never drop off");
+
+        string logPath = Path.Combine(Path.GetTempPath(), "onelink-log-" + Guid.NewGuid().ToString("N") + ".log");
+        try
+        {
+            ConnectionLog.Append(logPath, new ConnectionLogEntry { Utc = t0, Direction = "out", Peer = "482 915 307", Via = "password", Event = "connected" });
+            ConnectionLog.Append(logPath, new ConnectionLogEntry { Utc = t0.AddMinutes(90), Direction = "out", Peer = "482 915 307", Via = "password", Event = "ended", Seconds = 5400 });
+            File.AppendAllText(logPath, "not json\n");
+            ConnectionLog.Append(logPath, new ConnectionLogEntry { Utc = t0.AddMinutes(95), Direction = "in", Via = "password", Event = "wrong-credential" });
+            var log = ConnectionLog.Read(logPath, 10);
+            Assert(log.Count == 3 && log[0].Event == "wrong-credential" && log[1].Seconds == 5400 && log[2].Utc == t0,
+                "Connection log reads newest first and skips broken lines");
+            Assert(log[1].Describe() == "Session with 482 915 307 ended after 1 h 30 min" &&
+                   log[0].Describe() == "Blocked a wrong unattended password" &&
+                   log[2].Describe() == "Connected to 482 915 307 with the unattended password",
+                "Connection log entries read as plain sentences (" + log[1].Describe() + ")");
+        }
+        finally { try { File.Delete(logPath); } catch { } }
+
+        string path = Path.Combine(Path.GetTempPath(), "onelink-ab-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var store = new AddressBookStore(path);
+            list[0].MacAddresses = new List<string> { "00-1A-2B-3C-4D-5E" };
+            store.Save(list);
+            var back = store.Load();
+            Assert(back[0].CanWake && back[0].MacAddresses[0] == "00-1A-2B-3C-4D-5E" && !back[1].CanWake,
+                "Address book keeps MAC addresses for Wake-on-LAN");
+            Assert(back.Count == list.Count && back[0].PartnerId == "111222333" && back[0].Favorite &&
+                   !File.ReadAllText(path).Contains("assword"),
+                "Address book: saves and loads, and the file holds no passwords");
+            File.WriteAllText(path, "garbage");
+            Assert(store.Load().Count == 0, "Address book: a corrupt file loads as empty");
+        }
+        finally { try { File.Delete(path); } catch { } }
+    }
+
+    private static byte[] PrefixBytes(byte[] b, int n) { byte[] r = new byte[n]; Buffer.BlockCopy(b, 0, r, 0, n); return r; }
+
+    private static byte[] TestUpdate(bool key, int w, int h, byte fill)
+    {
+        var u = new ScreenUpdate { IsKeyframe = key, SourceWidth = w, SourceHeight = h, CanvasWidth = w, CanvasHeight = h, CursorVisible = true, CursorX = 100, CursorY = 200 };
+        u.Regions.Add(new ScreenRegion { X = 0, Y = 0, Width = 8, Height = 8, Jpeg = new byte[] { 0xFF, 0xD8, fill, 0xFF, 0xD9 } });
+        return PacketCodec.EncodeScreenUpdate(u);
+    }
+
+    // Session recording (.onelinkrec)
+    private static void RunRecordingTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "onelink-rec-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string p1 = SessionRecordingWriter.NewFilePath(dir, "482915307", new DateTime(2026, 12, 16, 14, 5, 33));
+            Assert(Path.GetFileName(p1) == "482 915 307 2026-12-16 14.05.33.onelinkrec", "Recording file name has the Partner ID and time (" + Path.GetFileName(p1) + ")");
+            byte[] k1 = TestUpdate(true, 1280, 720, 1);
+            byte[] d1 = TestUpdate(false, 1280, 720, 2);
+            byte[] k2 = TestUpdate(true, 1280, 720, 3);
+            using (var w = new SessionRecordingWriter(p1, "482915307", "OFFICE-PC", new DateTime(2026, 12, 16, 13, 5, 33, DateTimeKind.Utc)))
+            {
+                Assert(!w.Write(RemotePacketType.ScreenUpdate, d1, 0) && !w.HasPicture, "Recording skips changes until the first full picture");
+                Assert(!w.Write(RemotePacketType.ChatMessage, ChatCodec.Encode("hi"), 5), "Recording keeps only screen packets");
+                Assert(w.Write(RemotePacketType.ScreenUpdate, k1, 100) && w.HasPicture, "Recording starts at a full picture");
+                w.Write(RemotePacketType.ScreenUpdate, d1, 200);
+                w.Write(RemotePacketType.ScreenUpdate, d1, 150); // clock never goes backwards
+                w.Write(RemotePacketType.ScreenUpdate, k2, 30000);
+                w.Write(RemotePacketType.ScreenFrame, PacketCodec.EncodeScreenFrame(800, 600, new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 }), 31000);
+            }
+            Assert(SessionRecordingWriter.NewFilePath(dir, "482915307", new DateTime(2026, 12, 16, 14, 5, 33)).EndsWith("(2).onelinkrec", StringComparison.Ordinal),
+                "A second recording in the same second gets its own name");
+            using (var r = SessionRecordingReader.Open(p1))
+            {
+                Assert(r.PartnerId == "482915307" && r.RemoteName == "OFFICE-PC" && r.StartedUtc == new DateTime(2026, 12, 16, 13, 5, 33, DateTimeKind.Utc),
+                    "Recording keeps who and when");
+                Assert(r.Entries.Count == 5 && r.DurationMs == 31000 && r.Entries[2].Milliseconds == 200,
+                    "Recording lists every screen packet with its time (" + r.Entries.Count + ")");
+                Assert(r.Entries[0].IsKeyframe && !r.Entries[1].IsKeyframe && r.Entries[3].IsKeyframe && r.Entries[4].IsKeyframe,
+                    "Recording marks full pictures");
+                Assert(Convert.ToBase64String(r.ReadPayload(r.Entries[1])) == Convert.ToBase64String(d1) &&
+                       Convert.ToBase64String(r.ReadPayload(r.Entries[3])) == Convert.ToBase64String(k2),
+                    "Recorded packets read back byte for byte");
+                Assert(r.KeyframeIndexAtOrBefore(0) == 0 && r.KeyframeIndexAtOrBefore(29999) == 0 &&
+                       r.KeyframeIndexAtOrBefore(30500) == 3 && r.KeyframeIndexAtOrBefore(99999) == 4,
+                    "Seeking starts from the last full picture");
+            }
+
+            // A file cut short mid-record still plays up to the last whole record
+            byte[] all = File.ReadAllBytes(p1);
+            string p2 = Path.Combine(dir, "cut.onelinkrec");
+            File.WriteAllBytes(p2, PrefixBytes(all, all.Length - 3));
+            using (var r = SessionRecordingReader.Open(p2))
+                Assert(r.Entries.Count == 4 && r.DurationMs == 30000, "A recording cut short plays up to its last whole packet");
+
+            string p3 = Path.Combine(dir, "bogus.onelinkrec");
+            File.WriteAllText(p3, "not a recording at all");
+            bool refused = false;
+            try { SessionRecordingReader.Open(p3).Dispose(); } catch (InvalidDataException) { refused = true; }
+            Assert(refused, "Files that aren't recordings are refused");
+
+            // Annotation packet
+            AnnotationOp aop; uint acol; List<ushort> apts;
+            byte[] apkt = AnnotationCodec.Encode(AnnotationOp.StrokePoints, 0x0000FF00, new ushort[] { 1, 2, 65535, 4, 9 });
+            Assert(AnnotationCodec.TryDecode(apkt, out aop, out acol, out apts) && aop == AnnotationOp.StrokePoints && acol == 0xFF00FF00 &&
+                   apts.Count == 4 && apts[2] == 65535, "Drawing packet round-trips (odd trailing value dropped, colour opaque)");
+            Assert(!AnnotationCodec.TryDecode(new byte[] { 9, 0, 0, 0, 0 }, out aop, out acol, out apts) &&
+                   !AnnotationCodec.TryDecode(new byte[] { 1, 0, 0, 0, 0, 1 }, out aop, out acol, out apts), "Malformed drawing packets are refused");
+            int apx, apy;
+            AnnotationCodec.ToPixels(65535, 0, new MonitorDescriptor { Left = 2560, Top = 0, Width = 1920, Height = 1080 }, out apx, out apy);
+            Assert(apx == 2560 + 1919 && apy == 0, "Drawing lands on the monitor the viewer is looking at");
+            var aw = AnnotationEvent.FromWire(new AnnotationEvent { Op = AnnotationOp.StrokeStart, Color = 0xFFEF4444, Points = new List<int> { -1920, 5, 10, 20 } }.ToWire());
+            Assert(aw != null && aw.Op == AnnotationOp.StrokeStart && aw.Color == 0xFFEF4444 && aw.Points.Count == 4 && aw.Points[0] == -1920 &&
+                   AnnotationEvent.FromWire("4;0;") == null && AnnotationEvent.FromWire("1;0;1,2,3") == null, "Drawing crosses the helper pipe intact");
+
+            // System info packet
+            var si = SystemInfo.Decode(SystemInfo.Encode(new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("Windows", "Windows 11 Pro 24H2"),
+                new KeyValuePair<string, string>("Bad\tlabel", "line\nbreak"),
+                new KeyValuePair<string, string>("", "no label")
+            }));
+            Assert(si.Count == 2 && si[0].Key == "Windows" && si[0].Value == "Windows 11 Pro 24H2" && si[1].Key == "Badlabel" && si[1].Value == "linebreak",
+                "System info packet round-trips and strips control characters");
+            Assert(SystemInfo.FormatBytes(512) == "512 B" && SystemInfo.FormatBytes(1536) == "1.5 KB" && SystemInfo.FormatBytes(16.0 * 1024 * 1024 * 1024) == "16.0 GB" &&
+                   SystemInfo.FormatUptime(TimeSpan.FromMinutes(75)) == "1 h 15 min" && SystemInfo.FormatUptime(TimeSpan.FromHours(50)) == "2 d 2 h",
+                "System info sizes and uptime read naturally");
+            var collected = SystemInfo.Collect();
+            Assert(collected.Exists(kv => kv.Key == "Computer name") && SystemInfo.Encode(collected).Length <= SystemInfo.MaxPayloadBytes,
+                "System info collects without throwing and fits one packet");
+        }
+        catch (Exception ex)
+        {
+            Assert(false, "Recording tests threw: " + ex.Message);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    // 17. Unattended access: permanent password next to the session PIN
+    private static bool RunUnattendedHandshake(string partnerId, System.Numerics.BigInteger hostScalar, CredentialKind hostKind, string viewerCredential)
+    {
+        var viewer = RemoteHandshake.ForViewer(partnerId, viewerCredential);
+        var host = RemoteHandshake.ForHost(partnerId, hostScalar, hostKind);
+        HandshakeMessageType t;
+        byte[] body, hostShare, viewerConfirm, hostConfirm;
+        E2ESessionCipher hc, vc;
+        if (!RemoteHandshake.TryDecode(viewer.CreateViewerShare(), out t, out body)) return false;
+        if (!host.TryHandleViewerShare(body, out hostShare)) return false;
+        RemoteHandshake.TryDecode(hostShare, out t, out body);
+        if (!viewer.TryHandleHostShare(body, out viewerConfirm)) return false;
+        RemoteHandshake.TryDecode(viewerConfirm, out t, out body);
+        if (!host.TryHandleViewerConfirm(body, out hostConfirm, out hc)) return false;
+        RemoteHandshake.TryDecode(hostConfirm, out t, out body);
+        return viewer.TryHandleHostConfirm(body, out vc);
+    }
+
+    private static void RunUnattendedTests()
+    {
+        Assert(RemoteProtocol.ClassifyCredential("739412") == CredentialKind.SessionPin &&
+               RemoteProtocol.ClassifyCredential(" 739 412 ") == CredentialKind.SessionPin &&
+               RemoteProtocol.ClassifyCredential("739-412") == CredentialKind.SessionPin,
+            "Digits (with spaces or dashes) are read as a session PIN");
+        Assert(RemoteProtocol.ClassifyCredential("Garden#2026") == CredentialKind.UnattendedPassword &&
+               RemoteProtocol.ClassifyCredential("12345678a") == CredentialKind.UnattendedPassword,
+            "Anything with a letter or symbol is read as the unattended password");
+        string chatOut;
+        Assert(ChatCodec.TryDecode(ChatCodec.Encode("  hello\u0007\nworld  "), out chatOut) && chatOut == "hello\nworld",
+            "Chat text is trimmed and loses control characters but keeps line breaks");
+        Assert(ChatCodec.Clean(new string('x', 5000)).Length == ChatCodec.MaxChars, "Chat messages are capped at 2000 characters");
+        Assert(!ChatCodec.TryDecode(new byte[] { 0xC3, 0x28 }, out chatOut) && !ChatCodec.TryDecode(new byte[0], out chatOut),
+            "Invalid UTF-8 and empty chat payloads are dropped");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("Garden#2026") == null, "A good unattended password is accepted");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("Ab1!") != null, "Unattended password shorter than 8 characters is refused");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("1234567890") != null, "Digits-only unattended password is refused (would look like a PIN)");
+        Assert(RemoteProtocol.ValidateUnattendedPassword("aaaaaaaa1") != null, "Unattended password with too few different characters is refused");
+        Assert(RemoteProtocol.ValidateUnattendedPassword(" Garden#2026") != null, "Unattended password with a leading space is refused");
+
+        string id = "482915307";
+        var pwScalar = RemoteHandshake.DeriveUnattendedScalar(id, "Garden#2026");
+        var pinScalar = RemoteHandshake.DerivePinScalar(id, "739412");
+        Assert(pwScalar != RemoteHandshake.DerivePinScalar(id, "Garden#2026"),
+            "Unattended password scalar is domain-separated from a PIN scalar");
+        Assert(RunUnattendedHandshake(id, pwScalar, CredentialKind.UnattendedPassword, "Garden#2026"),
+            "SPAKE2 handshake succeeds with the right unattended password");
+        Assert(!RunUnattendedHandshake(id, pwScalar, CredentialKind.UnattendedPassword, "Garden#2027"),
+            "SPAKE2 handshake fails with a wrong unattended password");
+        Assert(!RunUnattendedHandshake(id, pinScalar, CredentialKind.SessionPin, "Garden#2026"),
+            "The unattended password does not open a PIN session");
+
+        HandshakeMessageType t; byte[] body;
+        Assert(RemoteHandshake.TryDecode(RemoteHandshake.ForViewer(id, "Garden#2026").CreateViewerShare(), out t, out body) &&
+               t == HandshakeMessageType.ViewerSharePassword,
+            "Viewer marks a password handshake as ViewerSharePassword");
+
+        var cfg = UnattendedConfig.Create("482 915 307", "wss://relay.example.com", "s3cret", "Garden#2026");
+        var back = UnattendedConfig.FromJson(cfg.ToJson());
+        Assert(back != null && back.PartnerId == id && back.Scalar == pwScalar && back.RelaySecret == "s3cret" &&
+               back.RelayUrl == cfg.RelayUrl && !cfg.ToJson().Contains("Garden"),
+            "Unattended config round-trips and never contains the password itself");
+        Assert(UnattendedConfig.FromJson("{\"partnerId\":\"123\",\"relayUrl\":\"wss://x\",\"scalar\":\"ab\"}") == null &&
+               UnattendedConfig.FromJson("not json") == null,
+            "Malformed unattended configs are ignored");
+        bool threw = false;
+        try { UnattendedConfig.Create(id, "wss://relay.example.com", "", "short"); } catch (ArgumentException) { threw = true; }
+        Assert(threw, "Unattended config refuses a weak password");
+
+        // RFC 6238 appendix B (SHA-1 secret "12345678901234567890"), last 6 digits
+        byte[] rfc = Encoding.ASCII.GetBytes("12345678901234567890");
+        Assert(Totp.Code(rfc, 59 / 30) == "287082" && Totp.Code(rfc, 1111111109 / 30) == "081804" &&
+               Totp.Code(rfc, 1234567890 / 30) == "005924" && Totp.Code(rfc, 20000000000L / 30) == "353130",
+            "TOTP codes match the RFC 6238 test vectors");
+        DateTime t0 = new DateTime(2026, 12, 16, 12, 0, 10, DateTimeKind.Utc);
+        long st = Totp.StepFor(t0);
+        Assert(Totp.Verify(rfc, Totp.Code(rfc, st), t0) == st && Totp.Verify(rfc, Totp.Code(rfc, st - 1), t0) == st - 1 &&
+               Totp.Verify(rfc, Totp.Code(rfc, st + 1), t0) == st + 1 && Totp.Verify(rfc, Totp.Code(rfc, st + 3), t0) == -1 &&
+               Totp.Verify(rfc, "12345", t0) == -1 && Totp.Verify(null, "123456", t0) == -1,
+            "TOTP accepts one step of clock drift and nothing more");
+        Assert(Totp.Normalize("123 456") == "123456" && Totp.Normalize("123-456") == "123456" &&
+               Totp.Normalize("12345") == null && Totp.Normalize("1234a56") == null && Totp.Normalize(null) == null,
+            "Typed authenticator codes are normalised");
+        byte[] sec = Totp.NewSecret();
+        string b32 = Totp.ToBase32(sec);
+        byte[] secBack = Totp.FromBase32(Totp.Grouped(sec).ToLowerInvariant());
+        Assert(sec.Length == 20 && b32.Length == 32 && secBack != null && Convert.ToBase64String(secBack) == Convert.ToBase64String(sec),
+            "TOTP secret round-trips through base32 (grouped, lower case)");
+        Assert(Totp.ToBase32(Encoding.ASCII.GetBytes("foobar")) == "MZXW6YTBOI", "Base32 matches RFC 4648");
+        string uri = Totp.OtpAuthUri(sec, id);
+        Assert(uri.StartsWith("otpauth://totp/", StringComparison.Ordinal) && uri.Contains("secret=" + b32), "otpauth link carries the secret");
+
+        cfg.TotpSecret = sec;
+        back = UnattendedConfig.FromJson(cfg.ToJson());
+        Assert(back != null && back.TotpSecret != null && Convert.ToBase64String(back.TotpSecret) == Convert.ToBase64String(sec),
+            "Unattended config keeps the authenticator secret");
+        Assert(UnattendedConfig.FromJson(cfg.ToJson().Replace(b32, "!!!")) == null, "A corrupt authenticator secret fails closed");
+    }
+
+    /// <summary>Handshake + AuthHello. Returns "accepted", "declined", "error:Code" or a failure tag.</summary>
+    private static string RunViewerLogin(string relayUrl, string secret, string partnerId, string credential, Action<MockViewer, E2ESessionCipher> whileConnected)
+    {
+        using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+        {
+            string auth = null;
+            string r = RunViewerHandshakeAsync(v, partnerId, credential, async cipher =>
+            {
+                await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, Encoding.UTF8.GetBytes("TestViewer"))).ConfigureAwait(false);
+                // Decrypt every packet in order (the cipher checks sequence numbers) until AuthResult.
+                for (int i = 0; i < 50 && auth == null; i++)
+                {
+                    byte[] reply = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                    if (reply == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (cipher.TryDecryptPacket(reply, out type, out payload) && type == RemotePacketType.AuthResult)
+                        auth = payload.Length > 0 && payload[0] == 1 ? "accepted" : "declined";
+                }
+                if (auth == "accepted" && whileConnected != null) whileConnected(v, cipher);
+            }).GetAwaiter().GetResult();
+            return r == "ok" ? (auth ?? "no-auth-result") : r;
+        }
+    }
+
+    /// <summary>
+    /// Login that answers a TotpRequired with <paramref name="code"/>. Returns "accepted", "declined",
+    /// "accepted-without-totp" (when code != null), "totp-asked-without-code" or a failure tag.
+    /// </summary>
+    private static string RunViewerLoginTotp(string relayUrl, string secret, string partnerId, string credential, string code)
+    {
+        using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+        {
+            string auth = null;
+            bool asked = false;
+            string r = RunViewerHandshakeAsync(v, partnerId, credential, async cipher =>
+            {
+                await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, Encoding.UTF8.GetBytes("TestViewer"))).ConfigureAwait(false);
+                for (int i = 0; i < 50 && auth == null; i++)
+                {
+                    byte[] reply = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                    if (reply == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (!cipher.TryDecryptPacket(reply, out type, out payload)) continue;
+                    if (type == RemotePacketType.TotpRequired)
+                    {
+                        asked = true;
+                        if (code == null) { auth = "totp-asked-without-code"; break; }
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.TotpCode, Encoding.ASCII.GetBytes(code))).ConfigureAwait(false);
+                    }
+                    else if (type == RemotePacketType.AuthResult)
+                        auth = payload.Length > 0 && payload[0] == 1 ? "accepted" : "declined";
+                }
+            }).GetAwaiter().GetResult();
+            if (r != "ok") return r;
+            if (auth == "accepted" && code != null && !asked) return "accepted-without-totp";
+            return auth ?? "no-auth-result";
+        }
+    }
+
+    private static void RunLiveUnattendedTests(string relayUrl, string secret)
+    {
+        string partnerId = RemoteProtocol.GeneratePartnerId();
+        var scalar = RemoteHandshake.DeriveUnattendedScalar(partnerId, "Garden#2026");
+        var host = new ScreenHostEngine(relayUrl, partnerId, null, secret, null, Path.Combine(Path.GetTempPath(), "OneLink Test Received"), null, scalar);
+        try
+        {
+            host.StartAsync().GetAwaiter().GetResult();
+            Assert(host.HasUnattendedPassword && !host.HasSessionPin, "Unattended host starts without a PIN");
+
+            bool wasUnattended = false;
+            string r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                wasUnattended = host.IsViewerUnattended;
+            });
+            Assert(r == "accepted", "Viewer gets in with the unattended password, no consent prompt (" + r + ")");
+            Assert(wasUnattended, "Host reports the session as unattended");
+
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2027", null);
+            Assert(r == "error:WrongPin", "Wrong unattended password is rejected (" + r + ")");
+
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "error:CredentialNotAvailable", "A PIN is refused while no PIN is set (" + r + ")");
+
+            // The OneLink window adds its PIN to the same host (the relay allows one host per room).
+            int consentAsked = 0;
+            host.SetSessionPin("739412", name => { Interlocked.Increment(ref consentAsked); return Task.FromResult(true); });
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "accepted" && consentAsked == 1, "PIN works next to the password and still asks for consent (" + r + ")");
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", null);
+            Assert(r == "accepted" && consentAsked == 1, "Password still works while a PIN is set, without consent (" + r + ")");
+
+            // Stop Sharing in the window removes the PIN and ends a PIN session, but not unattended access.
+            bool pinSessionEnded = false;
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.ClearSessionPin();
+                for (int i = 0; i < 200; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.Disconnect) { pinSessionEnded = true; break; }
+                }
+            });
+            Assert(pinSessionEnded, "Removing the PIN disconnects the viewer who used it");
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "error:CredentialNotAvailable", "Removed PIN no longer works (" + r + ")");
+
+            bool unattendedSurvived = false;
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.ClearSessionPin();
+                Thread.Sleep(500);
+                unattendedSurvived = host.IsViewerConnected;
+            });
+            Assert(unattendedSurvived, "Removing the PIN keeps an unattended session connected");
+
+            // Chat both ways during a session
+            string hostGot = null;
+            Action<string> onChat = t => hostGot = t;
+            host.ChatReceived += onChat;
+            string viewerGot = null;
+            r = RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ChatMessage, ChatCodec.Encode("Hei! Kan du se skjermen?"))).GetAwaiter().GetResult();
+                for (int i = 0; i < 100 && hostGot == null; i++) Thread.Sleep(20);
+                host.SendChat("Ja, takk \u2764");
+                for (int i = 0; i < 200 && viewerGot == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload; string text;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.ChatMessage && ChatCodec.TryDecode(payload, out text))
+                        viewerGot = text;
+                }
+            });
+            host.ChatReceived -= onChat;
+
+            // Restart: only unattended-password sessions may restart the PC (they can reconnect afterwards)
+            int restarts = 0;
+            host.RestartHandler = () => { Interlocked.Increment(ref restarts); return true; };
+            Func<string, string> askRestart = cred =>
+            {
+                string notice = null;
+                RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
+                {
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RestartHost })).GetAwaiter().GetResult();
+                    for (int i = 0; i < 200 && notice == null; i++)
+                    {
+                        byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                        if (m == null) break;
+                        RemotePacketType type; byte[] payload;
+                        if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.HostNotice)
+                            notice = Encoding.UTF8.GetString(payload);
+                    }
+                });
+                return notice ?? "none";
+            };
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            string pinNotice = askRestart("739412");
+            Assert(restarts == 0 && pinNotice.Contains("unattended access password"), "A PIN session can't restart the PC (" + pinNotice + ")");
+            string pwNotice = askRestart("Garden#2026");
+            Assert(restarts == 1 && pwNotice.StartsWith("Restarting"), "An unattended session restarts the PC and is told so (" + pwNotice + ")");
+            host.ClearSessionPin();
+            Assert(hostGot == "Hei! Kan du se skjermen?", "Host receives the viewer's chat message (" + (hostGot ?? "null") + ")");
+            Assert(viewerGot == "Ja, takk \u2764", "Viewer receives the host's chat reply (" + (viewerGot ?? "null") + ")");
+            // Pause control: the person at the PC stops the viewer's input; the viewer is told
+            string pauseNotice = null;
+            bool pausedInEngine = false;
+            RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.SetInputPaused(true);
+                pausedInEngine = host.InputPaused;
+                for (int i = 0; i < 200 && pauseNotice == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.HostNotice)
+                        pauseNotice = Encoding.UTF8.GetString(payload);
+                }
+            });
+            Assert(pausedInEngine && pauseNotice != null && pauseNotice.Contains("paused"), "Pausing control tells the viewer (" + (pauseNotice ?? "null") + ")");
+            bool resetOnNewSession = true;
+            RunViewerLogin(relayUrl, secret, partnerId, "Garden#2026", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                resetOnNewSession = !host.InputPaused;
+            });
+            Assert(resetOnNewSession, "A new session starts with control (pause doesn't carry over)");
+
+            // Privacy mode requests reach the window only for unattended sessions
+            bool? privacyAsked = null;
+            Action<bool> onPrivacy = on => privacyAsked = on;
+            host.PrivacyModeRequested += onPrivacy;
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            Func<string, string> askPrivacy = cred =>
+            {
+                string notice = null;
+                RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
+                {
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.PrivacyOn })).GetAwaiter().GetResult();
+                    for (int i = 0; i < 100 && notice == null && privacyAsked == null; i++)
+                    {
+                        byte[] m = v.ReceiveBinaryAsync(300).GetAwaiter().GetResult();
+                        RemotePacketType type; byte[] payload;
+                        if (m != null && c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.HostNotice)
+                            notice = Encoding.UTF8.GetString(payload);
+                    }
+                });
+                return notice;
+            };
+            string privacyNotice = askPrivacy("739412");
+            Assert(privacyAsked == null && privacyNotice != null && privacyNotice.Contains("unattended"),
+                "A PIN session can't turn on privacy mode (" + (privacyNotice ?? "null") + ")");
+            askPrivacy("Garden#2026");
+            Assert(privacyAsked == true, "An unattended session's privacy request reaches the OneLink window");
+            host.PrivacyModeRequested -= onPrivacy;
+
+            // The person at the host is told when the viewer records
+            var recEvents = new List<bool>();
+            Action<bool> onRec = on => { lock (recEvents) recEvents.Add(on); };
+            host.ViewerRecordingChanged += onRec;
+            RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStarted })).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RecordingStopped })).GetAwaiter().GetResult();
+                for (int i = 0; i < 100; i++) { lock (recEvents) if (recEvents.Count >= 2) break; Thread.Sleep(20); }
+            });
+            host.ViewerRecordingChanged -= onRec;
+
+            // Drawing on the host's screen
+            var drawn = new List<AnnotationEvent>();
+            Action<AnnotationEvent> onDraw = ev => { lock (drawn) drawn.Add(ev); };
+            host.AnnotationReceived += onDraw;
+            RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                v.SendAsync(c.EncryptPacket(RemotePacketType.Annotation, AnnotationCodec.Encode(AnnotationOp.StrokeStart, AnnotationCodec.DefaultColor, new ushort[] { 0, 0 }))).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.Annotation, AnnotationCodec.Encode(AnnotationOp.StrokePoints, 0, new ushort[] { 65535, 65535, 32768, 32768 }))).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.Annotation, AnnotationCodec.Encode(AnnotationOp.Clear, 0, null))).GetAwaiter().GetResult();
+                for (int i = 0; i < 100; i++) { lock (drawn) if (drawn.Count >= 3) break; Thread.Sleep(20); }
+            });
+            host.AnnotationReceived -= onDraw;
+            // Needs real monitors to map onto, so this one only runs on Windows.
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            lock (drawn)
+                Assert(drawn.Count == 3 && drawn[0].Op == AnnotationOp.StrokeStart && drawn[0].Points.Count == 2 &&
+                       drawn[1].Points.Count == 4 && drawn[1].Points[0] > drawn[0].Points[0] && drawn[2].Op == AnnotationOp.Clear,
+                    "Viewer's drawing reaches the host in screen pixels (" + drawn.Count + " events)");
+
+            // Remote command prompt: unattended sessions only, closed by pause and by disconnect
+            Func<string, bool, string> runShell = (cred, pauseMidway) =>
+            {
+                var got = new StringBuilder();
+                string closedWhy = null;
+                RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
+                {
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.ShellOpen })).GetAwaiter().GetResult();
+                    Thread.Sleep(300);
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ShellInput, Encoding.UTF8.GetBytes("echo onelink-shell-ok"))).GetAwaiter().GetResult();
+                    DateTime until = DateTime.UtcNow.AddSeconds(15);
+                    bool paused = false;
+                    while (DateTime.UtcNow < until && closedWhy == null)
+                    {
+                        byte[] m = v.ReceiveBinaryAsync(1000).GetAwaiter().GetResult();
+                        RemotePacketType type; byte[] payload;
+                        if (m != null && c.TryDecryptPacket(m, out type, out payload))
+                        {
+                            if (type == RemotePacketType.ShellOutput) got.Append(Encoding.UTF8.GetString(payload));
+                            else if (type == RemotePacketType.ShellClosed) closedWhy = Encoding.UTF8.GetString(payload);
+                        }
+                        if (got.ToString().Contains("onelink-shell-ok") && !got.ToString().Contains("echo onelink"))
+                        {
+                            if (!pauseMidway) break;
+                        }
+                        if (pauseMidway && !paused && got.ToString().IndexOf("onelink-shell-", StringComparison.Ordinal) >= 0)
+                        {
+                            paused = true;
+                            host.SetInputPaused(true);
+                        }
+                        if (!pauseMidway && got.ToString().Split(new[] { "onelink-shell-ok" }, StringSplitOptions.None).Length > 2) break;
+                    }
+                });
+                host.SetInputPaused(false);
+                return closedWhy != null ? "closed:" + closedWhy : got.ToString();
+            };
+            string shellOut = runShell("Garden#2026", false);
+            Assert(shellOut.Contains("onelink-shell-ok"), "Unattended session runs commands in the remote command prompt (" + (shellOut.Length > 120 ? shellOut.Substring(0, 120) : shellOut).Replace("\r", " ").Replace("\n", " ") + ")");
+            for (int i = 0; i < 100 && host.IsShellOpen; i++) Thread.Sleep(20);
+            Assert(!host.IsShellOpen, "The command prompt ends with the session");
+            string pinShell = runShell("739412", false);
+            Assert(pinShell.StartsWith("closed:", StringComparison.Ordinal) && pinShell.Contains("unattended"), "A PIN session can't open a command prompt (" + pinShell + ")");
+            string pausedShell = runShell("Garden#2026", true);
+            Assert(pausedShell.StartsWith("closed:", StringComparison.Ordinal) && pausedShell.Contains("paused"), "Pausing control closes the command prompt (" + (pausedShell.Length > 100 ? pausedShell.Substring(0, 100) : pausedShell) + ")");
+
+            // System info on request
+            List<KeyValuePair<string, string>> sysInfo = null;
+            RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestSystemInfo })).GetAwaiter().GetResult();
+                for (int i = 0; i < 200 && sysInfo == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (c.TryDecryptPacket(m, out type, out payload) && type == RemotePacketType.SystemInfo) sysInfo = SystemInfo.Decode(payload);
+                }
+            });
+            Assert(sysInfo != null && sysInfo.Exists(kv => kv.Key == "Computer name" && kv.Value == Environment.MachineName) &&
+                   sysInfo.Exists(kv => kv.Key == "OneLink version"), "Viewer gets the partner PC's system info on request");
+
+            // Per-session permissions: the host can turn off clipboard and file transfer
+            string clipGot = null;
+            Action<string> onClip = t => clipGot = t;
+            host.ClipboardTextReceived += onClip;
+            string fileRefusal = null;
+            bool sawNotice = false;
+            r = RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+                host.SetTransferPermissions(false, false);
+                v.SendAsync(c.EncryptPacket(RemotePacketType.ClipboardText, TransferCodec.EncodeClipboardText("secret clipboard"))).GetAwaiter().GetResult();
+                v.SendAsync(c.EncryptPacket(RemotePacketType.FileOffer, TransferCodec.EncodeFileOffer(7, 10, "a.txt"))).GetAwaiter().GetResult();
+                for (int i = 0; i < 200 && fileRefusal == null; i++)
+                {
+                    byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
+                    if (m == null) break;
+                    RemotePacketType type; byte[] payload;
+                    if (!c.TryDecryptPacket(m, out type, out payload)) continue;
+                    if (type == RemotePacketType.HostNotice && Encoding.UTF8.GetString(payload).Contains("turned off clipboard")) sawNotice = true;
+                    uint id; byte dir; string reason;
+                    if (type == RemotePacketType.FileCancel && TransferCodec.TryDecodeFileCancel(payload, out id, out dir, out reason) && id == 7) fileRefusal = reason;
+                }
+                Thread.Sleep(200);
+            });
+            host.ClipboardTextReceived -= onClip;
+            Assert(r == "accepted" && fileRefusal != null && fileRefusal.Contains("turned off file transfer"), "Blocked file transfer refuses the viewer's file (" + (fileRefusal ?? "null") + ")");
+            Assert(clipGot == null, "Blocked clipboard ignores the viewer's clipboard");
+            Assert(sawNotice, "Viewer is told what the host turned off");
+            Assert(RunViewerLogin(relayUrl, secret, partnerId, "739412", (v, c) =>
+            {
+                for (int i = 0; i < 50 && !host.IsViewerConnected; i++) Thread.Sleep(20);
+            }) == "accepted" && host.ClipboardAllowed && host.FilesAllowed, "Every new session starts with clipboard and files allowed");
+            lock (recEvents)
+                Assert(recEvents.Count == 2 && recEvents[0] && !recEvents[1], "Host hears when the viewer starts and stops recording");
+
+            // Optional authenticator code (TOTP) after the unattended password
+            byte[] totp = Totp.NewSecret();
+            host.UnattendedTotpSecret = totp;
+            long nowStep = Totp.StepFor(DateTime.UtcNow);
+            string good = Totp.Code(totp, nowStep);
+            string bad = "000000";
+            while (bad == good || bad == Totp.Code(totp, nowStep - 1) || bad == Totp.Code(totp, nowStep + 1) || bad == Totp.Code(totp, nowStep + 2))
+                bad = ((int.Parse(bad) + 137) % 1000000).ToString("D6");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", bad);
+            Assert(r == "declined", "A wrong authenticator code is rejected (" + r + ")");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", good);
+            Assert(r == "accepted", "Password + right authenticator code gets in (" + r + ")");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", good);
+            Assert(r == "declined", "An authenticator code can't be used twice (" + r + ")");
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "Garden#2026", Totp.Code(totp, Totp.StepFor(DateTime.UtcNow) + 1));
+            Assert(r == "accepted", "The next code still works (" + r + ")");
+            host.SetSessionPin("739412", name => Task.FromResult(true));
+            r = RunViewerLoginTotp(relayUrl, secret, partnerId, "739412", null);
+            Assert(r == "accepted", "PIN sessions are not asked for an authenticator code (" + r + ")");
+            host.UnattendedTotpSecret = null;
+
+            host.ClearSessionPin();
+            Assert(host.IsRunning, "Unattended host keeps running");
+        }
+        catch (Exception ex)
+        {
+            Assert(false, "Live unattended tests threw: " + ex.Message);
         }
         finally
         {
