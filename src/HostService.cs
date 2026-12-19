@@ -267,6 +267,7 @@ namespace SecureRdpManager
             if (!IsAdmin()) return ExitNotAdmin;
             StopService();
             UnattendedConfig.Delete(); // no helper, no unattended access
+            try { File.Delete(ConnectionLog.UnattendedLogPath); } catch { } // so the folder can go too
             if (IsInstalled() && Sc("delete " + ServiceName) != 0) return ExitScFailed;
             RestoreSoftwareSas();
 

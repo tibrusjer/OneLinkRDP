@@ -235,20 +235,26 @@ public static class UnattendedLiveCheck
             if (j != null) File.WriteAllBytes(path, j);
         }
 
+        /// <summary>
+        /// True when the last frame shows something: either it is not dark overall, or it has enough bright
+        /// pixels to be text on a dark background (the Ctrl+Alt+Del screen is almost all black).
+        /// </summary>
         public bool NotBlack()
         {
             byte[] jpeg = _lastJpeg;
             if (jpeg == null) return false;
             using (var bmp = new Bitmap(new MemoryStream(jpeg)))
             {
-                long sum = 0; int n = 0;
-                for (int y = 0; y < bmp.Height; y += 16)
-                    for (int x = 0; x < bmp.Width; x += 16)
+                long sum = 0; int n = 0, bright = 0;
+                for (int y = 0; y < bmp.Height; y += 4)
+                    for (int x = 0; x < bmp.Width; x += 4)
                     {
                         Color c = bmp.GetPixel(x, y);
-                        sum += c.R + c.G + c.B; n++;
+                        int v = c.R + c.G + c.B;
+                        sum += v; n++;
+                        if (v > 3 * 120) bright++;
                     }
-                return n > 0 && sum / (3.0 * n) > 8;
+                return n > 0 && (sum / (3.0 * n) > 8 || bright >= 30);
             }
         }
 
