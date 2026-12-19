@@ -58,3 +58,36 @@ jobs:
             dist/OneLinkSetup-*.exe
             dist/OneLink-Portable.zip
           retention-days: 7
+
+  relay:
+    # The self-hosting relay: node tests, plus the standalone OneLinkRelay binaries people can run without Node or Docker.
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            file: onelink-relay-linux-x64
+          - os: windows-latest
+            file: OneLinkRelay-windows-x64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Relay tests
+        run: node --test relay-server/test/relay.test.js
+      - name: Build the standalone relay
+        run: node relay-server/build-binary.js dist/${{ matrix.file }}
+      - name: Check the standalone relay starts and serves the browser viewer
+        shell: bash
+        run: |
+          ./dist/${{ matrix.file }} --port 18999 --host 127.0.0.1 --secret ci-check > relay.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18999/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:18999/web/ | grep -q "OneLink Web Viewer"
+          cat relay.log
+          grep -q "Relay secret: on" relay.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-${{ matrix.os }}
+          path: dist/${{ matrix.file }}
+          retention-days: 7

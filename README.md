@@ -54,7 +54,7 @@ Both PCs connect outbound to a small relay server, so it works on Windows Home a
 
 ## Relay server
 
-The app uses `wss://relay.limadd.com` by default, with `wss://onelink-rdp-relay.onrender.com` as a fallback. To run your own relay (Docker, Fly.io, Render or a VPS), see [`relay-server/README.md`](relay-server/README.md) and enter its URL under **Settings**.
+The app uses `wss://relay.limadd.com` by default, with `wss://onelink-rdp-relay.onrender.com` as a fallback. To host your own relay (one-line Linux installer, Docker, Render, or the standalone `OneLinkRelay.exe`), follow [`docs/self-hosting.md`](docs/self-hosting.md), then enter its URL under **Settings** or paste a setup code from another PC.
 
 ## Releasing a new version
 

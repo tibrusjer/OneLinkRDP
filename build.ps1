@@ -32,6 +32,8 @@ $sources = @(
     (Join-Path $srcDir "UpdateChecker.cs"),
     (Join-Path $srcDir "InstallInfo.cs"),
     (Join-Path $srcDir "RelayHelper.cs"),
+    (Join-Path $srcDir "EmbeddedRelay.cs"),
+    (Join-Path $srcDir "RelayHosting.cs"),
     (Join-Path $srcDir "Spake2.cs"),
     (Join-Path $srcDir "RemoteProtocol.cs"),
     (Join-Path $srcDir "RemoteTransfer.cs"),

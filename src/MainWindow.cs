@@ -110,6 +110,15 @@ namespace SecureRdpManager
         private TextBox _settingsRelaySecretBox;
         private CheckBox _autoStartShareCheck;
         private TextBlock _relaySettingsStatusText;
+        private TextBlock _relayModeText;
+        private EmbeddedRelayServer _hostedRelay;
+        private string _hostedRelayPin;
+        private string _hostedRelayPublicUrl;
+        private int _hostedRelayExternalPort;
+        private TextBox _hostRelayPortBox, _hostRelayAddressBox;
+        private Button _hostRelayBtn, _hostRelayCopyBtn;
+        private TextBlock _hostRelayStatusText;
+        private bool _hostRelayBusy;
         private TextBox _updateFeedBox;
         private CheckBox _autoUpdateCheck;
         private TextBlock _updateStatusText;
@@ -194,6 +203,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 StopHostAutoLoop();
                 CloseSessionBar();
                 if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+                if (_hostedRelay != null) { _hostedRelay.Dispose(); _hostedRelay = null; }
                 _discovery.Dispose();
                 RdpConfigBuilder.CleanupStaleTempFiles();
             };
@@ -209,6 +219,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl()))
                         CheckForUpdatesAsync(false);
 
+                    if (_settings.SelfHostRelay == true)
+                    {
+                        var unused = StartupWithHostedRelayAsync();
+                        return;
+                    }
                     bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
                     if (autoShare && !string.IsNullOrWhiteSpace(GetEffectiveRelayUrl()))
                         StartHostAutoLoop();
@@ -963,7 +978,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             _screenHost = active;
             string hostDomain = "";
-            try { hostDomain = new Uri(active.ActiveRelayUrl).Host; } catch { hostDomain = active.ActiveRelayUrl; }
+            hostDomain = RelayDisplayName(active.ActiveRelayUrl);
 
             UpdateHostPills(true, "Ready (" + hostDomain + ")");
             _hostToggleBtn.Content = "Stop Sharing";
@@ -1383,7 +1398,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 var viewer = new RemoteViewerWindow(
                     GetEffectiveRelayUrl(),
-                    AppVersion.FallbackRelayUrl,
+                    RelayHelper.FallbackFor(GetEffectiveRelayUrl()),
                     GetEffectiveRelaySecret(),
                     partnerId,
                     pin,
@@ -1851,18 +1866,28 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             var stack = new StackPanel { MaxWidth = 820, HorizontalAlignment = HorizontalAlignment.Left };
 
-            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Both PCs connect outbound over encrypted WSS (port 443) — zero open firewall ports.");
+            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Both PCs connect outbound over encrypted WSS (port 443), so no firewall ports need opening. OneLink's free relay is used unless you host your own.");
             var rStack = (StackPanel)relayCard.Child;
             var rGrid = new Grid();
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
 
-            _settingsRelayUrlBox = UiTheme.CreateTextBox(); _settingsRelayUrlBox.Text = GetEffectiveRelayUrl();
-            var ruWrap = UiTheme.WrapField("Relay URL (wss://...)", _settingsRelayUrlBox); Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
-            _settingsRelaySecretBox = UiTheme.CreateTextBox(); _settingsRelaySecretBox.Text = GetEffectiveRelaySecret();
+            _settingsRelayUrlBox = UiTheme.CreateTextBox(); _settingsRelayUrlBox.Text = GetSavedRelayUrl();
+            _settingsRelayUrlBox.TextChanged += (s, e) =>
+            {
+                // Pasting a relay setup code into the URL box fills in the URL and the secret.
+                string t = (_settingsRelayUrlBox.Text ?? "").Trim();
+                if (t.StartsWith(RelayHelper.SetupCodePrefix, StringComparison.OrdinalIgnoreCase)) ApplyRelaySetupCode(t);
+            };
+            var ruWrap = UiTheme.WrapField("Relay URL (wss://...) or setup code", _settingsRelayUrlBox); Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
+            _settingsRelaySecretBox = UiTheme.CreateTextBox(); _settingsRelaySecretBox.Text = GetSavedRelaySecret();
             var rsWrap = UiTheme.WrapField("Optional Relay Secret", _settingsRelaySecretBox); Grid.SetColumn(rsWrap, 2); rGrid.Children.Add(rsWrap);
             rStack.Children.Add(rGrid);
+
+            _relayModeText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+            rStack.Children.Add(_relayModeText);
+            UpdateRelayModeText();
 
             _autoStartShareCheck = UiTheme.CreateCheckBox("Automatically connect to the internet relay when the app starts");
             _autoStartShareCheck.IsChecked = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
@@ -1871,10 +1896,52 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             var rActions = new StackPanel { Orientation = Orientation.Horizontal };
             var saveRelayBtn = UiTheme.CreatePrimaryButton("Save & Reconnect"); saveRelayBtn.Click += SaveRelaySettings_Click; rActions.Children.Add(saveRelayBtn);
-            _relaySettingsStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+            var checkRelayBtn = UiTheme.CreateSecondaryButton("Check Relay"); checkRelayBtn.Margin = new Thickness(8, 0, 0, 0);
+            checkRelayBtn.Click += CheckRelay_Click; rActions.Children.Add(checkRelayBtn);
+            var builtInRelayBtn = UiTheme.CreateSecondaryButton("Use OneLink's Relay"); builtInRelayBtn.Margin = new Thickness(8, 0, 0, 0);
+            builtInRelayBtn.Click += (s, e) =>
+            {
+                _settingsRelayUrlBox.Text = AppVersion.DefaultRelayUrl;
+                _settingsRelaySecretBox.Text = AppVersion.DefaultRelaySecret;
+                SetRelayStatus("Press Save & Reconnect to switch back to OneLink's free relay.", UiTheme.TextMuted);
+            };
+            rActions.Children.Add(builtInRelayBtn);
+            _relaySettingsStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 0, 0, 0), MaxWidth = 300 };
             rActions.Children.Add(_relaySettingsStatusText);
             rStack.Children.Add(rActions);
+
+            var selfHost = new TextBlock { FontSize = 12, Foreground = UiTheme.TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 16, 0, 6),
+                Text = "Every PC that connects to another must use the same relay. To host one on this PC, use the card below. For a server or VPS (Linux installer, Docker, Render, OneLinkRelay.exe), see the guide." };
+            rStack.Children.Add(selfHost);
+            var shareActions = new StackPanel { Orientation = Orientation.Horizontal };
+            var guideBtn = UiTheme.CreateGhostButton("Self-Hosting Guide");
+            guideBtn.Click += (s, e) => { try { Process.Start(new ProcessStartInfo(AppVersion.SelfHostingGuideUrl) { UseShellExecute = true }); } catch { } };
+            shareActions.Children.Add(guideBtn);
+            var copyCodeBtn = UiTheme.CreateGhostButton("Copy Setup Code"); copyCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+            copyCodeBtn.Click += (s, e) =>
+            {
+                string err;
+                string norm = RelayHelper.NormalizeAndValidateRelayUrl(_settingsRelayUrlBox.Text, out err);
+                if (err != null) { MessageBox.Show(err, "Invalid Relay URL", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+                if (SafeClipboard.TrySetText(RelayHelper.BuildSetupCode(norm, _settingsRelaySecretBox.Text), this))
+                    SetRelayStatus("Setup code copied. On the other PC, paste it into the Relay URL box and press Save & Reconnect.", UiTheme.AccentGreenText);
+            };
+            shareActions.Children.Add(copyCodeBtn);
+            var pasteCodeBtn = UiTheme.CreateGhostButton("Paste Setup Code"); pasteCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+            pasteCodeBtn.Click += (s, e) =>
+            {
+                string text;
+                if (!SafeClipboard.TryGetText(out text) || string.IsNullOrWhiteSpace(text))
+                {
+                    SetRelayStatus("The clipboard is empty. Copy the setup code first.", UiTheme.AccentAmberText);
+                    return;
+                }
+                ApplyRelaySetupCode(text);
+            };
+            shareActions.Children.Add(pasteCodeBtn);
+            rStack.Children.Add(shareActions);
             stack.Children.Add(relayCard);
+            stack.Children.Add(BuildHostRelayCard());
 
             var updCard = UiTheme.CreateCard("App Updates (Current: v" + AppVersion.Current + ")", "Checks GitHub Releases over HTTPS + TLS 1.2 and verifies SHA-256 before updating.");
             var uStack = (StackPanel)updCard.Child;
@@ -1940,18 +2007,101 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             tb.Text = text;
         }
 
+        /// <summary>The relay this PC uses: the one hosted in this app while it runs, otherwise the one in Settings.</summary>
         private string GetEffectiveRelayUrl()
+        {
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+                return RelayHosting.BuildRelayUrl("127.0.0.1", _hostedRelay.Port, _hostedRelayPin);
+            return GetSavedRelayUrl();
+        }
+
+        private string GetEffectiveRelaySecret()
+        {
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+                return _settings.SelfHostSecret ?? "";
+            return GetSavedRelaySecret();
+        }
+
+        /// <summary>
+        /// How to show a relay to the user: its host name, or while this PC hosts the relay, the public address other
+        /// PCs use (connecting to 127.0.0.1 is only this PC's own way in).
+        /// </summary>
+        private string RelayDisplayName(string relayUrl)
+        {
+            Uri u;
+            if (!Uri.TryCreate(RelayHelper.StripPin(relayUrl ?? ""), UriKind.Absolute, out u)) return relayUrl ?? "";
+            if (_hostedRelay != null && u.IsLoopback)
+            {
+                Uri pub;
+                if (_hostedRelayPublicUrl != null && Uri.TryCreate(RelayHelper.StripPin(_hostedRelayPublicUrl), UriKind.Absolute, out pub))
+                    return pub.IsDefaultPort ? pub.Host : pub.Host + ":" + pub.Port;
+                return "relay on this PC";
+            }
+            return u.Host;
+        }
+
+        private string GetSavedRelayUrl()
         {
             if (_settings != null && !string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
                 return _settings.RelayServerUrl.Trim();
             return (AppVersion.DefaultRelayUrl ?? "").Trim();
         }
 
-        private string GetEffectiveRelaySecret()
+        private string GetSavedRelaySecret()
         {
             if (_settings != null && !string.IsNullOrWhiteSpace(_settings.RelaySecret))
                 return _settings.RelaySecret.Trim();
             return (AppVersion.DefaultRelaySecret ?? "").Trim();
+        }
+
+        private void SetRelayStatus(string text, Brush color)
+        {
+            _relaySettingsStatusText.Text = text;
+            _relaySettingsStatusText.Foreground = color;
+        }
+
+        private void UpdateRelayModeText()
+        {
+            if (_relayModeText == null) return;
+            string url = GetEffectiveRelayUrl();
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+            {
+                _relayModeText.Text = "This PC hosts its own relay (see below) and uses it. The relay above is used again when you stop hosting.";
+                return;
+            }
+            _relayModeText.Text = RelayHelper.IsBuiltInRelay(url)
+                ? "Using OneLink's free relay."
+                : "Using your own relay. Only PCs set to this relay (and its secret) can connect to this PC.";
+        }
+
+        private void ApplyRelaySetupCode(string code)
+        {
+            string url, secret, err;
+            if (!RelayHelper.TryParseSetupCode(code, out url, out secret, out err))
+            {
+                SetRelayStatus(err, UiTheme.AccentAmberText);
+                return;
+            }
+            _settingsRelayUrlBox.Text = url;
+            _settingsRelaySecretBox.Text = secret;
+            SetRelayStatus("Setup code read. Press Save & Reconnect to use this relay.", UiTheme.AccentGreenText);
+        }
+
+        private async void CheckRelay_Click(object sender, RoutedEventArgs e)
+        {
+            var btn = sender as Button;
+            if (btn != null) btn.IsEnabled = false;
+            SetRelayStatus("Checking...", UiTheme.TextMuted);
+            try
+            {
+                string problem = await RelayHelper.CheckRelayAsync(_settingsRelayUrlBox.Text, (_settingsRelaySecretBox.Text ?? "").Trim());
+                if (problem == null) SetRelayStatus("The relay works and accepts the secret.", UiTheme.AccentGreenText);
+                else SetRelayStatus(problem, UiTheme.AccentAmberText);
+            }
+            finally
+            {
+                if (btn != null) btn.IsEnabled = true;
+            }
         }
 
         private async void SaveRelaySettings_Click(object sender, RoutedEventArgs e)
@@ -1970,23 +2120,264 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _settings.RelaySecret = (_settingsRelaySecretBox.Text ?? "").Trim();
             _settings.AutoStartInternetShare = _autoStartShareCheck.IsChecked == true;
             _settingsStore.Save(_settings);
+            UpdateRelayModeText();
 
-            StopHostAutoLoop();
-            CloseSessionBar();
-            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+            {
+                SetRelayStatus("Saved. This PC keeps using the relay it hosts until you stop hosting.", UiTheme.TextMuted);
+                return;
+            }
 
             if (!string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
             {
-                bool ok = await TryStartScreenHostAsync(true);
-                _relaySettingsStatusText.Text = ok ? "Connected to " + _settings.RelayServerUrl : "Saved (relay offline)";
+                bool ok = await ReconnectHostAsync(true);
+                _relaySettingsStatusText.Text = ok ? "Connected to " + RelayHelper.StripPin(_settings.RelayServerUrl) : "Saved (relay offline)";
                 _relaySettingsStatusText.Foreground = ok ? UiTheme.AccentGreenText : UiTheme.AccentAmberText;
-                if (ok && _settings.AutoStartInternetShare == true) StartHostAutoLoop();
             }
             else
             {
+                StopHostAutoLoop();
+                CloseSessionBar();
+                if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
                 _relaySettingsStatusText.Text = "Relay URL cleared.";
                 _relaySettingsStatusText.Foreground = UiTheme.TextMuted;
             }
+        }
+
+        // ---- HOST A RELAY ON THIS PC ----
+
+        private UIElement BuildHostRelayCard()
+        {
+            var card = UiTheme.CreateCard("Host a Relay on This PC",
+                "Run your own relay right here, with no server to rent. OneLink opens Windows Firewall for it and asks your router to forward the port when it can.");
+            var st = (StackPanel)card.Child;
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+            _hostRelayPortBox = UiTheme.CreateTextBox();
+            _hostRelayPortBox.Text = (_settings.SelfHostPort ?? RelayHosting.DefaultPort).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var pWrap = UiTheme.WrapField("Port", _hostRelayPortBox); Grid.SetColumn(pWrap, 0); grid.Children.Add(pWrap);
+            _hostRelayAddressBox = UiTheme.CreateTextBox();
+            _hostRelayAddressBox.Text = _settings.SelfHostAddress ?? "";
+            var aWrap = UiTheme.WrapField("Internet address (optional, e.g. a dynamic DNS name; blank = automatic)", _hostRelayAddressBox);
+            Grid.SetColumn(aWrap, 2); grid.Children.Add(aWrap);
+            st.Children.Add(grid);
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
+            _hostRelayBtn = UiTheme.CreatePrimaryButton("Start Hosting");
+            _hostRelayBtn.Click += async (s, e) =>
+            {
+                if (_hostedRelay != null) await StopHostedRelayAsync();
+                else await StartHostedRelayAsync(true);
+            };
+            actions.Children.Add(_hostRelayBtn);
+            _hostRelayCopyBtn = UiTheme.CreateSecondaryButton("Copy Setup Code for Other PCs");
+            _hostRelayCopyBtn.Margin = new Thickness(8, 0, 0, 0);
+            _hostRelayCopyBtn.IsEnabled = false;
+            _hostRelayCopyBtn.Click += (s, e) =>
+            {
+                if (_hostedRelayPublicUrl == null)
+                {
+                    MessageBox.Show("OneLink couldn't find this PC's internet address. Type it (or a dynamic DNS name) in the Internet address box, then stop and start hosting.",
+                        "Internet Address Needed", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                if (SafeClipboard.TrySetText(RelayHelper.BuildSetupCode(_hostedRelayPublicUrl, _settings.SelfHostSecret), this))
+                    SetStatus("Setup code copied. On the other PC: Settings > Paste Setup Code > Save & Reconnect.");
+            };
+            actions.Children.Add(_hostRelayCopyBtn);
+            st.Children.Add(actions);
+
+            _hostRelayStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
+                Text = "The relay runs while OneLink is open and starts again with OneLink until you stop it." };
+            st.Children.Add(_hostRelayStatusText);
+            return card;
+        }
+
+        private void UpdateHostRelayUi()
+        {
+            if (_hostRelayBtn == null) return;
+            bool running = _hostedRelay != null;
+            _hostRelayBtn.Content = running ? "Stop Hosting" : "Start Hosting";
+            _hostRelayBtn.IsEnabled = !_hostRelayBusy;
+            _hostRelayCopyBtn.IsEnabled = running && !_hostRelayBusy;
+            _hostRelayPortBox.IsEnabled = !running && !_hostRelayBusy;
+            _hostRelayAddressBox.IsEnabled = !running && !_hostRelayBusy;
+        }
+
+        private void SetHostRelayStatus(string text, Brush color)
+        {
+            if (_hostRelayStatusText == null) return;
+            _hostRelayStatusText.Text = text;
+            _hostRelayStatusText.Foreground = color;
+        }
+
+        /// <summary>
+        /// Starts the relay in this app: certificate, firewall rule (UAC prompt only when the user pressed the button),
+        /// listening socket, router port forwarding, then moves this PC's own sharing onto it.
+        /// </summary>
+        private async Task StartHostedRelayAsync(bool userInitiated)
+        {
+            if (_hostRelayBusy || _hostedRelay != null) return;
+            int port;
+            string portText = _hostRelayPortBox != null ? _hostRelayPortBox.Text : (_settings.SelfHostPort ?? RelayHosting.DefaultPort).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!int.TryParse((portText ?? "").Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) || port < 1 || port > 65535)
+            {
+                if (userInitiated) MessageBox.Show("Enter a port number from 1 to 65535 (443 works best).", "Invalid Port", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            string addressText = _hostRelayAddressBox != null ? _hostRelayAddressBox.Text : _settings.SelfHostAddress;
+            string address = null;
+            if (!string.IsNullOrWhiteSpace(addressText))
+            {
+                address = RelayHosting.NormalizePublicAddress(addressText);
+                if (address == null)
+                {
+                    if (userInitiated) MessageBox.Show("Enter just a host name or IP address, like myhome.duckdns.org, or leave it blank.", "Invalid Address", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
+            _hostRelayBusy = true;
+            UpdateHostRelayUi();
+            try
+            {
+                _settings.SelfHostPort = port;
+                _settings.SelfHostAddress = address ?? "";
+                if (string.IsNullOrEmpty(_settings.SelfHostSecret)) _settings.SelfHostSecret = RelayHosting.GenerateSecret();
+                _settingsStore.Save(_settings);
+                string secret = _settings.SelfHostSecret;
+
+                SetHostRelayStatus("Starting the relay...", UiTheme.TextMuted);
+                System.Security.Cryptography.X509Certificates.X509Certificate2 cert;
+                try { cert = await Task.Run(() => RelayHosting.GetOrCreateCertificate()); }
+                catch (Exception ex)
+                {
+                    SetHostRelayStatus("Could not create the relay's certificate: " + ex.Message, UiTheme.AccentAmberText);
+                    return;
+                }
+
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                string firewallNote;
+                if (await Task.Run(() => RelayHosting.FirewallRuleExists(port, exe)))
+                {
+                    firewallNote = "Windows Firewall: allowed.";
+                }
+                else if (userInitiated)
+                {
+                    SetHostRelayStatus("Allowing OneLink through Windows Firewall (Windows asks for permission)...", UiTheme.TextMuted);
+                    string fwErr = await HostServiceManager.RequestRelayFirewallAsync(port);
+                    firewallNote = fwErr == null ? "Windows Firewall: allowed."
+                        : "Windows Firewall: not changed (" + fwErr.TrimEnd('.') + "). If Windows asks whether to allow OneLink, choose Allow.";
+                }
+                else
+                {
+                    firewallNote = "Windows Firewall has no rule for the relay yet: press Stop Hosting, then Start Hosting, to add it.";
+                }
+
+                var server = new EmbeddedRelayServer(new EmbeddedRelayOptions { Port = port, Secret = secret, Certificate = cert });
+                try { server.Start(); }
+                catch (System.Net.Sockets.SocketException ex)
+                {
+                    string why = ex.SocketErrorCode == System.Net.Sockets.SocketError.AddressAlreadyInUse
+                        ? "Port " + port + " is already used by another program. Try another port, such as 29473."
+                        : "Could not listen on port " + port + " (" + ex.Message + ").";
+                    SetHostRelayStatus(why, UiTheme.AccentAmberText);
+                    return;
+                }
+                _hostedRelay = server;
+                _hostedRelayPin = RelayHelper.CertificatePin(cert);
+                _settings.SelfHostRelay = true;
+                _settingsStore.Save(_settings);
+                UpdateHostRelayUi();
+
+                SetHostRelayStatus("Relay running. Setting up router port forwarding...", UiTheme.TextMuted);
+                RelayHosting.PortForwardResult fwd = await Task.Run(() => RelayHosting.TryForwardPort(port));
+                string publicIp = fwd.PublicAddress;
+                if (address == null && publicIp == null) publicIp = await Task.Run(() => RelayHosting.LookUpPublicIPv4());
+                string shownAddress = address ?? publicIp;
+                // Other PCs use the router's port, which differs from the relay's when the router wouldn't forward that one.
+                int publicPort = fwd.Forwarded ? fwd.ExternalPort : port;
+                _hostedRelayExternalPort = fwd.Forwarded ? fwd.ExternalPort : 0;
+                _hostedRelayPublicUrl = shownAddress != null ? RelayHosting.BuildRelayUrl(shownAddress, publicPort, _hostedRelayPin) : null;
+
+                string lan = RelayHosting.GetLanIPv4() ?? "this PC";
+                string routerNote = fwd.Forwarded
+                    ? (publicPort == port ? "Router: port " + port + " forwarded automatically."
+                                          : "Router: port " + port + " is taken on your router, so it forwards port " + publicPort + " to this relay instead.") +
+                      (fwd.Problem != null ? " " + fwd.Problem : "")
+                    : "Router: " + (fwd.Problem ?? "automatic port forwarding didn't work.") + " In your router's settings, forward TCP port " + port + " to " + lan + ".";
+                string addrNote = _hostedRelayPublicUrl != null
+                    ? "Other PCs reach it at " + RelayHelper.StripPin(_hostedRelayPublicUrl).Replace("/ws", "") + ". Press Copy Setup Code and send it to them."
+                    : "OneLink couldn't find this PC's internet address. Type it in the Internet address box.";
+                bool allGood = fwd.Forwarded && fwd.Problem == null && _hostedRelayPublicUrl != null && firewallNote == "Windows Firewall: allowed.";
+                SetHostRelayStatus("Relay running on port " + port + ".\n" + firewallNote + "\n" + routerNote + "\n" + addrNote,
+                    allGood ? UiTheme.AccentGreenText : UiTheme.AccentAmberText);
+
+                UpdateRelayModeText();
+                await ReconnectHostAsync(false);
+            }
+            finally
+            {
+                _hostRelayBusy = false;
+                UpdateHostRelayUi();
+            }
+        }
+
+        private async Task StopHostedRelayAsync()
+        {
+            if (_hostRelayBusy || _hostedRelay == null) return;
+            _hostRelayBusy = true;
+            UpdateHostRelayUi();
+            try
+            {
+                int forwarded = _hostedRelayExternalPort;
+                _hostedRelay.Dispose();
+                _hostedRelay = null;
+                _hostedRelayPublicUrl = null;
+                _settings.SelfHostRelay = false;
+                _settingsStore.Save(_settings);
+                SetHostRelayStatus("Relay stopped. This PC uses the relay above again.", UiTheme.TextMuted);
+                UpdateRelayModeText();
+                if (forwarded > 0) await Task.Run(() => RelayHosting.TryRemovePortForward(forwarded));
+                _hostedRelayExternalPort = 0;
+                await ReconnectHostAsync(false);
+            }
+            finally
+            {
+                _hostRelayBusy = false;
+                UpdateHostRelayUi();
+            }
+        }
+
+        /// <summary>Drops this PC's current relay connection and connects again to the effective relay.</summary>
+        private async Task<bool> ReconnectHostAsync(bool userInitiated)
+        {
+            bool wasSharing = _screenHost != null && _screenHost.IsRunning;
+            StopHostAutoLoop();
+            CloseSessionBar();
+            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+            if (string.IsNullOrWhiteSpace(GetEffectiveRelayUrl())) return false;
+            bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
+            if (userInitiated)
+            {
+                bool ok = await TryStartScreenHostAsync(true);
+                if (ok && autoShare) StartHostAutoLoop();
+                return ok;
+            }
+            // The auto loop connects now and keeps retrying, so sharing survives a relay that is still starting.
+            if (wasSharing || autoShare) StartHostAutoLoop();
+            return true;
+        }
+
+        private async Task StartupWithHostedRelayAsync()
+        {
+            await StartHostedRelayAsync(false);
+            if (_hostedRelay != null) return; // StartHostedRelayAsync reconnected sharing to it
+            bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
+            if (autoShare && !string.IsNullOrWhiteSpace(GetEffectiveRelayUrl())) StartHostAutoLoop();
         }
 
         private void LaunchQuickAssist()

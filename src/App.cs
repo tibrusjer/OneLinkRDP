@@ -14,6 +14,7 @@ namespace SecureRdpManager
                 return 1;
             }
             var app = new Application { ShutdownMode = ShutdownMode.OnLastWindowClose };
+            UiTheme.ApplyAppResources(app);
             app.Startup += (s, e) => { if (!RecordingPlayerWindow.TryOpen(null, path)) app.Shutdown(1); };
             return app.Run();
         }
@@ -31,6 +32,7 @@ namespace SecureRdpManager
                 if (mode == "--uninstall-service") return HostServiceManager.UninstallElevated();
                 if (mode == "--unattended-setup") return HostServiceManager.UnattendedSetupElevated(args);
                 if (mode == "--unattended-off") return HostServiceManager.UnattendedOffElevated();
+                if (mode == "--relay-firewall") return HostServiceManager.RelayFirewallElevated(args);
                 if (mode == "--play" || (args.Length == 1 && args[0].EndsWith(SessionRecordingWriter.Extension, StringComparison.OrdinalIgnoreCase)))
                     return PlayRecording(mode == "--play" ? (args.Length > 1 ? args[1] : null) : args[0]);
             }
@@ -49,6 +51,8 @@ namespace SecureRdpManager
             {
                 var app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                UiTheme.ThrowOnResourceError = smokeTest;
+                UiTheme.ApplyAppResources(app);
                 if (!smokeTest)
                 {
                     app.DispatcherUnhandledException += (s, e) =>
