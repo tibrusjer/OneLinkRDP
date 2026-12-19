@@ -20,6 +20,8 @@ from any modern browser, phones included, with nothing installed. The relay serv
   sends are checked against their SHA-256 and saved through the browser's downloads. The page holds a file
   in memory, so the browser limit is 512 MB each way.
 
+- Chat: **Chat** sends a message; messages from the PC show as a notice.
+
 Not in the browser yet: recording, drawing, command prompt, restart, privacy mode.
 
 ## Security

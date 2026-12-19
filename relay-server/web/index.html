@@ -62,6 +62,7 @@
      <button id="btnClip" title="Send this device's copied text to the partner PC's clipboard">Paste text</button>
     <button id="btnFile" title="Send files to the partner PC (they arrive in its Downloads\OneLink Received folder)">Send file</button>
     <input id="filePick" type="file" multiple style="display:none">
+    <button id="btnChat" title="Send a message to the person at the partner PC">Chat</button>
     <button id="btnWin" title="Press the Windows key">Win</button>
     <button id="btnCad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
     <button id="btnView" title="Only watch: send no mouse or keyboard">View only</button>
@@ -181,7 +182,7 @@ async function onFrame(data) {
     case C.T.ClipboardText: if (authed) onHostClipboard(C.text(p)); break;
     case C.T.FileOffer: case C.T.FileChunk: case C.T.FileComplete: case C.T.FileCancel: if (authed) await onFilePacket(pkt.type, C.decodeFile(pkt.type, p)); break;
     case C.T.HostNotice: if (authed) notice('Partner PC: ' + C.text(p)); break;
-    case C.T.ChatMessage: if (authed && p.length) notice('Message from the partner PC: ' + C.text(p)); break;
+    case C.T.ChatMessage: if (authed && p.length) { notice('Message from the partner PC: ' + C.text(p)); if (navigator.vibrate) navigator.vibrate(80); } break;
     case C.T.Disconnect: throw new Error('The partner PC ended the session.');
   }
 }
@@ -393,6 +394,14 @@ async function onFilePacket(type, m) {
     notice('File transfer stopped' + (f ? ' (' + f.name + ')' : '') + (m.reason ? ': ' + m.reason : '.'));
   }
 }
+
+// ---- chat ----
+$('btnChat').onclick = async () => {
+  const text = (prompt('Message to the person at the partner PC:') || '').replace(/[\u0000-\u0008\u000B-\u001F]/g, '').trim();
+  if (!text) return;
+  await send(C.T.ChatMessage, C.utf8(text.slice(0, 2000)));
+  notice('You: ' + text.slice(0, 200));
+};
 
 // ---- toolbar ----
 $('btnWin').onclick = () => sendCmd(C.CMD.WinKey);
