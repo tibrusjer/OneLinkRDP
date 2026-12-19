@@ -495,6 +495,19 @@ namespace SecureRdpManager
                     using (SessionUser client = SessionUser.FromProcess(pid))
                     {
                         if (client == null) { try { pipe.Disconnect(); } catch { } continue; }
+                        // This connection may only ever show the sign-in screen. The moment anyone signs in to this
+                        // session (possibly another user, in the same session number), end this agent process at
+                        // once, which stops the stream; the service starts a fresh agent for the new user.
+                        var watch = new Thread(() =>
+                        {
+                            while (true)
+                            {
+                                Thread.Sleep(200);
+                                using (SessionUser signedIn = SessionUser.ForSession(session))
+                                    if (signedIn != null) Environment.Exit(6);
+                            }
+                        }) { IsBackground = true, Name = "OneLink sign-in watch" };
+                        watch.Start();
                         try { new AgentConnection(pipe, client, sas, unattended).Run(); }
                         catch { }
                     }
@@ -571,6 +584,20 @@ namespace SecureRdpManager
             _user = user;
             _sas = sas;
             _unattended = unattended;
+        }
+
+        /// <summary>True when the pipe was created by SYSTEM or an elevated administrator (owner SID), i.e. by the
+        /// helper's agent and not by a program the signed-in user started. Reading the owner needs only READ_CONTROL,
+        /// which a read/write client handle has, so this also works for standard users.</summary>
+        internal static bool ServerIsInstalledHelper(NamedPipeClientStream pipe)
+        {
+            try
+            {
+                var owner = pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                return owner != null && (owner.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                                         owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid));
+            }
+            catch { return false; }
         }
 
         private void Send(Dictionary<string, object> msg)
@@ -985,6 +1012,14 @@ namespace SecureRdpManager
             try
             {
                 pipe.Connect(1500);
+                // The PIN and relay secret go over this pipe: only talk to the helper's own agent, which runs as SYSTEM
+                // (a program the user started could have created a pipe with this name while the agent was down).
+                if (!AgentConnection.ServerIsInstalledHelper(pipe))
+                {
+                    pipe.Dispose();
+                    unavailableReason = "another program answered instead of the helper.";
+                    return null;
+                }
                 var hello = AgentProtocol.Msg("hello");
                 hello["proto"] = AgentProtocol.Version;
                 hello["version"] = AppVersion.Current;

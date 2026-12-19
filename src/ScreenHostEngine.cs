@@ -1436,7 +1436,15 @@ namespace SecureRdpManager
         {
             TcpClient client;
             int gen;
-            lock (_directLock) { client = _directClient; gen = _directGen; }
+            bool pending;
+            lock (_directLock) { client = _directClient; gen = _directGen; pending = _directListener != null; }
+            // The accept task sends its "ok" byte before it stores the link, so the viewer's marker can arrive over
+            // the relay first: wait briefly for that store instead of ignoring the switch (which stalled the session).
+            for (int i = 0; client == null && pending && i < 60 && !token.IsCancellationRequested; i++)
+            {
+                await Task.Delay(50, token).ConfigureAwait(false);
+                lock (_directLock) { client = _directClient; pending = _directListener != null && gen == _directGen; }
+            }
             if (client == null || _directSend) return;
             NetworkStream stream = client.GetStream();
             _directStream = stream;
