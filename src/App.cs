@@ -33,6 +33,7 @@ namespace SecureRdpManager
                 if (mode == "--unattended-setup") return HostServiceManager.UnattendedSetupElevated(args);
                 if (mode == "--unattended-off") return HostServiceManager.UnattendedOffElevated();
                 if (mode == "--relay-firewall") return HostServiceManager.RelayFirewallElevated(args);
+                if (mode == "--virtual-display") return HostServiceManager.VirtualDisplayElevated();
                 if (mode == "--play" || (args.Length == 1 && args[0].EndsWith(SessionRecordingWriter.Extension, StringComparison.OrdinalIgnoreCase)))
                     return PlayRecording(mode == "--play" ? (args.Length > 1 ? args[1] : null) : args[0]);
             }

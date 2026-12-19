@@ -587,6 +587,12 @@ namespace SecureRdpManager
         /// </summary>
         public Func<bool> RestartHandler { get; set; }
 
+        /// <summary>
+        /// Installs a virtual monitor (VirtualDisplay.Install) for a PC without one. Set by unattended access, whose
+        /// helper runs with the rights a driver install needs. Returns null on success, otherwise the reason.
+        /// </summary>
+        public Func<string> VirtualDisplayHandler { get; set; }
+
         private volatile bool _inputPaused;
         private volatile bool _clipboardBlocked;
         private volatile bool _filesBlocked;
@@ -1145,6 +1151,23 @@ namespace SecureRdpManager
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
                         }
+                        else if (cmd == RemoteControlCommand.AddVirtualDisplay)
+                        {
+                            Func<string> add = VirtualDisplayHandler;
+                            string notice;
+                            if (add == null || _sessionKind != CredentialKind.UnattendedPassword)
+                                notice = "A virtual screen can only be added remotely in a session opened with this PC's unattended access password. At the PC, use Settings > Add a Virtual Screen.";
+                            else
+                            {
+                                await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes("Adding a virtual screen. This takes up to a minute..."), token).ConfigureAwait(false);
+                                string err;
+                                try { err = await Task.Run(add).ConfigureAwait(false); } catch (Exception ex) { err = ex.Message; }
+                                notice = err == null ? "Virtual screen added. The picture should appear in a few seconds." : err;
+                                RaiseStatus(err == null ? "Partner added a virtual screen to this PC." : "Partner asked for a virtual screen: " + err);
+                                if (err == null) _keyframeRequested = true;
+                            }
+                            await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
                         else if (cmd == RemoteControlCommand.ShellOpen)
                         {
                             OpenShell(token);
@@ -1695,7 +1718,7 @@ namespace SecureRdpManager
             sent = true;
             string why = string.IsNullOrWhiteSpace(problem) ? "" : " (" + problem.Trim().TrimEnd('.') + ")";
             string notice = "The partner PC can't capture its screen right now" + why + ". If Windows Remote Desktop was used on it, " +
-                "its own screen is disconnected: sign in at that PC, or use Ctrl+Alt+Del. A PC without a monitor needs one turned on, or a dummy display plug.";
+                "its own screen is disconnected: sign in at that PC, or use Ctrl+Alt+Del. A PC without a monitor needs a virtual screen (More > Add a virtual screen), a monitor turned on, or a dummy display plug.";
             try { SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).GetAwaiter().GetResult(); }
             catch { }
             RaiseStatus("No screen picture to send" + why + ".");

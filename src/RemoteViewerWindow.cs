@@ -386,6 +386,22 @@ namespace SecureRdpManager
             restartItem.Click += (s, e) => RequestRemoteRestart();
             moreMenu.Items.Add(restartItem);
 
+            var vdItem = new MenuItem
+            {
+                Header = unattendedSession ? "Add a virtual screen (for a PC without a monitor)" : "Add a virtual screen (needs the unattended password)",
+                IsEnabled = unattendedSession
+            };
+            vdItem.Click += (s, e) =>
+            {
+                var answer = MessageBox.Show(this,
+                    "Install a virtual screen on the partner PC?\n\nUse this when that PC has no monitor, so Windows draws a desktop OneLink can show. " +
+                    "It installs the free, signed Virtual Display Driver, which acts like a 1080p monitor.",
+                    "Add a virtual screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer == MessageBoxResult.Yes)
+                    SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.AddVirtualDisplay });
+            };
+            moreMenu.Items.Add(vdItem);
+
             var moreBtn = UiTheme.CreateSecondaryButton("More ▾");
             moreBtn.Padding = new Thickness(10, 5, 10, 5);
             moreBtn.FontSize = 12;

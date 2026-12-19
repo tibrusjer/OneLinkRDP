@@ -106,6 +106,19 @@ namespace SecureRdpManager
             return RunElevatedAsync("--relay-firewall " + port.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
+        /// <summary>Installs a virtual monitor for a PC without one (UAC prompt).</summary>
+        public static Task<string> RequestVirtualDisplayAsync()
+        {
+            return RunElevatedAsync("--virtual-display");
+        }
+
+        /// <summary>Elevated: "--virtual-display" installs the Virtual Display Driver.</summary>
+        public static int VirtualDisplayElevated()
+        {
+            if (!IsAdmin()) return ExitNotAdmin;
+            return VirtualDisplay.Install() == null ? ExitOk : ExitConfigFailed;
+        }
+
         /// <summary>Elevated: "--relay-firewall port" adds or replaces the rule for this exe and port.</summary>
         public static int RelayFirewallElevated(string[] args)
         {
@@ -150,7 +163,9 @@ namespace SecureRdpManager
                             case ExitScFailed: return "Windows refused to register the service.";
                             case ExitStartFailed: return "The service was installed but did not start.";
                             case ExitCancelled: return "Cancelled.";
-                            case ExitConfigFailed: return arg.StartsWith("--relay-firewall") ? "Windows Firewall refused the rule." : "Could not save the unattended access settings.";
+                            case ExitConfigFailed: return arg.StartsWith("--relay-firewall") ? "Windows Firewall refused the rule."
+                                : arg.StartsWith("--virtual-display") ? "Could not install the virtual screen driver."
+                                : "Could not save the unattended access settings.";
                             case ExitBadArguments: return "OneLink passed the helper invalid settings.";
                             default: return "The installer failed (code " + p.ExitCode + ").";
                         }
