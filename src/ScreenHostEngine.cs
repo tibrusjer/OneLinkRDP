@@ -454,6 +454,12 @@ namespace SecureRdpManager
         /// </summary>
         public Func<bool> RestartHandler { get; set; }
 
+        /// <summary>
+        /// Restarts the PC in Safe Mode with networking (one boot). Same rules as <see cref="RestartHandler"/>.
+        /// Returns null on success, otherwise the reason it failed.
+        /// </summary>
+        public Func<string> SafeModeRestartHandler { get; set; }
+
         private volatile bool _inputPaused;
         private volatile bool _clipboardBlocked;
         private volatile bool _filesBlocked;
@@ -935,7 +941,7 @@ namespace SecureRdpManager
                         else if (cmd == RemoteControlCommand.QualityHD) _quality = StreamQuality.HD;
                         else if (cmd == RemoteControlCommand.RequestKeyframe) _keyframeRequested = true;
                         else if (_inputPaused && (cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention ||
-                                                  cmd == RemoteControlCommand.RestartHost))
+                                                  cmd == RemoteControlCommand.RestartHost || cmd == RemoteControlCommand.RestartHostSafeMode))
                         {
                             // Paused by the person at this PC: no input of any kind.
                         }
@@ -965,6 +971,23 @@ namespace SecureRdpManager
                                 try { ok = restart(); } catch { ok = false; }
                                 notice = ok ? "Restarting now. OneLink reconnects when the PC is back." : "Windows refused to restart the PC.";
                                 RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
+                            }
+                            await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.RestartHostSafeMode)
+                        {
+                            Func<string> restart = SafeModeRestartHandler;
+                            string notice;
+                            if (restart == null || _sessionKind != CredentialKind.UnattendedPassword)
+                                notice = "This PC can only be restarted in Safe Mode in a session opened with its unattended access password.";
+                            else
+                            {
+                                string error;
+                                try { error = restart(); } catch (Exception ex) { error = ex.Message; }
+                                notice = error == null
+                                    ? "Restarting in Safe Mode with networking. OneLink reconnects when the PC is back. The restart after that goes back to normal Windows."
+                                    : error;
+                                RaiseStatus(error == null ? "Partner restarted this PC in Safe Mode." : "Partner asked for a Safe Mode restart: " + error);
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
                         }

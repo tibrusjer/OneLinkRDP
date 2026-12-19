@@ -286,6 +286,7 @@ namespace SecureRdpManager
             StopService();
             UnattendedConfig.Delete(); // no helper, no unattended access
             try { File.Delete(ConnectionLog.UnattendedLogPath); } catch { } // so the folder can go too
+            SafeModeRestart.Unregister();
             if (IsInstalled() && Sc("delete " + ServiceName) != 0) return ExitScFailed;
             RestoreSoftwareSas();
 
@@ -424,6 +425,9 @@ namespace SecureRdpManager
             _sasEvent = new EventWaitHandle(false, EventResetMode.AutoReset, _sasEventName, out created, sec);
             var sasThread = new Thread(SasLoop) { IsBackground = true, Name = "OneLink SAS" };
             sasThread.Start();
+
+            // A Safe Mode restart is for one boot only: undo it now, so the next restart is normal Windows again.
+            try { SafeModeRestart.ClearIfPending(); } catch { }
 
             _timer = new Timer(_ => EnsureAgent(), null, 0, 3000);
         }

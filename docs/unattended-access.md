@@ -98,6 +98,24 @@ with the same password every 10 seconds for up to 6 minutes. The button is greye
 hosts refuse the command from them (`HostNotice` packet 33 tells the viewer why), because a PIN session
 couldn't reconnect after a restart.
 
+### Restart in Safe Mode
+
+**More > Restart the partner PC in Safe Mode and reconnect** (`ControlCommand 0x28`, same password-only rule)
+restarts the remote PC in *Safe Mode with networking*, which helps remove a driver or program that breaks
+normal Windows. The SYSTEM agent (`src/SafeModeRestart.cs`):
+
+1. registers the helper service under `HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\OneLinkRemote`
+   so it starts in Safe Mode and OneLink stays reachable there,
+2. writes `C:\Program Files\OneLink\safeboot-pending.flag`, runs `bcdedit /set {current} safeboot network`
+   and restarts in 5 seconds.
+
+When the helper service starts again (now in Safe Mode) and finds the flag, it runs
+`bcdedit /deletevalue {current} safeboot`, so only one boot is affected: the next restart (for example
+**Restart PC** from the viewer) goes back to normal Windows, even if nobody reconnects. If `bcdedit` refuses
+(BitLocker or policy), nothing is restarted and the viewer is told why. Uninstalling the helper removes the
+Safe Mode registration and undoes a pending Safe Mode boot. In Safe Mode the screen is captured with the GDI
+fallback (no GPU driver), so it may look lower resolution.
+
 ## Testing
 
 - `run-tests.ps1` covers the credential rules, the password handshake, config round-trips, and a live host

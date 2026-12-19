@@ -274,8 +274,16 @@ namespace SecureRdpManager
                 Header = unattendedSession ? "Restart the partner PC and reconnect" : "Restart the partner PC (needs the unattended password)",
                 IsEnabled = unattendedSession
             };
-            restartItem.Click += (s, e) => RequestRemoteRestart();
+            restartItem.Click += (s, e) => RequestRemoteRestart(false);
             moreMenu.Items.Add(restartItem);
+
+            var safeModeItem = new MenuItem
+            {
+                Header = unattendedSession ? "Restart the partner PC in Safe Mode and reconnect" : "Restart in Safe Mode (needs the unattended password)",
+                IsEnabled = unattendedSession
+            };
+            safeModeItem.Click += (s, e) => RequestRemoteRestart(true);
+            moreMenu.Items.Add(safeModeItem);
 
             var moreBtn = UiTheme.CreateSecondaryButton("More ▾");
             moreBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -553,16 +561,23 @@ namespace SecureRdpManager
 
         private static readonly TimeSpan ReconnectWindow = TimeSpan.FromMinutes(6);
 
-        private void RequestRemoteRestart()
+        private void RequestRemoteRestart(bool safeMode)
         {
             if (!_authenticated) return;
-            var answer = MessageBox.Show(this,
-                "Restart the partner PC now?\n\nUnsaved work on that PC will be lost. OneLink reconnects with the same password when it's back.",
-                "Restart remote PC", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            var answer = safeMode
+                ? MessageBox.Show(this,
+                    "Restart the partner PC in Safe Mode with networking?\n\nUnsaved work on that PC will be lost. Safe Mode starts Windows with only the basic drivers, " +
+                    "which helps remove a driver or program that breaks normal Windows. OneLink reconnects with the same password when it's back. " +
+                    "The restart after that goes back to normal Windows.",
+                    "Restart remote PC in Safe Mode", MessageBoxButton.YesNo, MessageBoxImage.Warning)
+                : MessageBox.Show(this,
+                    "Restart the partner PC now?\n\nUnsaved work on that PC will be lost. OneLink reconnects with the same password when it's back.",
+                    "Restart remote PC", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (answer != MessageBoxResult.Yes) return;
             _restartRequested = true;
             _reconnectDeadlineUtc = DateTime.UtcNow + ReconnectWindow;
-            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RestartHost });
+            SendPacketFireAndForget(RemotePacketType.ControlCommand,
+                new byte[] { safeMode ? RemoteControlCommand.RestartHostSafeMode : RemoteControlCommand.RestartHost });
         }
 
         /// <summary>Drops the old connection and keys, and prepares a fresh handshake with the same credential.</summary>
