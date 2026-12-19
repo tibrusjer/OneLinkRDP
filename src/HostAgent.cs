@@ -114,6 +114,9 @@ namespace SecureRdpManager
             return "OneLinkHostAgent-" + sessionId;
         }
 
+        /// <summary>The console agent's pipe for OneLink windows in disconnected (closed Remote Desktop) sessions.</summary>
+        public const string ConsolePipeName = "OneLinkHostAgent-console";
+
         public static Dictionary<string, object> Msg(string type)
         {
             var m = new Dictionary<string, object>();
@@ -240,6 +243,29 @@ namespace SecureRdpManager
             finally { CloseHandle(token); }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+        /// <summary>The user a process runs as (SYSTEM only). Null if the process or its token can't be opened.</summary>
+        public static SessionUser FromProcess(uint processId)
+        {
+            const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+            const uint TOKEN_QUERY = 0x0008, TOKEN_DUPLICATE = 0x0002, TOKEN_IMPERSONATE = 0x0004;
+            IntPtr proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+            if (proc == IntPtr.Zero) return null;
+            try
+            {
+                IntPtr token;
+                if (!OpenProcessToken(proc, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, out token)) return null;
+                try { return new SessionUser(new WindowsIdentity(token)); }
+                finally { CloseHandle(token); }
+            }
+            finally { CloseHandle(proc); }
+        }
+
         public SecurityIdentifier Sid { get { return _identity.User; } }
 
         /// <summary>The user's token, owned by this object (valid until Dispose).</summary>
@@ -253,6 +279,56 @@ namespace SecureRdpManager
         public void Dispose()
         {
             _identity.Dispose();
+        }
+    }
+
+    /// <summary>Windows session states (Remote Desktop sessions that were closed stay "disconnected").</summary>
+    internal static class WindowsSessions
+    {
+        private const int WTSConnectState = 8;
+        private const int WTSDisconnected = 4;
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytes);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSEnumerateSessions(IntPtr server, uint reserved, uint version, out IntPtr sessions, out uint count);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr memory);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WTS_SESSION_INFO
+        {
+            public uint SessionId;
+            public IntPtr WinStationName;
+            public int State;
+        }
+
+        public static bool IsDisconnected(uint sessionId)
+        {
+            IntPtr buf; uint bytes;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, WTSConnectState, out buf, out bytes)) return false;
+            try { return bytes >= 4 && Marshal.ReadInt32(buf) == WTSDisconnected; }
+            finally { WTSFreeMemory(buf); }
+        }
+
+        /// <summary>True when some session other than <paramref name="except"/> is disconnected (a closed Remote Desktop session).</summary>
+        public static bool AnyDisconnected(uint except)
+        {
+            IntPtr list; uint count;
+            if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out list, out count)) return false;
+            try
+            {
+                int size = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+                for (int i = 0; i < count; i++)
+                {
+                    var info = (WTS_SESSION_INFO)Marshal.PtrToStructure(new IntPtr(list.ToInt64() + i * size), typeof(WTS_SESSION_INFO));
+                    if (info.SessionId != 0 && info.SessionId != except && info.State == WTSDisconnected) return true;
+                }
+                return false;
+            }
+            finally { WTSFreeMemory(list); }
         }
     }
 
@@ -318,10 +394,12 @@ namespace SecureRdpManager
             }
 
             SessionUser user = SessionUser.ForSession(session);
-            if (user == null && unattended == null) return 4; // nobody signed in; the service starts us again after sign-in
+            // Sign-in screen: a OneLink window left in a closed Remote Desktop session can't capture anything
+            // itself, so it may host this screen (the sign-in screen) through us until someone signs in here.
+            if (user == null) ServeDetachedWindowsUntilSignIn(session, sas, unattended);
             while (user == null)
             {
-                Thread.Sleep(2000); // the window's pipe is only useful once someone has signed in
+                Thread.Sleep(2000);
                 user = SessionUser.ForSession(session);
             }
 
@@ -355,6 +433,69 @@ namespace SecureRdpManager
                         }
 
                         try { new AgentConnection(pipe, user, sas, unattended).Run(); }
+                        catch { }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// While nobody is signed in to this (console) session, accepts OneLink windows from disconnected sessions
+        /// on AgentProtocol.ConsolePipeName. Only a process in a disconnected session gets through; it then hosts
+        /// this session's screen, which shows the Windows sign-in screen, so a viewer still needs a Windows account.
+        /// </summary>
+        private static void ServeDetachedWindowsUntilSignIn(int session, SecureAttentionSignal sas, UnattendedHost unattended)
+        {
+            while (true)
+            {
+                using (SessionUser signedIn = SessionUser.ForSession(session))
+                    if (signedIn != null) return;
+
+                NamedPipeServerStream pipe;
+                try
+                {
+                    var ps = new PipeSecurity();
+                    ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                        PipeAccessRights.FullControl, AccessControlType.Allow));
+                    ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                        PipeAccessRights.ReadWrite, AccessControlType.Allow));
+                    ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+                        PipeAccessRights.FullControl, AccessControlType.Deny));
+                    pipe = new NamedPipeServerStream(AgentProtocol.ConsolePipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous, 65536, 65536, ps);
+                }
+                catch (IOException)
+                {
+                    Thread.Sleep(5000); // another agent (or a squatter) owns the name
+                    continue;
+                }
+
+                using (pipe)
+                {
+                    IAsyncResult wait = pipe.BeginWaitForConnection(null, null);
+                    bool connected = false;
+                    while (!connected)
+                    {
+                        if (wait.AsyncWaitHandle.WaitOne(2000)) { connected = true; break; }
+                        using (SessionUser signedIn = SessionUser.ForSession(session))
+                            if (signedIn != null) return;
+                    }
+                    try { pipe.EndWaitForConnection(wait); }
+                    catch (IOException) { continue; }
+
+                    uint pid, clientSession;
+                    if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out pid) ||
+                        !ProcessIdToSessionId(pid, out clientSession) ||
+                        clientSession == (uint)session || !WindowsSessions.IsDisconnected(clientSession))
+                    {
+                        try { pipe.Disconnect(); } catch { }
+                        continue;
+                    }
+
+                    using (SessionUser client = SessionUser.FromProcess(pid))
+                    {
+                        if (client == null) { try { pipe.Disconnect(); } catch { } continue; }
+                        try { new AgentConnection(pipe, client, sas, unattended).Run(); }
                         catch { }
                     }
                 }
@@ -824,6 +965,10 @@ namespace SecureRdpManager
             if (Environment.OSVersion.Platform != PlatformID.Win32NT) return null;
 
             string name = AgentProtocol.PipeName(Process.GetCurrentProcess().SessionId);
+            // In a closed Remote Desktop session Windows draws nothing here; host the PC's own screen
+            // (its sign-in screen) through the console agent instead.
+            if (ScreenHostEngine.IsInDetachedSession() && WindowsSessions.IsDisconnected((uint)Process.GetCurrentProcess().SessionId))
+                name = AgentProtocol.ConsolePipeName;
             var waited = Stopwatch.StartNew();
             while (!WaitNamedPipe(@"\\.\pipe\" + name, 1) && Marshal.GetLastWin32Error() == 2) // ERROR_FILE_NOT_FOUND
             {

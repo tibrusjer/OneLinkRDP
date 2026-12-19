@@ -1722,9 +1722,9 @@ namespace SecureRdpManager
                 // The usual case on a server: OneLink was opened through Windows Remote Desktop, which was then
                 // closed. Windows draws nothing for that session, so no program in it can capture a picture.
                 notice = "The partner PC can't capture its screen: OneLink there runs in a Windows Remote Desktop session, and Windows doesn't draw " +
-                    "that session once Remote Desktop is closed. Fix it once on that PC: Unattended access > Set up. Then connect with that password " +
-                    "and you see the PC's own screen (its sign-in screen if nobody is signed in there).";
-                RaiseStatus("No screen picture to send: this Windows session isn't on the PC's screen (Remote Desktop). Set up unattended access to fix it.");
+                    "that session once Remote Desktop is closed. Fix it once on that PC: turn on \"Admin prompts & lock screen\" (or set up unattended access). " +
+                    "Then OneLink shows the PC's own screen, its sign-in screen if nobody is signed in there; signing in brings the desktop back.";
+                RaiseStatus("No screen picture to send: this Windows session isn't on the PC's screen (Remote Desktop). Turn on \"Admin prompts & lock screen\" to fix it.");
             }
             else
             {
