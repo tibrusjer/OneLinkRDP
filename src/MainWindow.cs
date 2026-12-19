@@ -523,9 +523,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             hStack.Children.Add(_copyIdPinBtn);
 
             _consentCheck = UiTheme.CreateCheckBox("Ask my permission before allowing remote control");
-            _consentCheck.IsChecked = !_settings.RequireConsentPrompt.HasValue || _settings.RequireConsentPrompt.Value;
-            _consentCheck.Checked += (s, e) => { _settings.RequireConsentPrompt = true; _settingsStore.Save(_settings); };
-            _consentCheck.Unchecked += (s, e) => { _settings.RequireConsentPrompt = false; _settingsStore.Save(_settings); };
+            _consentCheck.IsChecked = _settings.AsksConsent;
+            _consentCheck.Checked += (s, e) => { _settings.RequireConsentPrompt = true; _settings.ConsentPromptSetByUser = true; _settingsStore.Save(_settings); };
+            _consentCheck.Unchecked += (s, e) => { _settings.RequireConsentPrompt = false; _settings.ConsentPromptSetByUser = true; _settingsStore.Save(_settings); };
             hStack.Children.Add(_consentCheck);
 
             // Opt-in helper service: lets the partner see and use admin (UAC) prompts and the lock screen.
@@ -822,7 +822,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 var tcs = new TaskCompletionSource<bool>();
                 var op = Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    bool requireConsent = !_settings.RequireConsentPrompt.HasValue || _settings.RequireConsentPrompt.Value;
+                    bool requireConsent = _settings.AsksConsent;
                     if (!requireConsent)
                     {
                         tcs.TrySetResult(true);

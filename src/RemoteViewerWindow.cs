@@ -507,7 +507,7 @@ namespace SecureRdpManager
                 string relayHost = "";
                 try { relayHost = new Uri(connectedRelay).Host; } catch { relayHost = connectedRelay; }
 
-                UpdateOverlay("Waiting for Host Approval...", "Verifying Session PIN securely over " + relayHost + "...");
+                UpdateOverlay("Checking the PIN...", "Verifying the PIN securely over " + relayHost + ". If the partner PC asks for permission, someone there has to allow it.");
 
                 // Start the SPAKE2 PIN-authenticated key exchange; AuthHello follows once keys are confirmed.
                 await SendRawAsync(_handshake.CreateViewerShare(), token);

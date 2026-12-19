@@ -273,6 +273,9 @@ public static class TestRunner
             "Built-in DefaultRelayUrl points to wss://relay.limadd.com");
         Assert(new AppSettings().AutoStartInternetShare == true,
             "AutoStartInternetShare defaults to true for automatic internet links");
+        Assert(!new AppSettings().AsksConsent, "A viewer with the ID and PIN gets in without approval by default");
+        Assert(!new AppSettings { RequireConsentPrompt = true }.AsksConsent, "The old ticked-by-default consent setting no longer asks");
+        Assert(new AppSettings { RequireConsentPrompt = true, ConsentPromptSetByUser = true }.AsksConsent, "Consent prompt when the user turned it on");
 
         string httpDowngradeManifest = @"{ ""version"": ""2.0.0"", ""downloadUrl"": ""http://evil.example.com/app.exe"", ""releaseUrl"": ""https://example.com/v2"" }";
         var updHttp = UpdateChecker.ParseManifestJson(httpDowngradeManifest, "1.0.0");

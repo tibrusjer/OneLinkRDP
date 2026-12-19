@@ -18,7 +18,7 @@ The first time OneLink opens it asks one question, **"Get help on this PC"** or 
 
 1. **On the PC that needs help:** open OneLink. The **Allow Remote Control** panel shows **Your ID** (9 digits) and a temporary **PIN** (6 digits). Click **Copy ID & Password** and send them to your helper.
 2. **On the helper's PC:** open OneLink, type the Partner ID and PIN under **Control Remote Computer** (or copy the shared text and click **Paste & Go**), then click **Connect**.
-3. The shared PC asks for permission (unless you turn off **Ask my permission before allowing remote control**), and the helper's live view opens in its own window with mouse and keyboard control. Stop at any time with **Stop Sharing** or by closing the viewer.
+3. The helper's ID and PIN are enough: the shared PC lets them in without anyone having to click Allow (turn on **Ask my permission before allowing remote control** if you want to approve each session). The helper's live view opens in its own window with mouse and keyboard control. Stop at any time with **Stop Sharing** or by closing the viewer.
 
 Both PCs connect outbound to a small relay server, so it works on Windows Home and Pro, behind home routers and on different networks.
 
