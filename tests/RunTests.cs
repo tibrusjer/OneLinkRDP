@@ -900,7 +900,18 @@ public static class TestRunner
             if (!string.IsNullOrEmpty(secret)) v._ws.Options.SetRequestHeader("X-Relay-Secret", secret);
             string err;
             string norm = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
-            await v._ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, "client", RemoteProtocol.DeriveRelayRoomToken(partnerId)), System.Threading.CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await v._ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, "client", RemoteProtocol.DeriveRelayRoomToken(partnerId)), System.Threading.CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // ClientWebSocket says only "Unable to connect"; the inner exception has the HTTP status
+                string why = ex.Message;
+                for (Exception inner = ex.InnerException; inner != null; inner = inner.InnerException) why += " / " + inner.Message;
+                v.Dispose();
+                throw new System.IO.IOException("Viewer could not join the relay room: " + why, ex);
+            }
             return v;
         }
 

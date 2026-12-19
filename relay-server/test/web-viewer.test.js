@@ -10,6 +10,20 @@ const core = require('../web/onelink-core.js');
 const HOST_CMD = process.env.ONELINK_TEST_HOST;
 let RELAY = process.env.ONELINK_TEST_RELAY || '';
 const SECRET = '';
+let relayLog = ''; // the test relay's output, shown when a connection fails
+
+/** Opens the same room URL with a plain HTTP upgrade to learn the status the relay answers with right now. */
+function probeUpgrade(url) {
+  return new Promise((resolve) => {
+    const u = new URL(url.replace(/^ws/, 'http'));
+    const req = require('node:http').request({ host: u.hostname, port: u.port, path: u.pathname + u.search, headers: {
+      Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==' } });
+    req.on('upgrade', (res, socket) => { socket.destroy(); resolve('101 (accepted on retry)'); });
+    req.on('response', (res) => { resolve(res.statusCode + ' ' + res.statusMessage); res.resume(); });
+    req.on('error', (e) => resolve('error ' + e.code));
+    req.end();
+  });
+}
 
 /** Own relay without a relay secret (browsers can't send one). */
 function startRelay() {
@@ -20,7 +34,8 @@ function startRelay() {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const timer = setTimeout(() => reject(new Error('relay did not start')), 5000);
-    child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(timer); resolve({ port, child }); } });
+    child.stderr.on('data', (d) => { relayLog += String(d); });
+    child.stdout.on('data', (d) => { relayLog += String(d); if (String(d).includes('listening')) { clearTimeout(timer); resolve({ port, child }); } });
   });
 }
 
@@ -44,7 +59,8 @@ test('credential rules and key codes', () => {
 
 async function login(partnerId, credential, afterAuth) {
   const hs = await core.ViewerHandshake.create(partnerId, credential); // before the socket, so 'open' isn't missed
-  const ws = new WebSocket(RELAY + '?role=client&room=' + encodeURIComponent(await core.roomToken(partnerId)));
+  const url = RELAY + '?role=client&room=' + encodeURIComponent(await core.roomToken(partnerId));
+  const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   let cipher = null;
   const events = [];
@@ -73,7 +89,14 @@ async function login(partnerId, credential, afterAuth) {
       if (pkt.type === core.T.SystemInfo) resolveDone('ok:' + core.text(pkt.payload));
     });
   };
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('relay connect failed')); });
+  await new Promise((res, rej) => {
+    ws.onopen = res;
+    ws.onerror = (ev) => {
+      const why = (ev && (ev.message || (ev.error && ev.error.message))) || 'no detail';
+      probeUpgrade(url).then((probe) => rej(new Error('relay connect failed (' + why + '); relay now answers: ' + probe +
+        '; relay log: ' + relayLog.split('\n').filter((l) => l && !l.startsWith('OneLink needs') && !l.startsWith('Render)')).slice(-6).join(' | '))));
+    };
+  });
   ws.send(hs.firstMessage());
   const result = await Promise.race([done, new Promise((r) => setTimeout(() => r('timeout'), 20000))]);
   ws.close();

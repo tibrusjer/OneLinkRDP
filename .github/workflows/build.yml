@@ -34,6 +34,18 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: TEMP stress the browser viewer test (finding an intermittent failure)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $env:ONELINK_TEST_HOST = (Resolve-Path .\dist\WebViewerHost.exe).Path
+          $fails = 0
+          for ($i = 1; $i -le 40; $i++) {
+            $out = & node --test relay-server\test\web-viewer.test.js 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { $fails++; Write-Host "=== run $i failed"; ($out -split "`n" | Select-String -Pattern "error:|relay|not ok" | Select-Object -First 12) | ForEach-Object { Write-Host $_ } }
+          }
+          Write-Host "stress: $fails of 40 runs failed"
+
       - name: Build and test the installer
         shell: powershell
         run: |

@@ -439,6 +439,7 @@ function acceptAndRefuseLocked(socket, wsKey, retryAfterMs) {
 }
 
 function rejectUpgrade(socket, statusCode, message) {
+  if (statusCode !== 404 || message !== 'Not Found') console.warn(`Refused connection: ${statusCode} ${message}`);
   try {
     socket.write(
       `HTTP/1.1 ${statusCode} ${message}\r\n` +
