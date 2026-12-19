@@ -10,12 +10,35 @@ The relay never sees your screen, keystrokes or PIN: everything is end-to-end en
 
 | Option | Good for | Needs |
 | --- | --- | --- |
+| [Inside the OneLink app](#0-inside-the-onelink-app-easiest) | The easiest start: one click on a Windows PC | A PC that stays on with OneLink open |
 | [One-line installer](#1-linux-server-one-line-installer) | A VPS or Linux box | A Linux server, optionally a domain |
 | [Docker Compose](#2-docker-compose) | Anyone already using Docker | Docker |
 | [Render](#3-render-free-tier) | No server at all | A free Render account |
 | [OneLinkRelay.exe](#4-windows-pc-onelinkrelayexe) | A Windows PC that stays on | Windows; HTTPS via a tunnel or certificate |
 
 OneLink only talks to relays over **wss://** (HTTPS), so each option below includes a way to get a certificate. A plain `ws://` address only works for `127.0.0.1` / `localhost`, for testing.
+
+## 0. Inside the OneLink app (easiest)
+
+1. Open OneLink on the PC that should host the relay and go to **Settings > Host a Relay on This PC**.
+2. Press **Start Hosting**. Windows asks once for permission to add a firewall rule for OneLink.
+3. Press **Copy Setup Code for Other PCs** and send the code to the people who will connect. They paste it under **Settings > Internet Relay Server** (**Paste Setup Code**, then **Save & Reconnect**).
+
+What OneLink does for you:
+
+- Creates the relay's own certificate (kept in your Windows certificate store) and puts its fingerprint in the setup code, so the other PCs trust exactly this relay and connections stay encrypted with `wss://`. No domain or certificate authority is needed.
+- Adds a Windows Firewall rule for OneLink on the relay port.
+- Asks your router to forward the port over UPnP and reads your public address from it (or from api.ipify.org if the router doesn't say).
+- Creates a random relay secret, and switches this PC's own sharing onto the relay.
+- Starts the relay again whenever OneLink starts, until you press **Stop Hosting**.
+
+Things to know:
+
+- The relay runs only while OneLink is open and the PC is awake.
+- If your router doesn't support UPnP, the status line tells you which port to forward to which address. Some internet providers (carrier-grade NAT) don't allow incoming connections at all; OneLink warns when it detects that. Use a Cloudflare Tunnel (option 2 or 4) then.
+- Most home connections get a new public IP address now and then, which breaks setup codes already shared. A free dynamic DNS name (for example from DuckDNS) in **Internet address** avoids that.
+- Port 443 works through the most networks. If another program uses it, pick another port such as 8443.
+- PCs on the same home network may not reach the relay through your public address if your router doesn't support "hairpin" connections.
 
 ## 1. Linux server: one-line installer
 

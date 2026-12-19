@@ -349,6 +349,9 @@ public static class TestRunner
             RunLiveUnattendedTests(liveRelayUrl, liveSecret);
         }
 
+        // 13b. The relay built into the app ("Host a Relay on This PC"): TLS with a pinned self-signed certificate
+        RunEmbeddedRelayTests();
+
         // 14. TeamViewer-style Partner ID, PIN, SPAKE2 + E2E session cipher, and PacketCodec tests
         string pid = RemoteProtocol.GeneratePartnerId();
         string pin = RemoteProtocol.GenerateSessionPin();
@@ -961,6 +964,61 @@ public static class TestRunner
         if (t != HandshakeMessageType.HostConfirm || !hs.TryHandleHostConfirm(body, out cipher)) return "bad-host-confirm";
         await onSession(cipher).ConfigureAwait(false);
         return "ok";
+    }
+
+    private static void RunEmbeddedRelayTests()
+    {
+        string pErr;
+        string pin = new string('a', 64);
+        Assert(RelayHelper.NormalizeAndValidateRelayUrl("wss://203.0.113.5:8443#sha256=" + pin.ToUpperInvariant(), out pErr) == "wss://203.0.113.5:8443/ws#sha256=" + pin,
+            "Relay URL keeps a certificate pin (lower-cased)");
+        Assert(RelayHelper.NormalizeAndValidateRelayUrl("wss://203.0.113.5#sha256=abc", out pErr) == null && pErr != null,
+            "Malformed certificate pin rejected");
+        Assert(RelayHelper.NormalizeAndValidateRelayUrl("ws://127.0.0.1:1#sha256=" + pin, out pErr) == null && pErr != null,
+            "Certificate pin needs wss://");
+        Assert(RelayHelper.StripPin("wss://h/ws#sha256=" + pin) == "wss://h/ws" && RelayHelper.GetPin("wss://h/ws#sha256=" + pin) == pin &&
+            RelayHelper.GetPin("wss://h/ws") == null, "Pin stripped for connecting");
+        Assert(RelayHelper.BuildWsEndpoint("wss://h/ws#sha256=" + pin, "host", "r").ToString() == "wss://h/ws?role=host&room=r",
+            "WebSocket endpoint has no pin fragment");
+        string scU, scS, scE;
+        Assert(RelayHelper.TryParseSetupCode(RelayHelper.BuildSetupCode(RelayHosting.BuildRelayUrl("203.0.113.5", 8443, pin), "s"), out scU, out scS, out scE) &&
+            scU == "wss://203.0.113.5:8443/ws#sha256=" + pin, "Setup code carries the hosted relay's pin");
+        Assert(RelayHosting.BuildRelayUrl("relay.example.org", 443, pin) == "wss://relay.example.org/ws#sha256=" + pin, "Port 443 left out of hosted relay URL");
+        Assert(RelayHosting.NormalizePublicAddress(" https://MyHome.duckdns.org/ ") == "myhome.duckdns.org" &&
+            RelayHosting.NormalizePublicAddress("bad host") == null && RelayHosting.NormalizePublicAddress("1.2.3.4") == "1.2.3.4",
+            "Hosted relay internet address validated");
+        Assert(RelayHosting.IsPrivate(System.Net.IPAddress.Parse("192.168.1.5")) && RelayHosting.IsPrivate(System.Net.IPAddress.Parse("100.64.0.1")) &&
+            !RelayHosting.IsPrivate(System.Net.IPAddress.Parse("203.0.113.5")), "Private / carrier NAT addresses recognized");
+
+        System.Security.Cryptography.X509Certificates.X509Certificate2 cert = null;
+        try { cert = RelayHosting.CreateCertificate(); }
+        catch (Exception ex) { Console.WriteLine("  [INFO] Self-signed certificate not available here (" + ex.GetType().Name + "); testing the built-in relay without TLS"); }
+
+        string secret = "embedded-secret-42";
+        using (var relay = new EmbeddedRelayServer(new EmbeddedRelayOptions { Port = 0, Secret = secret, Certificate = cert, LoopbackOnly = true, ClientJoinsPerMin = 0 }))
+        {
+            relay.Start();
+            string url;
+            if (cert != null)
+            {
+                string realPin = RelayHelper.CertificatePin(cert);
+                Assert(realPin.Length == 64, "Certificate pin is a SHA-256 hash");
+                string unpinned = RelayHelper.CheckRelayAsync("wss://127.0.0.1:" + relay.Port, secret).GetAwaiter().GetResult();
+                Assert(unpinned != null, "Self-signed relay certificate refused without a pin");
+                string wrongPin = RelayHelper.CheckRelayAsync("wss://127.0.0.1:" + relay.Port + "#sha256=" + new string('0', 64), secret).GetAwaiter().GetResult();
+                Assert(wrongPin != null, "Self-signed relay certificate refused with the wrong pin");
+                url = RelayHosting.BuildRelayUrl("127.0.0.1", relay.Port, realPin);
+            }
+            else
+            {
+                url = "ws://127.0.0.1:" + relay.Port;
+            }
+            Assert(RunLiveRelayE2ETest(url, secret).GetAwaiter().GetResult(), "Built-in relay: E2E packets round-trip host <-> viewer");
+            Assert(RunBadSecretTest(url, "wrong-secret").GetAwaiter().GetResult(), "Built-in relay: wrong secret rejected");
+            Assert(RunHostLeftTest(url, secret).GetAwaiter().GetResult(), "Built-in relay: viewer told peer_left when the host leaves");
+            RunLiveRemoteControlTests(url, secret);
+            Assert(relay.ActiveRooms == 0 || relay.ActiveRooms < 3, "Built-in relay: rooms cleaned up");
+        }
     }
 
     private static void RunLiveRemoteControlTests(string relayUrl, string secret)

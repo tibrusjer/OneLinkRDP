@@ -100,6 +100,24 @@ namespace SecureRdpManager
             return RunElevatedAsync("--unattended-off");
         }
 
+        /// <summary>Adds the Windows Firewall rule that lets other PCs reach the relay hosted in this app (UAC prompt).</summary>
+        public static Task<string> RequestRelayFirewallAsync(int port)
+        {
+            return RunElevatedAsync("--relay-firewall " + port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>Elevated: "--relay-firewall port" adds or replaces the rule for this exe and port.</summary>
+        public static int RelayFirewallElevated(string[] args)
+        {
+            if (!IsAdmin()) return ExitNotAdmin;
+            int port;
+            if (args.Length < 2 || !int.TryParse(args[1], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) ||
+                port < 1 || port > 65535)
+                return ExitBadArguments;
+            string self = Process.GetCurrentProcess().MainModule.FileName;
+            return RelayHosting.AddFirewallRuleElevated(port, self) == 0 ? ExitOk : ExitConfigFailed;
+        }
+
         // Base64 so URLs and secrets survive the command line unchanged ("-" stands for empty).
         private static string ToArg(string value)
         {
@@ -132,7 +150,7 @@ namespace SecureRdpManager
                             case ExitScFailed: return "Windows refused to register the service.";
                             case ExitStartFailed: return "The service was installed but did not start.";
                             case ExitCancelled: return "Cancelled.";
-                            case ExitConfigFailed: return "Could not save the unattended access settings.";
+                            case ExitConfigFailed: return arg.StartsWith("--relay-firewall") ? "Windows Firewall refused the rule." : "Could not save the unattended access settings.";
                             case ExitBadArguments: return "OneLink passed the helper invalid settings.";
                             default: return "The installer failed (code " + p.ExitCode + ").";
                         }
