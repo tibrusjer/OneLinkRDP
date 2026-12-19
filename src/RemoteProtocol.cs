@@ -24,7 +24,13 @@ namespace SecureRdpManager
         FileCancel = 12,    // Either side: uint32 id, byte direction, UTF-8 reason
         ScreenUpdate = 13,  // Host -> Viewer: changed regions only (see ScreenUpdate / PacketCodec.EncodeScreenUpdate)
         MonitorList = 14,   // Host -> Viewer: monitors the host can share + which one is active
-        // 15-31 are used by game mode (video, sound, direct link, controllers).
+        HostCapabilities = 15, // Host -> Viewer: uint32 HostCapability flags (sent after EnableRegionUpdates and on change)
+        VideoFrame = 16,    // Host -> Viewer: H.264 game-mode frame (see VideoFrameHeader / PacketCodec.EncodeVideoFrame)
+        Ping = 17,          // Host -> Viewer: int64 host timestamp (ms); the viewer echoes it back unchanged (round-trip time)
+        AudioFrame = 18,    // Host -> Viewer: game sound, one raw AAC-LC frame (see PacketCodec.EncodeAudioFrame)
+        DirectOffer = 19,   // Host -> Viewer: token + addresses for a direct TCP link (see DirectLink.EncodeOffer)
+        DirectSwitch = 20,  // Either side: last packet over the relay; everything after it uses the direct link
+        GamepadState = 21,  // Viewer -> Host: one controller's buttons, triggers and sticks (see GamepadCodec)
         ChatMessage = 32,   // Either side: UTF-8 chat text (see ChatCodec). Older versions ignore it.
         HostNotice = 33,    // Host -> Viewer: UTF-8 one-line notice for the viewer (e.g. why a command was refused)
         TotpRequired = 34,  // Host -> Viewer: unattended access also needs an authenticator code (answer with TotpCode)
@@ -87,7 +93,15 @@ namespace SecureRdpManager
         public const byte SelectMonitor = 0x11;
         /// <summary>Ctrl+Alt+Del. Only hosts running the OneLink background helper can act on it; older hosts ignore it.</summary>
         public const byte SecureAttention = 0x12;
-        // 0x13-0x1F are used by game mode.
+        /// <summary>Game mode on: host switches to 60 fps H.264 video (only sent when HostCapability.VideoH264 is set).</summary>
+        public const byte EnableVideo = 0x13;
+        /// <summary>Game mode off: host goes back to change-only JPEG regions.</summary>
+        public const byte DisableVideo = 0x14;
+        /// <summary>Viewer wants the host's sound (only sent when HostCapability.Audio is set).</summary>
+        public const byte EnableAudio = 0x15;
+        public const byte DisableAudio = 0x16;
+        /// <summary>Viewer can use a direct link (only sent when HostCapability.Direct is set).</summary>
+        public const byte RequestDirect = 0x17;
         /// <summary>Restart the remote PC. Hosts only do it for unattended-password sessions, so the viewer can reconnect.</summary>
         public const byte RestartHost = 0x20;
         /// <summary>Privacy mode: black out the remote PC's own screen and ignore its local mouse/keyboard (unattended sessions only).</summary>
@@ -101,6 +115,37 @@ namespace SecureRdpManager
         /// <summary>Open / close a command prompt on the host (unattended-password sessions only, runs as the signed-in user).</summary>
         public const byte ShellOpen = 0x26;
         public const byte ShellClose = 0x27;
+    }
+
+    /// <summary>Flags in a HostCapabilities packet. Viewers only use features the host announced.</summary>
+    public static class HostCapability
+    {
+        /// <summary>Host understands relative mouse moves and position-less buttons (RemoteMouseAction | RelativeFlag).</summary>
+        public const uint RelativeMouse = 1;
+        /// <summary>Host can encode H.264 game-mode video.</summary>
+        public const uint VideoH264 = 2;
+        /// <summary>Game-mode video is currently being sent.</summary>
+        public const uint VideoActive = 4;
+        /// <summary>Host can capture and send its sound (AAC).</summary>
+        public const uint Audio = 8;
+        /// <summary>Host can offer a direct TCP link that skips the relay.</summary>
+        public const uint Direct = 16;
+        /// <summary>Host can create virtual Xbox controllers (ViGEmBus driver installed).</summary>
+        public const uint Gamepad = 32;
+    }
+
+    /// <summary>Metadata in front of every H.264 game-mode frame.</summary>
+    public sealed class VideoFrameHeader
+    {
+        public byte MonitorIndex;
+        public bool IsKeyframe;
+        public bool CursorVisible;
+        public ushort CursorX;
+        public ushort CursorY;
+        public int SourceWidth;
+        public int SourceHeight;
+        public int VideoWidth;
+        public int VideoHeight;
     }
 
     /// <summary>One changed rectangle of the viewer canvas, JPEG-encoded.</summary>
@@ -159,6 +204,16 @@ namespace SecureRdpManager
         MiddleDown = 5,
         MiddleUp = 6,
         Wheel = 7
+    }
+
+    public static class RemoteMouseFlags
+    {
+        /// <summary>
+        /// OR'ed into the action byte: Move carries signed deltas (int16 in the X/Y fields) instead of an
+        /// absolute position, and buttons/wheel don't move the pointer. Only sent to hosts that announce
+        /// HostCapability.RelativeMouse (older hosts would treat the deltas as a position).
+        /// </summary>
+        public const byte Relative = 0x80;
     }
 
     /// <summary>
@@ -827,6 +882,117 @@ namespace SecureRdpManager
             normY = (ushort)(payload[3] | (payload[4] << 8));
             wheelDelta = ReadInt32(payload, 5);
             return true;
+        }
+
+        /// <summary>Relative mouse event (pointer-lock / game mode). dx, dy are clamped to int16.</summary>
+        public static byte[] EncodeRelativeMouseEvent(RemoteMouseAction action, int dx, int dy, int wheelDelta)
+        {
+            short sx = (short)Math.Max(short.MinValue, Math.Min(short.MaxValue, dx));
+            short sy = (short)Math.Max(short.MinValue, Math.Min(short.MaxValue, dy));
+            byte[] buf = EncodeMouseEvent(action, unchecked((ushort)sx), unchecked((ushort)sy), wheelDelta);
+            buf[0] = (byte)((byte)action | RemoteMouseFlags.Relative);
+            return buf;
+        }
+
+        /// <summary>Splits an action byte from TryDecodeMouseEvent into the action and the relative flag.</summary>
+        public static RemoteMouseAction SplitMouseAction(RemoteMouseAction raw, out bool relative)
+        {
+            relative = ((byte)raw & RemoteMouseFlags.Relative) != 0;
+            return (RemoteMouseAction)((byte)raw & 0x7F);
+        }
+
+        public static byte[] EncodeHostCapabilities(uint flags)
+        {
+            byte[] buf = new byte[4];
+            WriteInt32(buf, 0, unchecked((int)flags));
+            return buf;
+        }
+
+        public static bool TryDecodeHostCapabilities(byte[] payload, out uint flags)
+        {
+            flags = 0;
+            if (payload == null || payload.Length < 4) return false;
+            flags = unchecked((uint)ReadInt32(payload, 0));
+            return true;
+        }
+
+        public const byte VideoFrameVersion = 1;
+        public const int VideoFrameHeaderSize = 26;
+        /// <summary>Largest H.264 frame we accept (the relay caps frames at 2 MB).</summary>
+        public const int MaxVideoFrameBytes = 1900 * 1024;
+
+        /// <summary>
+        /// [version][monitor][flags: 1 keyframe, 2 cursor visible][cursorX u16][cursorY u16]
+        /// [sourceW i32][sourceH i32][videoW i32][videoH i32][h264 Annex B bytes, may be empty = cursor-only]
+        /// </summary>
+        public static byte[] EncodeVideoFrame(VideoFrameHeader h, byte[] h264, int h264Offset, int h264Length)
+        {
+            if (h264 == null) { h264 = new byte[0]; h264Offset = 0; h264Length = 0; }
+            byte[] buf = new byte[VideoFrameHeaderSize + h264Length];
+            buf[0] = VideoFrameVersion;
+            buf[1] = h.MonitorIndex;
+            buf[2] = (byte)((h.IsKeyframe ? 1 : 0) | (h.CursorVisible ? 2 : 0));
+            buf[3] = (byte)(h.CursorX & 0xFF);
+            buf[4] = (byte)(h.CursorX >> 8);
+            buf[5] = (byte)(h.CursorY & 0xFF);
+            buf[6] = (byte)(h.CursorY >> 8);
+            WriteInt32(buf, 7, h.SourceWidth);
+            WriteInt32(buf, 11, h.SourceHeight);
+            WriteInt32(buf, 15, h.VideoWidth);
+            WriteInt32(buf, 19, h.VideoHeight);
+            buf[23] = 0; buf[24] = 0; buf[25] = 0; // reserved
+            if (h264Length > 0) Buffer.BlockCopy(h264, h264Offset, buf, VideoFrameHeaderSize, h264Length);
+            return buf;
+        }
+
+        public static bool TryDecodeVideoFrame(byte[] payload, out VideoFrameHeader h, out int h264Offset, out int h264Length)
+        {
+            h = null; h264Offset = 0; h264Length = 0;
+            if (payload == null || payload.Length < VideoFrameHeaderSize || payload[0] != VideoFrameVersion) return false;
+            var hdr = new VideoFrameHeader
+            {
+                MonitorIndex = payload[1],
+                IsKeyframe = (payload[2] & 1) != 0,
+                CursorVisible = (payload[2] & 2) != 0,
+                CursorX = (ushort)(payload[3] | (payload[4] << 8)),
+                CursorY = (ushort)(payload[5] | (payload[6] << 8)),
+                SourceWidth = ReadInt32(payload, 7),
+                SourceHeight = ReadInt32(payload, 11),
+                VideoWidth = ReadInt32(payload, 15),
+                VideoHeight = ReadInt32(payload, 19)
+            };
+            if (hdr.SourceWidth <= 0 || hdr.SourceHeight <= 0 || hdr.SourceWidth > MaxCanvasDimension || hdr.SourceHeight > MaxCanvasDimension) return false;
+            if (hdr.VideoWidth <= 0 || hdr.VideoHeight <= 0 || hdr.VideoWidth > MaxCanvasDimension || hdr.VideoHeight > MaxCanvasDimension) return false;
+            if ((hdr.VideoWidth & 1) != 0 || (hdr.VideoHeight & 1) != 0) return false;
+            h264Offset = VideoFrameHeaderSize;
+            h264Length = payload.Length - VideoFrameHeaderSize;
+            if (h264Length > MaxVideoFrameBytes) return false;
+            h = hdr;
+            return true;
+        }
+
+        public const byte AudioFrameVersion = 1;
+
+        /// <summary>[version][channels][sampleRate i32][raw AAC frame]</summary>
+        public static byte[] EncodeAudioFrame(int sampleRate, byte[] aac)
+        {
+            byte[] buf = new byte[6 + aac.Length];
+            buf[0] = AudioFrameVersion;
+            buf[1] = 2;
+            WriteInt32(buf, 2, sampleRate);
+            Buffer.BlockCopy(aac, 0, buf, 6, aac.Length);
+            return buf;
+        }
+
+        public static bool TryDecodeAudioFrame(byte[] payload, out int sampleRate, out int offset, out int length)
+        {
+            sampleRate = 0; offset = 0; length = 0;
+            if (payload == null || payload.Length < 8 || payload[0] != AudioFrameVersion || payload[1] != 2) return false;
+            sampleRate = ReadInt32(payload, 2);
+            if (sampleRate != 44100 && sampleRate != 48000) return false;
+            offset = 6;
+            length = payload.Length - 6;
+            return length <= 8192;
         }
 
         public static byte[] EncodeKeyEvent(bool isKeyUp, ushort vkCode)

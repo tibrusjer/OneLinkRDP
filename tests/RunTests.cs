@@ -519,6 +519,9 @@ public static class TestRunner
         // 18. Admin prompt & lock screen helper: window <-> desktop agent pipe protocol
         RunHostAgentTests();
 
+        // 19. Game streaming: input, capability and video packets, colour conversion, H.264 loopback
+        RunGameStreamingTests();
+
         Console.WriteLine(string.Format("=== Results: {0} passed, {1} failed ===", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }
@@ -729,6 +732,321 @@ public static class TestRunner
         if (a.Length != b.Length) return false;
         for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
         return true;
+    }
+
+    private static void RunGameStreamingTests()
+    {
+        Console.WriteLine("\n--- Game streaming ---");
+
+        // Relative mouse packets
+        byte[] rel = PacketCodec.EncodeRelativeMouseEvent(RemoteMouseAction.Move, -37, 40000, 0);
+        RemoteMouseAction rawAct; ushort rx, ry; int rw;
+        Assert(PacketCodec.TryDecodeMouseEvent(rel, out rawAct, out rx, out ry, out rw), "Relative mouse packet decodes with the existing decoder");
+        bool isRel;
+        RemoteMouseAction relAct = PacketCodec.SplitMouseAction(rawAct, out isRel);
+        Assert(isRel && relAct == RemoteMouseAction.Move && unchecked((short)rx) == -37 && unchecked((short)ry) == short.MaxValue,
+            "Relative move keeps the sign and clamps to int16");
+        PacketCodec.TryDecodeMouseEvent(PacketCodec.EncodeMouseEvent(RemoteMouseAction.LeftDown, 10, 20, 0), out rawAct, out rx, out ry, out rw);
+        relAct = PacketCodec.SplitMouseAction(rawAct, out isRel);
+        Assert(!isRel && relAct == RemoteMouseAction.LeftDown && rx == 10, "Absolute mouse packets are unchanged");
+
+        // Host capabilities
+        uint caps;
+        Assert(PacketCodec.TryDecodeHostCapabilities(PacketCodec.EncodeHostCapabilities(HostCapability.RelativeMouse | HostCapability.VideoActive), out caps)
+            && caps == (HostCapability.RelativeMouse | HostCapability.VideoActive), "Host capability flags round-trip");
+
+        // Video frame packets
+        var vh = new VideoFrameHeader { MonitorIndex = 1, IsKeyframe = true, CursorVisible = true, CursorX = 1234, CursorY = 65535,
+            SourceWidth = 2560, SourceHeight = 1440, VideoWidth = 1920, VideoHeight = 1080 };
+        byte[] fakeH264 = new byte[] { 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 9, 9 };
+        byte[] vpkt = PacketCodec.EncodeVideoFrame(vh, fakeH264, 0, fakeH264.Length);
+        VideoFrameHeader vh2; int voff, vlen;
+        Assert(PacketCodec.TryDecodeVideoFrame(vpkt, out vh2, out voff, out vlen) && vh2.IsKeyframe && vh2.CursorVisible && vh2.CursorX == 1234
+            && vh2.CursorY == 65535 && vh2.SourceWidth == 2560 && vh2.VideoHeight == 1080 && vh2.MonitorIndex == 1 && vlen == fakeH264.Length
+            && vpkt[voff + 4] == 0x67, "Video frame header and payload round-trip");
+        Assert(PacketCodec.TryDecodeVideoFrame(PacketCodec.EncodeVideoFrame(vh, null, 0, 0), out vh2, out voff, out vlen) && vlen == 0,
+            "Cursor-only video frame (no H.264 bytes) decodes");
+        vh.VideoWidth = 1921;
+        Assert(!PacketCodec.TryDecodeVideoFrame(PacketCodec.EncodeVideoFrame(vh, fakeH264, 0, fakeH264.Length), out vh2, out voff, out vlen),
+            "Odd video sizes are rejected");
+        Assert(!PacketCodec.TryDecodeVideoFrame(new byte[10], out vh2, out voff, out vlen), "Truncated video frame rejected");
+        Assert(H264Bitstream.ContainsIdr(fakeH264, 0, fakeH264.Length) && !H264Bitstream.ContainsIdr(fakeH264, 0, 8),
+            "IDR detection finds NAL type 5 only");
+
+        int gw, gh;
+        YuvConverter.GetVideoSize(2560, 1440, 1920, out gw, out gh);
+        Assert(gw == 1920 && gh == 1080, "Game mode scales 2560x1440 to 1920x1080");
+        YuvConverter.GetVideoSize(1366, 767, 0, out gw, out gh);
+        Assert(gw == 1366 && gh == 766, "Native video size is rounded down to even");
+
+        // Colour conversion round trip on a gradient + colour bars
+        int w = 320, h = 180;
+        byte[] bgra = MakeTestPattern(w, h, 0);
+        byte[] nv12 = new byte[w * h * 3 / 2];
+        YuvConverter.BgraToNv12(bgra, w, h, w * 4, nv12, w, h);
+        byte[] back = new byte[w * h * 4];
+        YuvConverter.Nv12ToBgra(nv12, w, 0 + w * h, w, h, back);
+        double psnr = Psnr(bgra, back);
+        Console.WriteLine("  BGRA -> NV12 -> BGRA PSNR: " + psnr.ToString("0.0") + " dB");
+        Assert(psnr > 30, "NV12 colour conversion round trip is accurate (PSNR > 30 dB)");
+
+        byte[] big = MakeTestPattern(640, 360, 0);
+        byte[] small = new byte[w * h * 3 / 2];
+        YuvConverter.BgraToNv12(big, 640, 360, 640 * 4, small, w, h);
+        YuvConverter.Nv12ToBgra(small, w, w * h, w, h, back);
+        Assert(Psnr(bgra, back) > 24, "Downscaled NV12 conversion matches the smaller picture");
+
+        // Adaptive bitrate
+        var abr = new AdaptiveBitrate(8000000, 1500000);
+        long t = 0;
+        for (int i = 0; i < 70; i++) { t += 16; abr.OnRtt(i < 10 ? 40 : 300, t); abr.OnFrameSent(2, t); }
+        Assert(abr.Bitrate < 8000000, "Rising round-trip time lowers the game-mode bitrate (" + abr.Bitrate + ")");
+        for (int i = 0; i < 400; i++) { t += 16; abr.OnFrameSent(400, t); }
+        Assert(abr.Bitrate == 1500000 && abr.FrameIntervalMs == AdaptiveBitrate.SlowIntervalMs, "A saturated link hits the floor bitrate and 30 fps");
+        for (int i = 0; i < 4000; i++) { t += 16; abr.OnRtt(41, t); abr.OnFrameSent(0.5, t); }
+        Assert(abr.Bitrate == 8000000 && abr.FrameIntervalMs == AdaptiveBitrate.NormalIntervalMs, "A calm link climbs back to full bitrate and 60 fps");
+        var abr2 = new AdaptiveBitrate(8000000, 1500000);
+        abr2.OnFrameSent(300, 1000);
+        Assert(abr2.Bitrate < 8000000, "One very slow send reacts immediately");
+
+        // Direct link offer codec
+        byte[] tok = DirectLink.NewToken();
+        byte[] offerBytes = DirectLink.EncodeOffer(tok, new List<System.Net.IPEndPoint> {
+            new System.Net.IPEndPoint(System.Net.IPAddress.Parse("192.168.1.20"), 50123),
+            new System.Net.IPEndPoint(System.Net.IPAddress.Parse("127.0.0.1"), 1) });
+        byte[] tok2; List<System.Net.IPEndPoint> cands2;
+        Assert(DirectLink.TryDecodeOffer(offerBytes, out tok2, out cands2) && cands2.Count == 1 && cands2[0].Port == 50123 && tok2[5] == tok[5],
+            "Direct offer round-trips and drops loopback addresses");
+        Assert(DirectLink.IsPrivate(System.Net.IPAddress.Parse("100.70.1.1")) && !DirectLink.IsPrivate(System.Net.IPAddress.Parse("84.210.1.1")),
+            "CGNAT counts as private, public addresses don't");
+
+        // Controllers
+        var gp = new GamepadState { Buttons = 0x1001, LeftTrigger = 7, RightTrigger = 255, ThumbLX = -32768, ThumbLY = 32767, ThumbRX = -1, ThumbRY = 12 };
+        int padIdx; GamepadState gp2;
+        Assert(GamepadCodec.TryDecode(GamepadCodec.Encode(3, gp), out padIdx, out gp2) && padIdx == 3 && gp2.SameAs(gp), "Controller state round-trips");
+        Assert(!GamepadCodec.TryDecode(GamepadCodec.Encode(4, gp), out padIdx, out gp2), "Controller index above 3 rejected");
+        if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+        {
+            bool vigem = VirtualGamepads.IsAvailable();
+            Console.WriteLine("  [INFO] ViGEmBus controller driver " + (vigem ? "installed" : "not installed") + " on this PC");
+            if (vigem)
+            {
+                string perr;
+                VirtualGamepads vp = VirtualGamepads.TryOpen(out perr);
+                Assert(vp != null, "Virtual controller bus opens (" + perr + ")");
+                if (vp != null)
+                {
+                    var probe = new GamepadState { Buttons = 0x5000, LeftTrigger = 200, ThumbLX = 12345 }; // A + X
+                    bool seen = false;
+                    for (int t2 = 0; t2 < 30 && !seen; t2++)
+                    {
+                        vp.Submit(0, probe);
+                        Thread.Sleep(100);
+                        for (int i = 0; i < 4 && !seen; i++)
+                        {
+                            GamepadState got;
+                            if (XInputReader.TryGetState(i, out got) && got.Buttons == probe.Buttons && got.ThumbLX == probe.ThumbLX) seen = true;
+                        }
+                    }
+                    vp.Dispose();
+                    Assert(seen, "Virtual Xbox controller shows up in XInput with the sent buttons and stick");
+                }
+            }
+        }
+
+        // Game sound
+        int ar, aoff, alen;
+        byte[] afr = PacketCodec.EncodeAudioFrame(48000, new byte[] { 1, 2, 3 });
+        Assert(PacketCodec.TryDecodeAudioFrame(afr, out ar, out aoff, out alen) && ar == 48000 && alen == 3 && afr[aoff] == 1, "Audio frame packet round-trips");
+        Assert(!PacketCodec.TryDecodeAudioFrame(PacketCodec.EncodeAudioFrame(96000, new byte[3]), out ar, out aoff, out alen), "Unsupported audio rates rejected");
+        byte[] asc = PcmConverter.AacLcConfig(48000, 2);
+        Assert(asc[0] == 0x11 && asc[1] == 0x90, "AAC-LC config for 48 kHz stereo is 11 90");
+        var rs = new PcmConverter.StereoResampler(96000, 48000);
+        int outFrames = 0;
+        for (int chunk = 0; chunk < 10; chunk++)
+        {
+            var inp = new List<short>();
+            for (int i = 0; i < 960; i++) { inp.Add((short)(i * 10)); inp.Add((short)(-i * 10)); }
+            outFrames += rs.Process(inp).Count / 2;
+        }
+        Assert(Math.Abs(outFrames - 4800) <= 2, "Resampler turns 96 kHz into 48 kHz without drifting (" + outFrames + " frames)");
+        var floatSrc = new byte[16];
+        Buffer.BlockCopy(BitConverter.GetBytes(0.5f), 0, floatSrc, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(-1.0f), 0, floatSrc, 4, 4);
+        var st = new List<short>();
+        PcmConverter.ToStereo16(floatSrc, 0, 1, 4, 32, true, st);
+        Assert(st.Count == 2 && st[0] == 16383 && st[1] == -32767, "Float multichannel audio becomes 16-bit stereo");
+
+        RunAacLoopback();
+        RunH264Loopback();
+    }
+
+    private static void RunAacLoopback()
+    {
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+        {
+            Console.WriteLine("  [SKIP] AAC loopback (needs Windows Media Foundation)");
+            return;
+        }
+        string err;
+        AacEncoder enc = AacEncoder.TryCreate(48000, 16000, out err);
+        if (enc == null) { Assert(false, "AAC encoder can be created (" + err + ")"); return; }
+        AacDecoder dec = AacDecoder.TryCreate(48000, out err);
+        if (dec == null) { Assert(false, "AAC decoder can be created (" + err + ")"); enc.Dispose(); return; }
+        try
+        {
+            int frames = 0; long pcmBytes = 0, aacBytes = 0; double energy = 0; long n = 0;
+            for (int chunk = 0; chunk < 100; chunk++) // 1 s of 440 Hz in 10 ms chunks
+            {
+                short[] pcm = new short[960];
+                for (int i = 0; i < 480; i++)
+                {
+                    short v = (short)(Math.Sin(2 * Math.PI * 440 * (chunk * 480 + i) / 48000.0) * 12000);
+                    pcm[i * 2] = v; pcm[i * 2 + 1] = v;
+                }
+                foreach (byte[] f in enc.Encode(pcm, pcm.Length))
+                {
+                    frames++;
+                    aacBytes += f.Length;
+                    byte[] outPcm = dec.Decode(f, 0, f.Length);
+                    pcmBytes += outPcm.Length;
+                    for (int i = 0; i + 1 < outPcm.Length; i += 2) { short v = (short)(outPcm[i] | (outPcm[i + 1] << 8)); energy += (double)v * v; n++; }
+                }
+            }
+            double rms = n > 0 ? Math.Sqrt(energy / n) : 0;
+            Console.WriteLine(string.Format("  AAC: {0} frames, {1:0.0} KB/s, decoded {2} ms, RMS {3:0}", frames, aacBytes / 1024.0, pcmBytes / 192, rms));
+            Assert(frames >= 40, "AAC encoder produces about 47 frames per second");
+            Assert(pcmBytes / 192 >= 800, "AAC frames decode back to PCM");
+            Assert(rms > 5000 && rms < 12000, "Decoded sound has the tone's loudness");
+
+            string capErr;
+            LoopbackCapture cap = LoopbackCapture.TryCreate(out capErr);
+            if (cap == null) Console.WriteLine("  [INFO] No sound output device to capture: " + capErr);
+            else
+            {
+                Console.WriteLine("  Loopback device: " + cap.SampleRate + " Hz, " + cap.Channels + " ch, " + cap.BitsPerSample + "-bit" + (cap.IsFloat ? " float" : ""));
+                var got = new List<short>();
+                Thread.Sleep(100);
+                Assert(cap.Read(got), "Sound loopback capture reads from the default output device");
+                cap.Dispose();
+            }
+        }
+        catch (Exception ex) { Assert(false, "AAC loopback threw: " + ex.Message); }
+        finally { dec.Dispose(); enc.Dispose(); }
+    }
+
+    private static byte[] MakeTestPattern(int w, int h, int shift)
+    {
+        byte[] p = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                int bar = ((x + shift) * 8 / w) % 8;
+                p[i] = (byte)((bar & 1) != 0 ? 230 : (x * 255 / w));
+                p[i + 1] = (byte)((bar & 2) != 0 ? 210 : (y * 255 / h));
+                p[i + 2] = (byte)((bar & 4) != 0 ? 200 : ((x + y) * 255 / (w + h)));
+                p[i + 3] = 255;
+            }
+        return p;
+    }
+
+    private static double Psnr(byte[] a, byte[] b)
+    {
+        double se = 0; long n = 0;
+        for (int i = 0; i < a.Length; i += 4)
+            for (int c = 0; c < 3; c++) { double d = a[i + c] - b[i + c]; se += d * d; n++; }
+        double mse = se / n;
+        return mse <= 0 ? 99 : 10 * Math.Log10(255.0 * 255.0 / mse);
+    }
+
+    /// <summary>Encodes a moving pattern with the real Media Foundation encoder(s) and decodes it again. Windows only.</summary>
+    private static void RunH264Loopback()
+    {
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+        {
+            Console.WriteLine("  [SKIP] H.264 loopback (needs Windows Media Foundation)");
+            return;
+        }
+        foreach (bool hw in new[] { true, false })
+        {
+            string err;
+            int w = 1280, h = 720;
+            H264Encoder enc = H264Encoder.TryCreate(w, h, 60, 6000000, hw, out err);
+            if (enc == null)
+            {
+                if (!hw && !H264Encoder.IsAvailable())
+                    Console.WriteLine("  [SKIP] No H.264 encoder on this PC (" + err + ")");
+                else if (hw)
+                    Console.WriteLine("  [INFO] Hardware encoder not used: " + err);
+                else
+                    Assert(false, "Software H.264 encoder can be created (" + err + ")");
+                continue;
+            }
+            if (hw && !enc.IsHardware)
+            {
+                Console.WriteLine("  [INFO] No working hardware H.264 encoder; software encoder chosen");
+                enc.Dispose();
+                continue;
+            }
+            Console.WriteLine("  Encoder: " + enc.Name + (enc.IsHardware ? " (hardware)" : ""));
+            H264Decoder dec = H264Decoder.TryCreate(out err);
+            if (dec == null) { Assert(false, "H.264 decoder can be created (" + err + ")"); enc.Dispose(); continue; }
+            try
+            {
+                byte[] nv12 = new byte[w * h * 3 / 2];
+                byte[] outBgra = new byte[w * h * 4];
+                int frames = 60, decoded = 0, firstOutput = -1;
+                long bytes = 0;
+                bool firstWasIdr = false, gotIdrAfterForce = false;
+                double lastPsnr = 0;
+                byte[] lastSrc = null;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                long encodeTicks = 0;
+                for (int f = 0; f < frames; f++)
+                {
+                    byte[] src = MakeTestPattern(w, h, f * 8);
+                    YuvConverter.BgraToNv12(src, w, h, w * 4, nv12, w, h);
+                    if (f == 40) enc.ForceKeyframe();
+                    long t0 = sw.ElapsedTicks;
+                    byte[] es = enc.Encode(nv12);
+                    encodeTicks += sw.ElapsedTicks - t0;
+                    if (es == null || es.Length == 0) continue;
+                    bytes += es.Length;
+                    bool idr = H264Bitstream.ContainsIdr(es, 0, es.Length);
+                    if (firstOutput < 0) { firstOutput = f; firstWasIdr = idr; }
+                    if (f >= 40 && f <= 43 && idr) gotIdrAfterForce = true;
+                    DecodedFrame df = dec.Decode(es, 0, es.Length);
+                    if (df != null && df.CodedWidth >= w && df.CodedHeight >= h)
+                    {
+                        decoded++;
+                        YuvConverter.Nv12ToBgra(df.Nv12, df.Stride, df.UvOffset, w, h, outBgra);
+                        lastSrc = src;
+                        lastPsnr = Psnr(src, outBgra);
+                    }
+                }
+                double ms = sw.Elapsed.TotalMilliseconds / frames;
+                string tag = enc.IsHardware ? "hardware" : "software";
+                double encMs = encodeTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / frames;
+                Console.WriteLine(string.Format("  {0}: {1} frames in, first output at frame {2}, {3} decoded, {4:0} KB total, {5:0.0} ms/frame loop, {7:0.0} ms/frame encode, last PSNR {6:0.0} dB",
+                    tag, frames, firstOutput, decoded, bytes / 1024.0, ms, lastPsnr, encMs));
+                Assert(encMs < 16, "H.264 " + tag + " encoder keeps up with 60 fps at 720p (" + encMs.ToString("0.0") + " ms/frame)");
+                Assert(firstOutput >= 0 && firstOutput <= 2, "H.264 " + tag + " encoder outputs with low latency");
+                Assert(firstWasIdr, "H.264 " + tag + " stream starts with an IDR frame");
+                Assert(decoded >= frames - 5, "H.264 " + tag + " frames decode one-for-one");
+                Assert(lastSrc != null && lastPsnr > 28, "H.264 " + tag + " decoded picture matches the source (PSNR > 28 dB)");
+                Assert(gotIdrAfterForce, "H.264 " + tag + " encoder honours a keyframe request");
+            }
+            catch (Exception ex)
+            {
+                Assert(false, "H.264 loopback threw: " + ex.Message);
+            }
+            finally
+            {
+                dec.Dispose();
+                enc.Dispose();
+            }
+        }
     }
 
     // 15. SPAKE2 PIN-authenticated key exchange, replay-protected session cipher, and wrong-PIN throttling
@@ -1055,6 +1373,8 @@ public static class TestRunner
         string partnerId = RemoteProtocol.GeneratePartnerId();
         string pin = "739412";
         var host = new ScreenHostEngine(relayUrl, partnerId, pin, secret, name => Task.FromResult(true));
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT) host.StreamScreen = false; // no desktop to capture
+        host.AllowUpnp = false; // tests never touch the router
         try
         {
             host.StartAsync().GetAwaiter().GetResult();
@@ -1085,6 +1405,143 @@ public static class TestRunner
                 Assert(r == "ok", "Live SPAKE2 handshake with host engine over relay succeeds with correct PIN (" + r + ")");
                 Assert(authResult == "accepted", "Host accepts encrypted AuthHello after PIN-authenticated key exchange");
                 Assert(replayEndedSession, "Host ends the session when a captured packet is replayed");
+            }
+
+            // Game mode end to end (Windows: real Desktop Duplication capture + Media Foundation encoder)
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT && H264Encoder.IsAvailable())
+            {
+                uint capsSeen = 0;
+                string exitReason = "timeout";
+                var typeLog = new StringBuilder();
+                int videoFrames = 0, decodedFrames = 0, keyframes = 0;
+                string videoNote = "";
+                using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+                {
+                    string r = RunViewerHandshakeAsync(v, partnerId, pin, async cipher =>
+                    {
+                        RemotePacketType type; byte[] payload;
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, System.Text.Encoding.UTF8.GetBytes("GameViewer"))).ConfigureAwait(false);
+                        byte[] auth = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                        // The cipher checks sequence numbers, so the AuthResult must be decrypted too
+                        if (auth == null || !cipher.TryDecryptPacket(auth, out type, out payload) || type != RemotePacketType.AuthResult) { exitReason = "no AuthResult"; return; }
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates })).ConfigureAwait(false);
+                        bool videoRequested = false;
+                        string decErr;
+                        H264Decoder dec = H264Decoder.TryCreate(out decErr);
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        long firstVideoMs = -1;
+                        try
+                        {
+                            while (sw.ElapsedMilliseconds < 8000)
+                            {
+                                byte[] m = await v.ReceiveBinaryAsync(5000).ConfigureAwait(false);
+                                if (m == null) { exitReason = "no packet (" + string.Join("|", v.Texts.ToArray()) + ")"; break; }
+                                if (!cipher.TryDecryptPacket(m, out type, out payload)) { exitReason = "decrypt failed (" + m.Length + " bytes)"; break; }
+                                typeLog.Append((int)type).Append(' ');
+                                if (type == RemotePacketType.HostCapabilities)
+                                {
+                                    uint c;
+                                    PacketCodec.TryDecodeHostCapabilities(payload, out c);
+                                    capsSeen |= c;
+                                    if ((c & HostCapability.VideoH264) != 0 && !videoRequested)
+                                    {
+                                        videoRequested = true;
+                                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableVideo })).ConfigureAwait(false);
+                                    }
+                                }
+                                else if (type == RemotePacketType.VideoFrame)
+                                {
+                                    VideoFrameHeader vh; int off, len;
+                                    if (!PacketCodec.TryDecodeVideoFrame(payload, out vh, out off, out len) || len == 0) continue;
+                                    if (firstVideoMs < 0) firstVideoMs = sw.ElapsedMilliseconds;
+                                    videoFrames++;
+                                    if (vh.IsKeyframe) keyframes++;
+                                    if (dec != null && dec.Decode(payload, off, len) != null) decodedFrames++;
+                                    videoNote = vh.VideoWidth + "x" + vh.VideoHeight + " from " + vh.SourceWidth + "x" + vh.SourceHeight;
+                                    if (videoFrames >= 15 && sw.ElapsedMilliseconds - firstVideoMs > 1000) break;
+                                }
+                            }
+                        }
+                        finally { if (dec != null) dec.Dispose(); }
+                    }).GetAwaiter().GetResult();
+                    string tl = typeLog.ToString();
+                    Console.WriteLine("  Game mode live diag: handshake=" + r + ", exit=" + exitReason + ", packet types: " + (tl.Length > 300 ? tl.Substring(0, 300) + "..." : tl));
+                    Console.WriteLine("  Game mode live: " + videoFrames + " video frames (" + keyframes + " keyframes, " + decodedFrames + " decoded) " + videoNote
+                        + ", encoder: " + (host.VideoEncoderName ?? "-"));
+                    Console.WriteLine("  Game mode host: " + host.VideoDiagnostics);
+                    Assert(r == "ok" && (capsSeen & HostCapability.RelativeMouse) != 0 && (capsSeen & HostCapability.VideoH264) != 0,
+                        "Host announces relative mouse and H.264 game mode");
+                    Assert((capsSeen & HostCapability.VideoActive) != 0, "Host confirms game mode is active");
+                    Assert(keyframes >= 1 && videoFrames >= 2, "Host streams H.264 game-mode frames starting with a keyframe");
+                    Assert(decodedFrames >= 1, "Viewer-side decoder decodes the host's game-mode stream");
+                }
+            }
+
+            // Direct link: viewer connects straight to the host, both switch off the relay, packets flow both ways
+            {
+                string hostGotClip = null;
+                Action<string> clipHandler = t => hostGotClip = t;
+                host.ClipboardTextReceived += clipHandler;
+                string viewerGotClip = null;
+                bool offer = false, connected = false, hostSwitched = false;
+                using (var v = MockViewer.ConnectAsync(relayUrl, secret, partnerId).GetAwaiter().GetResult())
+                {
+                    string r = RunViewerHandshakeAsync(v, partnerId, pin, async cipher =>
+                    {
+                        RemotePacketType type; byte[] payload;
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.AuthHello, System.Text.Encoding.UTF8.GetBytes("DirectViewer"))).ConfigureAwait(false);
+                        byte[] auth = await v.ReceiveBinaryAsync(15000).ConfigureAwait(false);
+                        if (auth == null || !cipher.TryDecryptPacket(auth, out type, out payload)) return;
+                        await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableRegionUpdates })).ConfigureAwait(false);
+                        System.Net.Sockets.TcpClient direct = null;
+                        try
+                        {
+                            for (int i = 0; i < 400 && !hostSwitched; i++)
+                            {
+                                byte[] m = await v.ReceiveBinaryAsync(10000).ConfigureAwait(false);
+                                if (m == null || !cipher.TryDecryptPacket(m, out type, out payload)) break;
+                                uint caps;
+                                if (type == RemotePacketType.HostCapabilities && PacketCodec.TryDecodeHostCapabilities(payload, out caps) && (caps & HostCapability.Direct) != 0 && !offer)
+                                    await v.SendAsync(cipher.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestDirect })).ConfigureAwait(false);
+                                else if (type == RemotePacketType.DirectOffer)
+                                {
+                                    byte[] dt; List<System.Net.IPEndPoint> cands;
+                                    offer = DirectLink.TryDecodeOffer(payload, out dt, out cands);
+                                    if (!offer) break;
+                                    direct = await DirectLink.ConnectAsync(cands, dt, 5000, CancellationToken.None).ConfigureAwait(false);
+                                    connected = direct != null;
+                                    if (!connected) break;
+                                    await v.SendAsync(cipher.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0])).ConfigureAwait(false);
+                                }
+                                else if (type == RemotePacketType.DirectSwitch) hostSwitched = true;
+                            }
+                            if (!hostSwitched || direct == null) return;
+                            var ds = direct.GetStream();
+                            await DirectLink.WriteFrameAsync(ds, cipher.EncryptPacket(RemotePacketType.ClipboardText, TransferCodec.EncodeClipboardText("viewer->host direct")), CancellationToken.None).ConfigureAwait(false);
+                            for (int i = 0; i < 50 && hostGotClip == null; i++) await Task.Delay(100).ConfigureAwait(false);
+                            host.SendClipboardText("host->viewer direct");
+                            using (var cts = new CancellationTokenSource(10000))
+                            {
+                                while (viewerGotClip == null)
+                                {
+                                    byte[] f = await DirectLink.ReadFrameAsync(ds, cts.Token).ConfigureAwait(false);
+                                    if (f == null || !cipher.TryDecryptPacket(f, out type, out payload)) break;
+                                    string txt;
+                                    if (type == RemotePacketType.ClipboardText && TransferCodec.TryDecodeClipboardText(payload, out txt)) viewerGotClip = txt;
+                                }
+                            }
+                        }
+                        catch (Exception ex) { Console.WriteLine("  Direct link test error: " + ex.Message); }
+                        finally { if (direct != null) direct.Close(); }
+                    }).GetAwaiter().GetResult();
+                    Assert(r == "ok" && offer, "Host offers a direct link with its addresses");
+                    Assert(connected, "Viewer connects straight to the host with the session token");
+                    Assert(hostSwitched, "Host switches off the relay after the viewer's switch marker");
+                    Assert(hostGotClip == "viewer->host direct", "Viewer-to-host packets flow over the direct link");
+                    Assert(viewerGotClip == "host->viewer direct", "Host-to-viewer packets flow over the direct link");
+                }
+                host.ClipboardTextReceived -= clipHandler;
+                Thread.Sleep(500);
             }
 
             // Wrong PIN: host answers WrongPin and the relay drops the viewer
@@ -1455,6 +1912,8 @@ public static class TestRunner
         string partnerId = RemoteProtocol.GeneratePartnerId();
         var scalar = RemoteHandshake.DeriveUnattendedScalar(partnerId, "Garden#2026");
         var host = new ScreenHostEngine(relayUrl, partnerId, null, secret, null, Path.Combine(Path.GetTempPath(), "OneLink Test Received"), null, scalar);
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT) host.StreamScreen = false; // no desktop to capture
+        host.AllowUpnp = false;
         try
         {
             host.StartAsync().GetAwaiter().GetResult();

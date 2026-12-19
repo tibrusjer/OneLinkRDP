@@ -1,15 +1,19 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -85,10 +89,69 @@ namespace SecureRdpManager
         private bool _isFullscreen;
         private WindowState _prevWindowState;
         private ResizeMode _prevResizeMode;
-        private long _lastMoveTicks;
         private int _framesInWindow;
         private long _bytesInWindow;
         private DateTime _statsWindowStart = DateTime.UtcNow;
+
+        // Ordered outgoing packets: input must reach the host in the order it happened (no stuck keys)
+        private sealed class OutgoingPacket
+        {
+            public RemotePacketType Type;
+            public byte[] Payload;
+            public bool IsAbsoluteMove;
+            public bool IsRelativeFlush;
+        }
+        private readonly ConcurrentQueue<OutgoingPacket> _outQueue = new ConcurrentQueue<OutgoingPacket>();
+        private readonly SemaphoreSlim _outSignal = new SemaphoreSlim(0);
+
+        // Host features (HostCapabilities packet) and game mode
+        private volatile uint _hostCaps;
+        private volatile bool _decoderAvailable;
+        private bool _gameModeRequested;
+        private Button _gameModeBtn;
+        private Button _lockMouseBtn;
+        private Button _soundBtn;
+        private bool _soundWanted = true;
+        private bool _soundRequested;
+        private AacDecoder _aacDecoder;
+        private int _aacRate;
+        private WaveOutPlayer _player;
+        private bool _soundFailed;
+
+        // Direct link to the host (skips the relay once both sides switch)
+        private TcpClient _directClient;
+        private volatile NetworkStream _directStream;
+        private volatile bool _directSend;
+        private bool _directRequested;
+        private volatile string _endReason;
+
+        // Controllers on this PC (XInput), forwarded while this window is active
+        private volatile bool _windowActive;
+        private Thread _padThread;
+        private bool _padHintShown;
+        private Border _hintBanner;
+        private TextBlock _hintText;
+        private DispatcherTimer _hintTimer;
+
+        // H.264 game-mode video (decoded on the receive thread, blitted on the UI thread)
+        private H264Decoder _decoder;
+        private int _decoderW, _decoderH;
+        private bool _videoSynced;
+        private long _lastKeyframeRequestTicks;
+        private bool _viewerDecodeFailed;
+        private WriteableBitmap _videoBitmap;
+        private readonly object _videoLock = new object();
+        private byte[] _pendingVideo;
+        private VideoFrameHeader _pendingVideoHeader;
+        private byte[] _spareVideo;
+        private bool _videoRenderScheduled;
+
+        // Mouse lock (raw relative mouse for game camera control)
+        private bool _mouseLocked;
+        private HwndSource _hwndSource;
+        private int _relDx, _relDy, _relFlushQueued;
+        private int _lockedButtons;
+        private IntPtr _rawBuffer = IntPtr.Zero;
 
         /// <summary>The partner PC accepted us. Argument: its computer name. Raised on the UI thread.</summary>
         public event Action<string> Authenticated;
@@ -139,6 +202,13 @@ namespace SecureRdpManager
             Closed += (s, e) => CleanupSession();
             PreviewKeyDown += OnViewerKeyDown;
             PreviewKeyUp += OnViewerKeyUp;
+            SourceInitialized += (s, e) =>
+            {
+                _hwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+                if (_hwndSource != null) _hwndSource.AddHook(WndProc);
+            };
+            Deactivated += (s, e) => { _windowActive = false; SetMouseLock(false); };
+            Activated += (s, e) => _windowActive = true;
         }
 
         private void BuildUi()
@@ -183,6 +253,43 @@ namespace SecureRdpManager
             };
             rightBtns.Children.Add(_monitorCombo);
             rightBtns.Children.Add(_qualityCombo);
+
+            // Shown once the partner PC says it can stream H.264 video
+            _gameModeBtn = UiTheme.CreateSecondaryButton("Game mode: Off");
+            _gameModeBtn.Padding = new Thickness(10, 5, 10, 5);
+            _gameModeBtn.FontSize = 12;
+            _gameModeBtn.Margin = new Thickness(0, 0, 6, 0);
+            _gameModeBtn.ToolTip = "Smooth 60 fps video for games and movies (uses the graphics card on the partner PC when it can)";
+            _gameModeBtn.Visibility = Visibility.Collapsed;
+            _gameModeBtn.Click += (s, e) => ToggleGameMode();
+            rightBtns.Children.Add(_gameModeBtn);
+
+            // Shown once the partner PC understands relative mouse input
+            _lockMouseBtn = UiTheme.CreateSecondaryButton("Lock mouse");
+            _lockMouseBtn.Padding = new Thickness(10, 5, 10, 5);
+            _lockMouseBtn.FontSize = 12;
+            _lockMouseBtn.Margin = new Thickness(0, 0, 6, 0);
+            _lockMouseBtn.ToolTip = "Send raw mouse movement for game camera control. Press Ctrl+Alt+M to lock or release.";
+            _lockMouseBtn.Visibility = Visibility.Collapsed;
+            _lockMouseBtn.Click += (s, e) => SetMouseLock(!_mouseLocked);
+            rightBtns.Children.Add(_lockMouseBtn);
+
+            // Shown once the partner PC can send its sound
+            _soundBtn = UiTheme.CreateSecondaryButton("Sound: On");
+            _soundBtn.Padding = new Thickness(10, 5, 10, 5);
+            _soundBtn.FontSize = 12;
+            _soundBtn.Margin = new Thickness(0, 0, 6, 0);
+            _soundBtn.ToolTip = "Play the partner PC's sound on this PC";
+            _soundBtn.Visibility = Visibility.Collapsed;
+            _soundBtn.Click += (s, e) =>
+            {
+                _soundWanted = !_soundWanted;
+                _soundBtn.Content = _soundWanted ? "Sound: On" : "Sound: Off";
+                _soundRequested = _soundWanted;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand,
+                    new byte[] { _soundWanted ? RemoteControlCommand.EnableAudio : RemoteControlCommand.DisableAudio });
+            };
+            rightBtns.Children.Add(_soundBtn);
 
             _clipboardBtn = UiTheme.CreateSecondaryButton("Clipboard: On");
             _clipboardBtn.Padding = new Thickness(10, 5, 10, 5);
@@ -423,6 +530,23 @@ namespace SecureRdpManager
             _overlayPanel.Child = ovStack;
             canvasGrid.Children.Add(_overlayPanel);
 
+            _hintText = new TextBlock { FontSize = 13, Foreground = UiTheme.TextPrimary, TextAlignment = TextAlignment.Center };
+            _hintBanner = new Border
+            {
+                Background = UiTheme.BgCard,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(14, 8, 14, 8),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 16, 0, 0),
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+                Child = _hintText
+            };
+            canvasGrid.Children.Add(_hintBanner);
+
             // Screen on the left, chat (hidden until opened or a message arrives) on the right
             var middle = new Grid();
             middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -500,6 +624,9 @@ namespace SecureRdpManager
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var unusedPump = Task.Run(() => SendPumpAsync(token), token);
+            _padThread = new Thread(() => GamepadLoop(token)) { IsBackground = true, Name = "OneLink controller" };
+            _padThread.Start();
 
             try
             {
@@ -524,7 +651,7 @@ namespace SecureRdpManager
                     var op = Dispatcher.BeginInvoke(new Action(() =>
                     {
                         SetStatusPill("● Disconnected", false);
-                        UpdateOverlay("Connection Closed", ex.Message);
+                        UpdateOverlay("Connection Closed", _endReason ?? ex.Message);
                     }));
                     if (op == null) return;
                 }
@@ -533,6 +660,18 @@ namespace SecureRdpManager
             {
                 _authenticated = false;
                 _transfers.CancelAll("Session ended.");
+                // Decoders are only used by the receive loop, which has ended here
+                if (_player != null) { _player.Dispose(); _player = null; }
+                if (_aacDecoder != null) { _aacDecoder.Dispose(); _aacDecoder = null; }
+                if (_decoder != null) { _decoder.Dispose(); _decoder = null; }
+                var endOp = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    SetMouseLock(false);
+                    _gameModeBtn.Visibility = Visibility.Collapsed;
+                    _lockMouseBtn.Visibility = Visibility.Collapsed;
+                    _soundBtn.Visibility = Visibility.Collapsed;
+                }));
+                if (endOp == null) { }
             }
 
             if (_restartRequested && !_windowClosed)
@@ -745,231 +884,280 @@ namespace SecureRdpManager
                     }
                     else if (res.MessageType == WebSocketMessageType.Binary)
                     {
-                        byte[] raw = ms.ToArray();
-                        E2ESessionCipher session = _session;
-                        if (session == null)
-                        {
-                            await HandleHandshakeFrameAsync(raw, token);
-                            continue;
-                        }
-
-                        RemotePacketType type;
-                        byte[] payload;
-                        if (!session.TryDecryptPacket(raw, out type, out payload))
-                        {
-                            throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
-                        }
-
-                        SessionRecordingWriter recorder = _recorder;
-                        if (recorder != null && SessionRecordingWriter.IsRecordedType(type))
-                        {
-                            try { recorder.Write(type, payload); }
-                            catch (Exception recEx)
-                            {
-                                string why = recEx.Message;
-                                var recOp = Dispatcher.BeginInvoke(new Action(() => StopRecording("Recording stopped: " + why)));
-                                if (recOp == null) continue;
-                            }
-                        }
-
-                        if (type == RemotePacketType.AuthResult)
-                        {
-                            bool ok = payload.Length > 0 && payload[0] == 1;
-                            string msg = payload.Length > 1 ? Encoding.UTF8.GetString(payload, 1, payload.Length - 1) : "";
-                            if (!ok)
-                                throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
-                            _authenticated = true;
-                            _remoteName = msg;
-                            _restartRequested = false; // back after a restart (or a normal first login)
-
-                            await Dispatcher.InvokeAsync(() =>
-                            {
-                                Title = AppVersion.ProductName + " — " + (string.IsNullOrWhiteSpace(msg) ? _partnerId : msg) + " (" + _partnerId + ")";
-                                SetStatusPill("● Live (" + relayHost + ")", true);
-                                _overlayPanel.Visibility = Visibility.Collapsed;
-                                var h = Authenticated;
-                                if (h != null) { try { h(msg); } catch { } }
-                            });
-
-                            // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames
-                            await SendEncryptedAsync(RemotePacketType.ControlCommand,
-                                new byte[] { RemoteControlCommand.EnableRegionUpdates }, token).ConfigureAwait(false);
-                        }
-                        else if (type == RemotePacketType.ScreenFrame)
-                        {
-                            int sw, sh;
-                            byte[] jpeg;
-                            if (PacketCodec.TryDecodeScreenFrame(payload, out sw, out sh, out jpeg))
-                            {
-                                BitmapImage bmp = DecodeJpegOffThread(jpeg);
-                                if (bmp != null)
-                                {
-                                    _framesInWindow++;
-                                    _bytesInWindow += raw.Length;
-                                    string statsLine = null;
-                                    double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
-                                    if (elapsed >= 1.5)
-                                    {
-                                        double fps = _framesInWindow / elapsed;
-                                        double kbps = (_bytesInWindow / 1024.0) / elapsed;
-                                        statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} fps  •  {4:0} KB/s  •  E2E AES-256",
-                                            _partnerId, sw, sh, fps, kbps);
-                                        _framesInWindow = 0;
-                                        _bytesInWindow = 0;
-                                        _statsWindowStart = DateTime.UtcNow;
-                                    }
-
-                                    var op = Dispatcher.BeginInvoke(new Action(() =>
-                                    {
-                                        _canvasBitmap = null;
-                                        _cursorShape.Visibility = Visibility.Collapsed;
-                                        _screenSurface.Width = bmp.PixelWidth;
-                                        _screenSurface.Height = bmp.PixelHeight;
-                                        _screenImage.Source = bmp;
-                                        if (_overlayPanel.Visibility == Visibility.Visible)
-                                            _overlayPanel.Visibility = Visibility.Collapsed;
-                                        if (statsLine != null)
-                                            _statsText.Text = statsLine;
-                                    }));
-                                    if (op == null) return;
-                                }
-                            }
-                        }
-                        else if (type == RemotePacketType.ScreenUpdate)
-                        {
-                            ScreenUpdate upd;
-                            if (PacketCodec.TryDecodeScreenUpdate(payload, out upd))
-                            {
-                                // JPEG decoding stays on this background thread; the UI thread only blits pixels
-                                var decoded = new List<KeyValuePair<ScreenRegion, byte[]>>(upd.Regions.Count);
-                                for (int i = 0; i < upd.Regions.Count; i++)
-                                {
-                                    byte[] px = DecodeRegionPixels(upd.Regions[i]);
-                                    if (px != null) decoded.Add(new KeyValuePair<ScreenRegion, byte[]>(upd.Regions[i], px));
-                                }
-
-                                if (upd.Regions.Count > 0) _framesInWindow++;
-                                _bytesInWindow += raw.Length;
-                                string statsLine = null;
-                                double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
-                                if (elapsed >= 1.5)
-                                {
-                                    double fps = _framesInWindow / elapsed;
-                                    double kbps = (_bytesInWindow / 1024.0) / elapsed;
-                                    statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} updates/s  •  {4:0} KB/s  •  E2E AES-256",
-                                        _partnerId, upd.SourceWidth, upd.SourceHeight, fps, kbps);
-                                    _framesInWindow = 0;
-                                    _bytesInWindow = 0;
-                                    _statsWindowStart = DateTime.UtcNow;
-                                }
-
-                                var op = Dispatcher.BeginInvoke(new Action(() => ApplyScreenUpdate(upd, decoded, statsLine)));
-                                if (op == null) return;
-                            }
-                        }
-                        else if (type == RemotePacketType.MonitorList)
-                        {
-                            List<MonitorDescriptor> monitors;
-                            int active;
-                            if (PacketCodec.TryDecodeMonitorList(payload, out monitors, out active))
-                            {
-                                var op = Dispatcher.BeginInvoke(new Action(() => ApplyMonitorList(monitors, active)));
-                                if (op == null) return;
-                            }
-                        }
-                        else if (type == RemotePacketType.Disconnect)
-                        {
-                            throw new IOException("Partner PC stopped the remote control session.");
-                        }
-                        else if (type == RemotePacketType.TotpRequired && !_authenticated)
-                        {
-                            // Unattended access with a second factor: ask for the code from the authenticator app.
-                            string code = await Dispatcher.InvokeAsync(() =>
-                            {
-                                UpdateOverlay("Authenticator code needed", "Enter the 6-digit code from your authenticator app.");
-                                return PromptForTotpCode();
-                            });
-                            if (code == null) throw new IOException("Connection cancelled.");
-                            await Dispatcher.InvokeAsync(() => UpdateOverlay("Checking code...", "Verifying the authenticator code with the partner PC."));
-                            await SendEncryptedAsync(RemotePacketType.TotpCode, Encoding.ASCII.GetBytes(code), token).ConfigureAwait(false);
-                        }
-                        else if (!_authenticated)
-                        {
-                            // Clipboard and files are only accepted once the host has approved the session.
-                        }
-                        else if (type == RemotePacketType.HostNotice)
-                        {
-                            string notice = payload.Length > 0 && payload.Length <= 1024 ? Encoding.UTF8.GetString(payload) : null;
-                            if (!string.IsNullOrWhiteSpace(notice))
-                            {
-                                bool restarting = notice.StartsWith("Restarting", StringComparison.Ordinal);
-                                if (!restarting) _restartRequested = false;
-                                var noticeOp = Dispatcher.BeginInvoke(new Action(() =>
-                                {
-                                    if (restarting) UpdateOverlay("Remote PC is restarting", "OneLink reconnects automatically when it's back. This usually takes 1-3 minutes.");
-                                    else ShowHostNotice(notice);
-                                }));
-                                if (noticeOp == null) continue;
-                            }
-                        }
-                        else if (type == RemotePacketType.ShellOutput || type == RemotePacketType.ShellClosed)
-                        {
-                            string shellText = Encoding.UTF8.GetString(payload);
-                            bool closed = type == RemotePacketType.ShellClosed;
-                            var shellOp = Dispatcher.BeginInvoke(new Action(() =>
-                            {
-                                if (_shellWindow == null) return;
-                                if (closed) _shellWindow.MarkEnded(shellText);
-                                else _shellWindow.Append(shellText);
-                            }));
-                            if (shellOp == null) continue;
-                        }
-                        else if (type == RemotePacketType.SystemInfo)
-                        {
-                            List<KeyValuePair<string, string>> info = SystemInfo.Decode(payload);
-                            var infoOp = Dispatcher.BeginInvoke(new Action(() => ShowSystemInfo(info)));
-                            if (infoOp == null) continue;
-                        }
-                        else if (type == RemotePacketType.HostMacAddresses)
-                        {
-                            List<string> macs = WakeOnLan.DecodeList(payload);
-                            if (macs.Count > 0)
-                            {
-                                var macOp = Dispatcher.BeginInvoke(new Action(() =>
-                                {
-                                    var h = MacAddressesReceived;
-                                    if (h != null) { try { h(macs); } catch { } }
-                                }));
-                                if (macOp == null) continue;
-                            }
-                        }
-                        else if (type == RemotePacketType.ChatMessage)
-                        {
-                            string chatText;
-                            if (ChatCodec.TryDecode(payload, out chatText))
-                            {
-                                var chatOp = Dispatcher.BeginInvoke(new Action(() => OnChatReceived(chatText)));
-                                if (chatOp == null) continue;
-                            }
-                        }
-                        else if (type == RemotePacketType.ClipboardText)
-                        {
-                            string clipText;
-                            if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
-                            {
-                                var clipOp = Dispatcher.BeginInvoke(new Action(() =>
-                                {
-                                    if (_clipboard != null) _clipboard.SetFromRemote(clipText);
-                                }));
-                                if (clipOp == null) continue;
-                            }
-                        }
-                        else if (FileTransferManager.IsTransferPacket(type))
-                        {
-                            _transfers.HandlePacket(type, payload);
-                        }
+                        await HandleBinaryFrameAsync(ms.ToArray(), relayHost, token).ConfigureAwait(false);
                     }
                 }
+            }
+        }
+
+        /// <summary>One binary frame from the relay or the direct connection.</summary>
+        private async Task HandleBinaryFrameAsync(byte[] raw, string relayHost, CancellationToken token)
+        {
+            E2ESessionCipher session = _session;
+            if (session == null)
+            {
+                await HandleHandshakeFrameAsync(raw, token);
+                return;
+            }
+
+            RemotePacketType type;
+            byte[] payload;
+            if (!session.TryDecryptPacket(raw, out type, out payload))
+            {
+                throw new IOException("Received a tampered or replayed packet — the session was closed for your safety.");
+            }
+
+            SessionRecordingWriter recorder = _recorder;
+            if (recorder != null && SessionRecordingWriter.IsRecordedType(type))
+            {
+                try { recorder.Write(type, payload); }
+                catch (Exception recEx)
+                {
+                    string why = recEx.Message;
+                    var recOp = Dispatcher.BeginInvoke(new Action(() => StopRecording("Recording stopped: " + why)));
+                    if (recOp == null) return;
+                }
+            }
+
+            if (type == RemotePacketType.AuthResult)
+            {
+                bool ok = payload.Length > 0 && payload[0] == 1;
+                string msg = payload.Length > 1 ? Encoding.UTF8.GetString(payload, 1, payload.Length - 1) : "";
+                if (!ok)
+                    throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Access declined by partner PC." : msg);
+                _authenticated = true;
+                _remoteName = msg;
+                _restartRequested = false; // back after a restart (or a normal first login)
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    Title = AppVersion.ProductName + " — " + (string.IsNullOrWhiteSpace(msg) ? _partnerId : msg) + " (" + _partnerId + ")";
+                    SetStatusPill("● Live (" + relayHost + ")", true);
+                    _overlayPanel.Visibility = Visibility.Collapsed;
+                    var h = Authenticated;
+                    if (h != null) { try { h(msg); } catch { } }
+                });
+
+                // Ask for change-only region updates; older hosts ignore this and keep sending ScreenFrames
+                await SendEncryptedAsync(RemotePacketType.ControlCommand,
+                    new byte[] { RemoteControlCommand.EnableRegionUpdates }, token).ConfigureAwait(false);
+            }
+            else if (type == RemotePacketType.ScreenFrame)
+            {
+                int sw, sh;
+                byte[] jpeg;
+                if (PacketCodec.TryDecodeScreenFrame(payload, out sw, out sh, out jpeg))
+                {
+                    BitmapImage bmp = DecodeJpegOffThread(jpeg);
+                    if (bmp != null)
+                    {
+                        _framesInWindow++;
+                        _bytesInWindow += raw.Length;
+                        string statsLine = null;
+                        double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+                        if (elapsed >= 1.5)
+                        {
+                            double fps = _framesInWindow / elapsed;
+                            double kbps = (_bytesInWindow / 1024.0) / elapsed;
+                            statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} fps  •  {4:0} KB/s  •  E2E AES-256",
+                                _partnerId, sw, sh, fps, kbps);
+                            _framesInWindow = 0;
+                            _bytesInWindow = 0;
+                            _statsWindowStart = DateTime.UtcNow;
+                        }
+
+                        var op = Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            _canvasBitmap = null;
+                            _cursorShape.Visibility = Visibility.Collapsed;
+                            _screenSurface.Width = bmp.PixelWidth;
+                            _screenSurface.Height = bmp.PixelHeight;
+                            _screenImage.Source = bmp;
+                            if (_overlayPanel.Visibility == Visibility.Visible)
+                                _overlayPanel.Visibility = Visibility.Collapsed;
+                            if (statsLine != null)
+                                _statsText.Text = statsLine;
+                        }));
+                        if (op == null) return;
+                    }
+                }
+            }
+            else if (type == RemotePacketType.ScreenUpdate)
+            {
+                ScreenUpdate upd;
+                if (PacketCodec.TryDecodeScreenUpdate(payload, out upd))
+                {
+                    // JPEG decoding stays on this background thread; the UI thread only blits pixels
+                    var decoded = new List<KeyValuePair<ScreenRegion, byte[]>>(upd.Regions.Count);
+                    for (int i = 0; i < upd.Regions.Count; i++)
+                    {
+                        byte[] px = DecodeRegionPixels(upd.Regions[i]);
+                        if (px != null) decoded.Add(new KeyValuePair<ScreenRegion, byte[]>(upd.Regions[i], px));
+                    }
+
+                    if (upd.Regions.Count > 0) _framesInWindow++;
+                    _bytesInWindow += raw.Length;
+                    string statsLine = null;
+                    double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+                    if (elapsed >= 1.5)
+                    {
+                        double fps = _framesInWindow / elapsed;
+                        double kbps = (_bytesInWindow / 1024.0) / elapsed;
+                        statsLine = string.Format("ID: {0}  •  {1}x{2}  •  {3:0.0} updates/s  •  {4:0} KB/s  •  E2E AES-256",
+                            _partnerId, upd.SourceWidth, upd.SourceHeight, fps, kbps);
+                        _framesInWindow = 0;
+                        _bytesInWindow = 0;
+                        _statsWindowStart = DateTime.UtcNow;
+                    }
+
+                    var op = Dispatcher.BeginInvoke(new Action(() => ApplyScreenUpdate(upd, decoded, statsLine)));
+                    if (op == null) return;
+                }
+            }
+            else if (type == RemotePacketType.HostCapabilities)
+            {
+                uint caps;
+                if (PacketCodec.TryDecodeHostCapabilities(payload, out caps))
+                {
+                    _hostCaps = caps;
+                    if ((caps & HostCapability.VideoH264) != 0 && !_decoderAvailable && !_viewerDecodeFailed)
+                        _decoderAvailable = H264Decoder.IsAvailable();
+                    var op = Dispatcher.BeginInvoke(new Action(ApplyHostCapabilities));
+                    if (op == null) return;
+                }
+            }
+            else if (type == RemotePacketType.Ping)
+            {
+                // Echo straight away (not through the input queue) so the host measures the network, not us
+                await SendEncryptedAsync(RemotePacketType.Ping, payload, token).ConfigureAwait(false);
+            }
+            else if (type == RemotePacketType.DirectOffer)
+            {
+                byte[] dtoken; List<System.Net.IPEndPoint> cands;
+                if (_directClient == null && DirectLink.TryDecodeOffer(payload, out dtoken, out cands))
+                {
+                    var unusedDirect = Task.Run(() => TryDirectAsync(cands, dtoken, token));
+                }
+            }
+            else if (type == RemotePacketType.DirectSwitch)
+            {
+                // Host's last relay packet: everything else arrives over the direct link
+                NetworkStream ds = _directStream;
+                if (ds != null)
+                {
+                    var unusedRead = Task.Run(() => DirectReadLoopAsync(ds, relayHost, token));
+                    var pillOp = Dispatcher.BeginInvoke(new Action(() => SetStatusPill("● Live (direct)", true)));
+                    if (pillOp == null) return;
+                }
+            }
+            else if (type == RemotePacketType.AudioFrame)
+            {
+                HandleAudioFrame(payload);
+            }
+            else if (type == RemotePacketType.VideoFrame)
+            {
+                HandleVideoFrame(payload, raw.Length);
+            }
+            else if (type == RemotePacketType.MonitorList)
+            {
+                List<MonitorDescriptor> monitors;
+                int active;
+                if (PacketCodec.TryDecodeMonitorList(payload, out monitors, out active))
+                {
+                    var op = Dispatcher.BeginInvoke(new Action(() => ApplyMonitorList(monitors, active)));
+                    if (op == null) return;
+                }
+            }
+            else if (type == RemotePacketType.Disconnect)
+            {
+                throw new IOException("Partner PC stopped the remote control session.");
+            }
+            else if (type == RemotePacketType.TotpRequired && !_authenticated)
+            {
+                // Unattended access with a second factor: ask for the code from the authenticator app.
+                string code = await Dispatcher.InvokeAsync(() =>
+                {
+                    UpdateOverlay("Authenticator code needed", "Enter the 6-digit code from your authenticator app.");
+                    return PromptForTotpCode();
+                });
+                if (code == null) throw new IOException("Connection cancelled.");
+                await Dispatcher.InvokeAsync(() => UpdateOverlay("Checking code...", "Verifying the authenticator code with the partner PC."));
+                await SendEncryptedAsync(RemotePacketType.TotpCode, Encoding.ASCII.GetBytes(code), token).ConfigureAwait(false);
+            }
+            else if (!_authenticated)
+            {
+                // Clipboard and files are only accepted once the host has approved the session.
+            }
+            else if (type == RemotePacketType.HostNotice)
+            {
+                string notice = payload.Length > 0 && payload.Length <= 1024 ? Encoding.UTF8.GetString(payload) : null;
+                if (!string.IsNullOrWhiteSpace(notice))
+                {
+                    bool restarting = notice.StartsWith("Restarting", StringComparison.Ordinal);
+                    if (!restarting) _restartRequested = false;
+                    var noticeOp = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (restarting) UpdateOverlay("Remote PC is restarting", "OneLink reconnects automatically when it's back. This usually takes 1-3 minutes.");
+                        else ShowHostNotice(notice);
+                    }));
+                    if (noticeOp == null) return;
+                }
+            }
+            else if (type == RemotePacketType.ShellOutput || type == RemotePacketType.ShellClosed)
+            {
+                string shellText = Encoding.UTF8.GetString(payload);
+                bool closed = type == RemotePacketType.ShellClosed;
+                var shellOp = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_shellWindow == null) return;
+                    if (closed) _shellWindow.MarkEnded(shellText);
+                    else _shellWindow.Append(shellText);
+                }));
+                if (shellOp == null) return;
+            }
+            else if (type == RemotePacketType.SystemInfo)
+            {
+                List<KeyValuePair<string, string>> info = SystemInfo.Decode(payload);
+                var infoOp = Dispatcher.BeginInvoke(new Action(() => ShowSystemInfo(info)));
+                if (infoOp == null) return;
+            }
+            else if (type == RemotePacketType.HostMacAddresses)
+            {
+                List<string> macs = WakeOnLan.DecodeList(payload);
+                if (macs.Count > 0)
+                {
+                    var macOp = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        var h = MacAddressesReceived;
+                        if (h != null) { try { h(macs); } catch { } }
+                    }));
+                    if (macOp == null) return;
+                }
+            }
+            else if (type == RemotePacketType.ChatMessage)
+            {
+                string chatText;
+                if (ChatCodec.TryDecode(payload, out chatText))
+                {
+                    var chatOp = Dispatcher.BeginInvoke(new Action(() => OnChatReceived(chatText)));
+                    if (chatOp == null) return;
+                }
+            }
+            else if (type == RemotePacketType.ClipboardText)
+            {
+                string clipText;
+                if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
+                {
+                    var clipOp = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (_clipboard != null) _clipboard.SetFromRemote(clipText);
+                    }));
+                    if (clipOp == null) return;
+                }
+            }
+            else if (FileTransferManager.IsTransferPacket(type))
+            {
+                _transfers.HandlePacket(type, payload);
             }
         }
 
@@ -1099,7 +1287,7 @@ namespace SecureRdpManager
 
             if (upd.IsKeyframe)
             {
-                if (sizeMismatch)
+                if (sizeMismatch || _screenImage.Source != _canvasBitmap)
                 {
                     _canvasBitmap = new WriteableBitmap(upd.CanvasWidth, upd.CanvasHeight, 96, 96, PixelFormats.Bgr32, null);
                     _screenSurface.Width = upd.CanvasWidth;
@@ -1249,6 +1437,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseMove(object sender, MouseEventArgs e)
         {
+            if (_mouseLocked) return;
             if (_drawMode)
             {
                 ushort dx, dy;
@@ -1259,19 +1448,22 @@ namespace SecureRdpManager
                     FlushDrawing(AnnotationOp.StrokePoints);
                 return;
             }
-            long now = Stopwatch.GetTimestamp();
-            // Throttle move events to ~30/sec to keep internet latency snappy
-            if ((now - _lastMoveTicks) * 1000 / Stopwatch.Frequency < 32) return;
-            _lastMoveTicks = now;
-
+            // No throttle: the send queue drops moves that are already outdated, so the host pointer
+            // always ends where the local one is
             ushort nx, ny;
             if (TryGetNormalizedMouse(e, out nx, out ny))
-                SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeMouseEvent(RemoteMouseAction.Move, nx, ny, 0));
+                EnqueuePacket(new OutgoingPacket
+                {
+                    Type = RemotePacketType.MouseEvent,
+                    Payload = PacketCodec.EncodeMouseEvent(RemoteMouseAction.Move, nx, ny, 0),
+                    IsAbsoluteMove = true
+                });
         }
 
         private void OnImageMouseDown(object sender, MouseButtonEventArgs e)
         {
             Focus();
+            if (_mouseLocked) return;
             ushort nx, ny;
             if (!TryGetNormalizedMouse(e, out nx, out ny)) return;
             if (_drawMode)
@@ -1297,6 +1489,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseUp(object sender, MouseButtonEventArgs e)
         {
+            if (_mouseLocked) return;
             if (_drawMode)
             {
                 if (e.ChangedButton != MouseButton.Left || !_drawing) return;
@@ -1319,6 +1512,7 @@ namespace SecureRdpManager
 
         private void OnImageMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            if (_mouseLocked) return;
             if (_drawMode) return;
             ushort nx, ny;
             if (TryGetNormalizedMouse(e, out nx, out ny))
@@ -1331,6 +1525,13 @@ namespace SecureRdpManager
             if (key == Key.F11)
             {
                 ToggleFullscreen();
+                e.Handled = true;
+                return;
+            }
+            if (key == Key.M && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == (ModifierKeys.Control | ModifierKeys.Alt)
+                && (_hostCaps & HostCapability.RelativeMouse) != 0)
+            {
+                SetMouseLock(!_mouseLocked);
                 e.Handled = true;
                 return;
             }
@@ -1399,15 +1600,533 @@ namespace SecureRdpManager
 
         private void SendPacketFireAndForget(RemotePacketType type, byte[] payload)
         {
-            if (_viewOnly && IsInputPacket(type, payload)) return;
+            EnqueuePacket(new OutgoingPacket { Type = type, Payload = payload });
+        }
+
+        private void EnqueuePacket(OutgoingPacket p)
+        {
+            if (_viewOnly && IsInputPacket(p.Type, p.Payload)) return;
             if (_ws == null || _ws.State != WebSocketState.Open || _cts == null || _cts.IsCancellationRequested) return;
-            var token = _cts.Token;
-            var unused = Task.Run(() => SendEncryptedAsync(type, payload, token), token);
+            _outQueue.Enqueue(p);
+            try { _outSignal.Release(); } catch (ObjectDisposedException) { }
+        }
+
+        /// <summary>Sends queued packets one at a time, in order. Absolute moves superseded by a newer move are skipped.</summary>
+        private async Task SendPumpAsync(CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await _outSignal.WaitAsync(token).ConfigureAwait(false);
+                    OutgoingPacket p;
+                    while (_outQueue.TryDequeue(out p))
+                    {
+                        if (p.IsAbsoluteMove)
+                        {
+                            OutgoingPacket next;
+                            if (_outQueue.TryPeek(out next) && next.IsAbsoluteMove) continue;
+                        }
+                        if (p.IsRelativeFlush)
+                        {
+                            Interlocked.Exchange(ref _relFlushQueued, 0);
+                            int dx = Interlocked.Exchange(ref _relDx, 0);
+                            int dy = Interlocked.Exchange(ref _relDy, 0);
+                            if (dx == 0 && dy == 0) continue;
+                            p.Type = RemotePacketType.MouseEvent;
+                            p.Payload = PacketCodec.EncodeRelativeMouseEvent(RemoteMouseAction.Move, dx, dy, 0);
+                        }
+                        await SendEncryptedAsync(p.Type, p.Payload, token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        // ---- GAME MODE (H.264 VIDEO) ----
+        private void ApplyHostCapabilities()
+        {
+            uint caps = _hostCaps;
+            bool canVideo = (caps & HostCapability.VideoH264) != 0 && _decoderAvailable && !_viewerDecodeFailed;
+            bool active = (caps & HostCapability.VideoActive) != 0;
+            _gameModeBtn.Visibility = canVideo || active ? Visibility.Visible : Visibility.Collapsed;
+            _gameModeBtn.Content = active ? "Game mode: On" : (_gameModeRequested && canVideo ? "Game mode: Starting..." : "Game mode: Off");
+            if (!active && _gameModeRequested && !canVideo)
+            {
+                _gameModeRequested = false;
+                ShowHint("Game mode isn't available on this connection. Using the normal picture stream.", 5);
+            }
+            if (!active && !_gameModeRequested) _gameModeBtn.Content = "Game mode: Off";
+            if (active) _gameModeRequested = true;
+            _lockMouseBtn.Visibility = (caps & HostCapability.RelativeMouse) != 0 ? Visibility.Visible : Visibility.Collapsed;
+            if ((caps & HostCapability.Direct) != 0 && !_directRequested)
+            {
+                _directRequested = true;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestDirect });
+            }
+            bool canSound = (caps & HostCapability.Audio) != 0 && !_soundFailed;
+            _soundBtn.Visibility = canSound ? Visibility.Visible : Visibility.Collapsed;
+            if (canSound && _soundWanted && !_soundRequested)
+            {
+                _soundRequested = true;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableAudio });
+            }
+        }
+
+        /// <summary>Sleeps until the token is cancelled or the time passes. A token whose source was already disposed counts as cancelled.</summary>
+        private static bool WaitCancelled(CancellationToken token, int ms)
+        {
+            if (token.IsCancellationRequested) return true;
+            try { return token.WaitHandle.WaitOne(ms); }
+            catch (ObjectDisposedException) { return true; }
+        }
+
+        /// <summary>Polls XInput ~125 times a second and sends each controller's state when it changes.</summary>
+        private void GamepadLoop(CancellationToken token)
+        {
+            var last = new GamepadState[GamepadCodec.MaxPads];
+            var known = new bool[GamepadCodec.MaxPads];
+            var clock = Stopwatch.StartNew();
+            long lastProbe = -10000;
+            while (!WaitCancelled(token, 8))
+            {
+                if (!_authenticated) continue;
+                bool probe = clock.ElapsedMilliseconds - lastProbe >= 2000;
+                if (probe) lastProbe = clock.ElapsedMilliseconds;
+                bool hostPads = (_hostCaps & HostCapability.Gamepad) != 0;
+                bool any = false;
+                for (int i = 0; i < GamepadCodec.MaxPads; i++)
+                {
+                    // Unplugged pads are slow to query: check them only every ~2 s
+                    if (!known[i] && !probe) continue;
+                    GamepadState st;
+                    bool connected = XInputReader.TryGetState(i, out st);
+                    if (!connected)
+                    {
+                        if (known[i] && hostPads) SendPacketFireAndForget(RemotePacketType.GamepadState, GamepadCodec.Encode(i, new GamepadState()));
+                        known[i] = false;
+                        continue;
+                    }
+                    any = true;
+                    if (!_windowActive) st = new GamepadState(); // never steer the partner PC from another window
+                    if (!hostPads)
+                    {
+                        if (!_padHintShown && _hostCaps != 0 && _windowActive)
+                        {
+                            _padHintShown = true;
+                            var op = Dispatcher.BeginInvoke(new Action(() => ShowHint(
+                                "Controller found. To use it, install the free ViGEmBus driver on the partner PC.", 7)));
+                            if (op == null) return;
+                        }
+                        known[i] = true;
+                        continue;
+                    }
+                    if (!known[i] || !st.SameAs(last[i]))
+                        SendPacketFireAndForget(RemotePacketType.GamepadState, GamepadCodec.Encode(i, st));
+                    last[i] = st;
+                    known[i] = true;
+                }
+                if (!any && WaitCancelled(token, 100)) break; // nothing plugged in: poll gently
+            }
+        }
+
+        /// <summary>Connects straight to the host; on success the next packet we send over the relay is the switch marker.</summary>
+        private async Task TryDirectAsync(List<System.Net.IPEndPoint> candidates, byte[] dtoken, CancellationToken token)
+        {
+            try
+            {
+                TcpClient client = await DirectLink.ConnectAsync(candidates, dtoken, 4000, token).ConfigureAwait(false);
+                if (client == null || token.IsCancellationRequested) { if (client != null) client.Close(); return; }
+                _directClient = client;
+                _directStream = client.GetStream();
+                EnqueuePacket(new OutgoingPacket { Type = RemotePacketType.DirectSwitch, Payload = new byte[0] });
+            }
+            catch { }
+        }
+
+        private async Task DirectReadLoopAsync(NetworkStream stream, string relayHost, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    byte[] frame = await DirectLink.ReadFrameAsync(stream, token).ConfigureAwait(false);
+                    if (frame == null) throw new IOException("Partner PC closed the direct connection.");
+                    await HandleBinaryFrameAsync(frame, relayHost, token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested) return;
+                _endReason = ex is IOException ? ex.Message : "Direct connection lost: " + ex.Message;
+                // Ending the relay socket ends the session through the normal path
+                try { var ws = _ws; if (ws != null) ws.Abort(); } catch { }
+            }
+        }
+
+        /// <summary>Receive thread: decode one AAC frame and queue it on the speakers.</summary>
+        private void HandleAudioFrame(byte[] payload)
+        {
+            int rate, off, len;
+            if (_soundFailed || !_soundWanted || !PacketCodec.TryDecodeAudioFrame(payload, out rate, out off, out len)) return;
+            try
+            {
+                if (_aacDecoder == null || _aacRate != rate)
+                {
+                    if (_aacDecoder != null) { _aacDecoder.Dispose(); _aacDecoder = null; }
+                    if (_player != null) { _player.Dispose(); _player = null; }
+                    string err;
+                    _aacDecoder = AacDecoder.TryCreate(rate, out err);
+                    if (_aacDecoder == null) throw new InvalidOperationException(err);
+                    _player = new WaveOutPlayer(rate);
+                    _aacRate = rate;
+                }
+                byte[] pcm = _aacDecoder.Decode(payload, off, len);
+                _player.Play(pcm);
+            }
+            catch (Exception ex)
+            {
+                _soundFailed = true;
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.DisableAudio });
+                string msg = "Sound can't play on this PC: " + ex.Message;
+                var op = Dispatcher.BeginInvoke(new Action(() => { ApplyHostCapabilities(); ShowHint(msg, 6); }));
+                if (op == null) return;
+            }
+        }
+
+        private void ToggleGameMode()
+        {
+            bool active = (_hostCaps & HostCapability.VideoActive) != 0;
+            if (active || _gameModeRequested)
+            {
+                _gameModeRequested = false;
+                _gameModeBtn.Content = "Game mode: Off";
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.DisableVideo });
+            }
+            else
+            {
+                _gameModeRequested = true;
+                _gameModeBtn.Content = "Game mode: Starting...";
+                SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.EnableVideo });
+                if ((_hostCaps & HostCapability.RelativeMouse) != 0)
+                    ShowHint("Game mode on. Press Ctrl+Alt+M to lock the mouse for camera control.", 4);
+            }
+        }
+
+        /// <summary>Receive thread: decode one H.264 frame and hand the newest picture to the UI thread.</summary>
+        private void HandleVideoFrame(byte[] payload, int wireBytes)
+        {
+            VideoFrameHeader h;
+            int off, len;
+            if (!PacketCodec.TryDecodeVideoFrame(payload, out h, out off, out len)) return;
+
+            _bytesInWindow += wireBytes;
+            if (len == 0)
+            {
+                // Pointer moved, picture unchanged
+                var op = Dispatcher.BeginInvoke(new Action(() => ApplyVideoCursor(h)));
+                if (op == null) return;
+                return;
+            }
+            if (_viewerDecodeFailed) return;
+
+            if (_decoder == null || _decoderW != h.VideoWidth || _decoderH != h.VideoHeight)
+            {
+                if (_decoder != null) { _decoder.Dispose(); _decoder = null; }
+                string err;
+                _decoder = H264Decoder.TryCreate(out err);
+                if (_decoder == null)
+                {
+                    FailVideo("Game mode video could not start on this PC: " + err);
+                    return;
+                }
+                _decoderW = h.VideoWidth;
+                _decoderH = h.VideoHeight;
+                _videoSynced = false;
+            }
+
+            if (!_videoSynced)
+            {
+                if (!h.IsKeyframe) { RequestKeyframeThrottled(); return; }
+                _videoSynced = true;
+            }
+
+            DecodedFrame frame;
+            try
+            {
+                frame = _decoder.Decode(payload, off, len);
+            }
+            catch (Exception)
+            {
+                _decoder.Dispose();
+                _decoder = null;
+                _videoSynced = false;
+                RequestKeyframeThrottled();
+                return;
+            }
+            if (frame == null) return;
+            if (frame.CodedWidth < h.VideoWidth || frame.CodedHeight < h.VideoHeight) return;
+
+            byte[] bgra;
+            lock (_videoLock)
+            {
+                bgra = _spareVideo;
+                _spareVideo = null;
+            }
+            int need = h.VideoWidth * h.VideoHeight * 4;
+            if (bgra == null || bgra.Length != need) bgra = new byte[need];
+            YuvConverter.Nv12ToBgra(frame.Nv12, frame.Stride, frame.UvOffset, h.VideoWidth, h.VideoHeight, bgra);
+            _framesInWindow++;
+
+            bool schedule;
+            lock (_videoLock)
+            {
+                if (_pendingVideo != null && _spareVideo == null) _spareVideo = _pendingVideo; // UI was behind: drop the older picture
+                _pendingVideo = bgra;
+                _pendingVideoHeader = h;
+                schedule = !_videoRenderScheduled;
+                _videoRenderScheduled = true;
+            }
+            if (schedule)
+            {
+                var op = Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(RenderPendingVideo));
+                if (op == null) return;
+            }
+        }
+
+        private void RequestKeyframeThrottled()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if ((now - _lastKeyframeRequestTicks) * 1000 / Stopwatch.Frequency < 500) return;
+            _lastKeyframeRequestTicks = now;
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RequestKeyframe });
+        }
+
+        private void FailVideo(string message)
+        {
+            _viewerDecodeFailed = true;
+            SendPacketFireAndForget(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.DisableVideo });
+            var op = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _gameModeRequested = false;
+                ApplyHostCapabilities();
+                ShowHint(message, 6);
+            }));
+            if (op == null) return;
+        }
+
+        private void RenderPendingVideo()
+        {
+            byte[] bgra;
+            VideoFrameHeader h;
+            lock (_videoLock)
+            {
+                bgra = _pendingVideo;
+                h = _pendingVideoHeader;
+                _pendingVideo = null;
+                _videoRenderScheduled = false;
+            }
+            if (bgra == null || h == null) return;
+
+            if (_videoBitmap == null || _videoBitmap.PixelWidth != h.VideoWidth || _videoBitmap.PixelHeight != h.VideoHeight)
+                _videoBitmap = new WriteableBitmap(h.VideoWidth, h.VideoHeight, 96, 96, PixelFormats.Bgr32, null);
+            _videoBitmap.WritePixels(new Int32Rect(0, 0, h.VideoWidth, h.VideoHeight), bgra, h.VideoWidth * 4, 0);
+            if (_screenImage.Source != _videoBitmap)
+            {
+                _canvasBitmap = null; // going back to region updates starts from a keyframe
+                _screenSurface.Width = h.VideoWidth;
+                _screenSurface.Height = h.VideoHeight;
+                _screenImage.Source = _videoBitmap;
+            }
+            ApplyVideoCursor(h);
+
+            lock (_videoLock)
+            {
+                if (_spareVideo == null) _spareVideo = bgra;
+            }
+
+            double elapsed = (DateTime.UtcNow - _statsWindowStart).TotalSeconds;
+            if (elapsed >= 1.5)
+            {
+                _statsText.Text = string.Format("ID: {0}  •  {1}x{2} video  •  {3:0} fps  •  {4:0} KB/s  •  E2E AES-256",
+                    _partnerId, h.VideoWidth, h.VideoHeight, _framesInWindow / elapsed, (_bytesInWindow / 1024.0) / elapsed);
+                _framesInWindow = 0;
+                _bytesInWindow = 0;
+                _statsWindowStart = DateTime.UtcNow;
+            }
+            if (_overlayPanel.Visibility == Visibility.Visible)
+                _overlayPanel.Visibility = Visibility.Collapsed;
+        }
+
+        private void ApplyVideoCursor(VideoFrameHeader h)
+        {
+            if (_screenImage.Source != _videoBitmap || _videoBitmap == null) return;
+            if (h.CursorVisible && !_mouseLocked)
+            {
+                _cursorOffset.X = h.CursorX / 65535.0 * (h.VideoWidth - 1);
+                _cursorOffset.Y = h.CursorY / 65535.0 * (h.VideoHeight - 1);
+                _cursorShape.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _cursorShape.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void ShowHint(string text, int seconds)
+        {
+            _hintText.Text = text;
+            _hintBanner.Visibility = Visibility.Visible;
+            if (_hintTimer == null)
+            {
+                _hintTimer = new DispatcherTimer();
+                _hintTimer.Tick += (s, e) => { _hintTimer.Stop(); _hintBanner.Visibility = Visibility.Collapsed; };
+            }
+            _hintTimer.Stop();
+            _hintTimer.Interval = TimeSpan.FromSeconds(seconds);
+            _hintTimer.Start();
+        }
+
+        // ---- MOUSE LOCK (RAW INPUT) ----
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTDEVICE
+        {
+            public ushort usUsagePage;
+            public ushort usUsage;
+            public uint dwFlags;
+            public IntPtr hwndTarget;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTHEADER
+        {
+            public uint dwType;
+            public uint dwSize;
+            public IntPtr hDevice;
+            public IntPtr wParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterRawInputDevices([In] RAWINPUTDEVICE[] devices, uint count, uint size);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetRawInputData(IntPtr hRawInput, uint command, IntPtr data, ref uint size, uint headerSize);
+
+        [DllImport("user32.dll")]
+        private static extern bool ClipCursor(ref NativeRect rect);
+
+        [DllImport("user32.dll", EntryPoint = "ClipCursor")]
+        private static extern bool ClipCursorNone(IntPtr rect);
+
+        private const int WM_INPUT = 0x00FF;
+        private const uint RID_INPUT = 0x10000003;
+        private const uint RIDEV_REMOVE = 0x00000001;
+        private const int RawMouseOffset = 24; // sizeof(RAWINPUTHEADER) on x64
+        private const int RawBufferSize = 64;
+
+        private void SetMouseLock(bool locked)
+        {
+            if (locked == _mouseLocked) return;
+            if (locked && (!_authenticated || (_hostCaps & HostCapability.RelativeMouse) == 0 || _hwndSource == null)) return;
+
+            var dev = new RAWINPUTDEVICE[1];
+            dev[0].usUsagePage = 0x01; // generic desktop
+            dev[0].usUsage = 0x02;     // mouse
+            if (locked)
+            {
+                dev[0].dwFlags = 0;
+                dev[0].hwndTarget = _hwndSource.Handle;
+                if (!RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)))) return;
+                if (_rawBuffer == IntPtr.Zero) _rawBuffer = Marshal.AllocHGlobal(RawBufferSize);
+                _mouseLocked = true;
+                Focus();
+                Mouse.OverrideCursor = Cursors.None;
+                ConfineCursorToCenter();
+                _cursorShape.Visibility = Visibility.Collapsed;
+                _lockMouseBtn.Content = "Unlock mouse";
+                ShowHint("Mouse locked for game control. Press Ctrl+Alt+M to release it.", 4);
+            }
+            else
+            {
+                _mouseLocked = false;
+                dev[0].dwFlags = RIDEV_REMOVE;
+                dev[0].hwndTarget = IntPtr.Zero;
+                RegisterRawInputDevices(dev, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+                ClipCursorNone(IntPtr.Zero);
+                Mouse.OverrideCursor = null;
+                // Never leave a button held down on the partner PC
+                if ((_lockedButtons & 1) != 0) SendRelative(RemoteMouseAction.LeftUp, 0);
+                if ((_lockedButtons & 2) != 0) SendRelative(RemoteMouseAction.RightUp, 0);
+                if ((_lockedButtons & 4) != 0) SendRelative(RemoteMouseAction.MiddleUp, 0);
+                _lockedButtons = 0;
+                if (_lockMouseBtn != null) _lockMouseBtn.Content = "Lock mouse";
+            }
+        }
+
+        private void ConfineCursorToCenter()
+        {
+            try
+            {
+                FrameworkElement target = _screenImage.ActualWidth > 1 ? (FrameworkElement)_screenImage : this;
+                Point c = target.PointToScreen(new Point(target.ActualWidth / 2, target.ActualHeight / 2));
+                var r = new NativeRect { Left = (int)c.X, Top = (int)c.Y, Right = (int)c.X + 1, Bottom = (int)c.Y + 1 };
+                ClipCursor(ref r);
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        private void SendRelative(RemoteMouseAction action, int wheel)
+        {
+            SendPacketFireAndForget(RemotePacketType.MouseEvent, PacketCodec.EncodeRelativeMouseEvent(action, 0, 0, wheel));
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg != WM_INPUT || !_mouseLocked || _rawBuffer == IntPtr.Zero) return IntPtr.Zero;
+
+            uint size = RawBufferSize;
+            uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+            uint read = GetRawInputData(lParam, RID_INPUT, _rawBuffer, ref size, headerSize);
+            if (read == uint.MaxValue || read < RawMouseOffset + 20) return IntPtr.Zero;
+            if (Marshal.ReadInt32(_rawBuffer, 0) != 0) return IntPtr.Zero; // RIM_TYPEMOUSE
+
+            ushort usFlags = (ushort)Marshal.ReadInt16(_rawBuffer, RawMouseOffset);
+            ushort buttons = (ushort)Marshal.ReadInt16(_rawBuffer, RawMouseOffset + 4);
+            short buttonData = Marshal.ReadInt16(_rawBuffer, RawMouseOffset + 6);
+            int lastX = Marshal.ReadInt32(_rawBuffer, RawMouseOffset + 12);
+            int lastY = Marshal.ReadInt32(_rawBuffer, RawMouseOffset + 16);
+
+            if ((usFlags & 0x01) == 0 && (lastX != 0 || lastY != 0)) // relative device (not a tablet / remote session)
+            {
+                Interlocked.Add(ref _relDx, lastX);
+                Interlocked.Add(ref _relDy, lastY);
+                if (Interlocked.Exchange(ref _relFlushQueued, 1) == 0)
+                    EnqueuePacket(new OutgoingPacket { IsRelativeFlush = true });
+            }
+
+            if (buttons != 0)
+            {
+                if ((buttons & 0x0001) != 0) { _lockedButtons |= 1; SendRelative(RemoteMouseAction.LeftDown, 0); }
+                if ((buttons & 0x0002) != 0) { _lockedButtons &= ~1; SendRelative(RemoteMouseAction.LeftUp, 0); }
+                if ((buttons & 0x0004) != 0) { _lockedButtons |= 2; SendRelative(RemoteMouseAction.RightDown, 0); }
+                if ((buttons & 0x0008) != 0) { _lockedButtons &= ~2; SendRelative(RemoteMouseAction.RightUp, 0); }
+                if ((buttons & 0x0010) != 0) { _lockedButtons |= 4; SendRelative(RemoteMouseAction.MiddleDown, 0); }
+                if ((buttons & 0x0020) != 0) { _lockedButtons &= ~4; SendRelative(RemoteMouseAction.MiddleUp, 0); }
+                if ((buttons & 0x0400) != 0) SendRelative(RemoteMouseAction.Wheel, buttonData);
+            }
+            return IntPtr.Zero;
         }
 
         private static bool IsInputPacket(RemotePacketType type, byte[] payload)
         {
-            if (type == RemotePacketType.MouseEvent || type == RemotePacketType.KeyEvent) return true;
+            if (type == RemotePacketType.MouseEvent || type == RemotePacketType.KeyEvent || type == RemotePacketType.GamepadState) return true;
             if (type != RemotePacketType.ControlCommand || payload == null || payload.Length == 0) return false;
             byte cmd = payload[0];
             return cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention;
@@ -1536,7 +2255,9 @@ namespace SecureRdpManager
             {
                 // Encrypt under the send lock so sequence numbers reach the wire in order.
                 byte[] enc = session.EncryptPacket(type, payload);
-                await ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                NetworkStream direct = _directStream;
+                if (_directSend && direct != null) await DirectLink.WriteFrameAsync(direct, enc, token).ConfigureAwait(false);
+                else await ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
             finally
             {
@@ -1554,8 +2275,16 @@ namespace SecureRdpManager
                 E2ESessionCipher session = _session;
                 if (session == null) return;
                 byte[] enc = session.EncryptPacket(type, payload);
-                if (_ws != null && _ws.State == WebSocketState.Open)
+                NetworkStream direct = _directStream;
+                if (_directSend && direct != null)
+                {
+                    await DirectLink.WriteFrameAsync(direct, enc, token).ConfigureAwait(false);
+                }
+                else if (_ws != null && _ws.State == WebSocketState.Open)
+                {
                     await _ws.SendAsync(new ArraySegment<byte>(enc), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    if (type == RemotePacketType.DirectSwitch) _directSend = true; // our last relay packet
+                }
             }
             catch { }
             finally
@@ -1672,6 +2401,9 @@ namespace SecureRdpManager
 
         private void CleanupSession()
         {
+            SetMouseLock(false);
+            if (_rawBuffer != IntPtr.Zero) { Marshal.FreeHGlobal(_rawBuffer); _rawBuffer = IntPtr.Zero; }
+            if (_hwndSource != null) { _hwndSource.RemoveHook(WndProc); _hwndSource = null; }
             StopRecording(null);
             if (_shellWindow != null) { var sw = _shellWindow; _shellWindow = null; try { sw.Close(); } catch { } }
             _windowClosed = true;
@@ -1688,7 +2420,9 @@ namespace SecureRdpManager
                         try
                         {
                             byte[] bye = session.EncryptPacket(RemotePacketType.Disconnect, new byte[0]);
-                            _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
+                            NetworkStream direct = _directStream;
+                            if (_directSend && direct != null) DirectLink.WriteFrameAsync(direct, bye, CancellationToken.None).Wait(500);
+                            else _ws.SendAsync(new ArraySegment<byte>(bye), WebSocketMessageType.Binary, true, CancellationToken.None).Wait(500);
                         }
                         finally { _sendLock.Release(); }
                     }
@@ -1697,6 +2431,8 @@ namespace SecureRdpManager
             }
             if (_cts != null) { try { _cts.Cancel(); } catch { } _cts.Dispose(); _cts = null; }
             if (_ws != null) { try { _ws.Abort(); _ws.Dispose(); } catch { } _ws = null; }
+            if (_directClient != null) { try { _directClient.Close(); } catch { } _directClient = null; }
+            _directStream = null;
             _session = null;
             _handshake = null;
             if (session != null) session.Dispose();

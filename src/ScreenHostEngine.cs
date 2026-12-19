@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -80,6 +81,11 @@ namespace SecureRdpManager
 
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint KEYEVENTF_SCANCODE = 0x0008;
+        private const uint MAPVK_VK_TO_VSC_EX = 4;
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint code, uint mapType);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
@@ -142,16 +148,22 @@ namespace SecureRdpManager
 
         public static void GetPhysicalPrimaryScreenSize(out int width, out int height)
         {
-            IntPtr hdc = GetDC(IntPtr.Zero);
+            width = 0; height = 0;
             try
             {
-                width = GetDeviceCaps(hdc, DESKTOPHORZRES);
-                height = GetDeviceCaps(hdc, DESKTOPVERTRES);
+                IntPtr hdc = GetDC(IntPtr.Zero);
+                try
+                {
+                    width = GetDeviceCaps(hdc, DESKTOPHORZRES);
+                    height = GetDeviceCaps(hdc, DESKTOPVERTRES);
+                }
+                finally
+                {
+                    if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
+                }
             }
-            finally
-            {
-                if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
-            }
+            catch (DllNotFoundException) { } // no desktop (tests on Linux)
+            catch (EntryPointNotFoundException) { }
 
             if (width <= 0 || height <= 0)
             {
@@ -315,20 +327,36 @@ namespace SecureRdpManager
             SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
-        public static void InjectKey(bool isKeyUp, ushort vkCode)
+        /// <summary>
+        /// Relative mouse input for games (pointer lock on the viewer): moves by dx/dy without an absolute
+        /// position, and buttons/wheel are pressed wherever the pointer already is.
+        /// </summary>
+        public static void InjectRelativeMouse(RemoteMouseAction action, int dx, int dy, int wheelDelta)
         {
-            if (vkCode == 0 || vkCode > 0xFE) return;
-            uint flags = isKeyUp ? KEYEVENTF_KEYUP : 0;
-            if (IsExtendedKey(vkCode))
-                flags |= KEYEVENTF_EXTENDEDKEY;
+            uint flags = 0;
+            uint mouseData = 0;
+            switch (action)
+            {
+                case RemoteMouseAction.Move: if (dx == 0 && dy == 0) return; flags = MOUSEEVENTF_MOVE; break;
+                case RemoteMouseAction.LeftDown: flags = MOUSEEVENTF_LEFTDOWN; break;
+                case RemoteMouseAction.LeftUp: flags = MOUSEEVENTF_LEFTUP; break;
+                case RemoteMouseAction.RightDown: flags = MOUSEEVENTF_RIGHTDOWN; break;
+                case RemoteMouseAction.RightUp: flags = MOUSEEVENTF_RIGHTUP; break;
+                case RemoteMouseAction.MiddleDown: flags = MOUSEEVENTF_MIDDLEDOWN; break;
+                case RemoteMouseAction.MiddleUp: flags = MOUSEEVENTF_MIDDLEUP; break;
+                case RemoteMouseAction.Wheel: flags = MOUSEEVENTF_WHEEL; mouseData = unchecked((uint)wheelDelta); break;
+                default: return;
+            }
+            if (action != RemoteMouseAction.Move) { dx = 0; dy = 0; }
 
             InputDesktop.Sync();
             var inputs = new INPUT[1];
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].u.ki = new KEYBDINPUT
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].u.mi = new MOUSEINPUT
             {
-                wVk = vkCode,
-                wScan = 0,
+                dx = dx,
+                dy = dy,
+                mouseData = mouseData,
                 dwFlags = flags,
                 time = 0,
                 dwExtraInfo = IntPtr.Zero
@@ -336,10 +364,63 @@ namespace SecureRdpManager
             SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        /// <summary>
+        /// Injects a key as a hardware scan code when the key has one. Games that read DirectInput or raw
+        /// input ignore virtual-key-only events, so scan codes make WASD and friends work in games.
+        /// </summary>
+        public static void InjectKey(bool isKeyUp, ushort vkCode)
+        {
+            if (vkCode == 0 || vkCode > 0xFE) return;
+            uint flags = isKeyUp ? KEYEVENTF_KEYUP : 0;
+            ushort scan = 0;
+            uint mapped = 0;
+            try { mapped = MapVirtualKey(vkCode, MAPVK_VK_TO_VSC_EX); } catch { mapped = 0; }
+            if ((mapped & 0xFF) != 0 && !IsScanCodeUnsafe(vkCode))
+            {
+                scan = (ushort)(mapped & 0xFF);
+                flags |= KEYEVENTF_SCANCODE;
+                if ((mapped & 0xFF00) == 0xE000 || (mapped & 0xFF00) == 0xE100 || IsExtendedKey(vkCode))
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            else if (IsExtendedKey(vkCode))
+            {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+
+            InputDesktop.Sync();
+            var inputs = new INPUT[1];
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].u.ki = new KEYBDINPUT
+            {
+                wVk = vkCode,
+                wScan = scan,
+                dwFlags = flags,
+                time = 0,
+                dwExtraInfo = IntPtr.Zero
+            };
+            SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        /// <summary>Keys whose scan code is ambiguous or layout-dependent in ways that break as scan codes.</summary>
+        private static bool IsScanCodeUnsafe(ushort vk)
+        {
+            switch (vk)
+            {
+                case 0x13: // Pause (E1 sequence)
+                case 0x2C: // Print Screen
+                case 0x90: // Num Lock
+                    return true;
+                default:
+                    return vk >= 0xA6 && vk <= 0xB7; // browser / media / launch keys
+            }
+        }
+
         private static bool IsExtendedKey(ushort vk)
         {
             switch (vk)
             {
+                case 0x6F: // Numpad divide
+                case 0x5D: // Apps / menu
                 case 0x21: // PageUp
                 case 0x22: // PageDown
                 case 0x23: // End
@@ -411,8 +492,60 @@ namespace SecureRdpManager
         private volatile bool _keyframeRequested;
         private volatile List<MonitorDescriptor> _monitors;
 
+        // Game mode: H.264 video instead of JPEG regions. Only on when the viewer asks and this PC can encode.
+        private volatile bool _videoMode;
+        private volatile bool _videoFailed;
+        private static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+        // Last round-trip time from a Ping echo (ms) and a counter so the video loop sees each one once
+        private double _lastRttMs;
+        private int _rttSeq;
+
+        // Game sound: a capture thread runs while the viewer wants audio
+        private Thread _audioThread;
+        private CancellationTokenSource _audioCts;
+        private static int _audioAvailable = -1;
+
+        // Controllers: virtual Xbox 360 pads, created when the viewer's first controller report arrives
+        private VirtualGamepads _pads;
+        private bool _padsFailed;
+        private static int _padsAvailable = -1;
+
+        // Direct link (skips the relay): listener while waiting, then the accepted connection
+        private readonly object _directLock = new object();
+        private TcpListener _directListener;
+        private TcpClient _directClient;
+        private NetworkStream _directStream;
+        private volatile bool _directSend;
+        private UpnpPortMapper _upnp;
+        private CancellationTokenSource _directCts;
+        private int _directGen;
+        /// <summary>Set to false to never offer a direct link (tests, locked-down networks).</summary>
+        public bool AllowDirect { get; set; }
+        /// <summary>Tests without a desktop turn screen capture off; everything else still runs.</summary>
+        public bool StreamScreen { get; set; }
+        /// <summary>Ask the router (UPnP) to forward the direct-link port for viewers outside this network.</summary>
+        public bool AllowUpnp { get; set; }
+        /// <summary>True while packets go over the direct link instead of the relay.</summary>
+        public bool IsDirect { get { return _directSend; } }
+
         /// <summary>Minimum time between screen updates (~30 fps cap).</summary>
         private const int MinUpdateIntervalMs = 33;
+        /// <summary>Game mode frame pacing (~60 fps).</summary>
+        private const int VideoFrameIntervalMs = 16;
+
+        /// <summary>Game-mode encoder, set while video streaming runs (for status / tests).</summary>
+        public string VideoEncoderName { get; private set; }
+
+        /// <summary>Counters from the last game-mode stream (for diagnostics and tests).</summary>
+        public string VideoDiagnostics
+        {
+            get
+            {
+                return "captures " + _vdFrame + " frame/" + _vdNoChange + " same/" + _vdLost + " lost/" + _vdFailed + " failed, recreated " + _vdRecreate +
+                    ", encoded " + _vdEncoded + " (" + _vdEmpty + " empty), bitrate changes " + _vdRate + ", skipped idle " + _vdIdle;
+            }
+        }
+        private int _vdFrame, _vdNoChange, _vdLost, _vdFailed, _vdRecreate, _vdEncoded, _vdEmpty, _vdRate, _vdIdle;
 
         public event Action<string> StatusChanged;
         public event Action<string> ViewerConnected;
@@ -528,6 +661,9 @@ namespace SecureRdpManager
             if (sessionPin != null)
                 _pin = new PinCredential { Scalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin), Consent = consentCallback };
             _pinLimiter = new PinAttemptLimiter();
+            AllowDirect = true;
+            StreamScreen = true;
+            AllowUpnp = true;
             _hasUnattended = unattendedScalar.HasValue;
             if (_hasUnattended) _unattendedScalar = unattendedScalar.Value;
             _unattendedLimiter = new PinAttemptLimiter();
@@ -702,6 +838,7 @@ namespace SecureRdpManager
                                 _viewerAuthenticated = false;
                                 ResetViewerSession();
                                 _regionMode = false;
+                                _videoMode = false;
                                 _selectedMonitor = 0;
                                 RaiseStatus("Viewer connecting — verifying PIN...");
                             }
@@ -845,6 +982,39 @@ namespace SecureRdpManager
 
             switch (type)
             {
+                case RemotePacketType.GamepadState:
+                    int pad;
+                    GamepadState gs;
+                    if (GamepadCodec.TryDecode(payload, out pad, out gs) && !_padsFailed)
+                    {
+                        if (_pads == null)
+                        {
+                            string err;
+                            _pads = VirtualGamepads.TryOpen(out err);
+                            if (_pads == null) { _padsFailed = true; RaiseStatus("Controller from the viewer can't be used: " + err); break; }
+                            RaiseStatus("Viewer's controller connected as an Xbox controller.");
+                        }
+                        _pads.Submit(pad, gs);
+                    }
+                    break;
+
+                case RemotePacketType.DirectSwitch:
+                    await SwitchToDirectAsync(token).ConfigureAwait(false);
+                    break;
+
+                case RemotePacketType.Ping:
+                    if (payload.Length >= 8)
+                    {
+                        long sent = BitConverter.ToInt64(payload, 0);
+                        long now = Clock.ElapsedMilliseconds;
+                        if (sent > 0 && sent <= now && now - sent < 60000)
+                        {
+                            Interlocked.Exchange(ref _lastRttMs, now - sent);
+                            Interlocked.Increment(ref _rttSeq);
+                        }
+                    }
+                    break;
+
                 case RemotePacketType.ChatMessage:
                     string chatText;
                     if (ChatCodec.TryDecode(payload, out chatText))
@@ -915,7 +1085,14 @@ namespace SecureRdpManager
                     ushort nx, ny;
                     int wheel;
                     if (PacketCodec.TryDecodeMouseEvent(payload, out act, out nx, out ny, out wheel))
-                        InjectMouseForActiveMonitor(act, nx, ny, wheel);
+                    {
+                        bool relative;
+                        act = PacketCodec.SplitMouseAction(act, out relative);
+                        if (relative)
+                            NativeInputAndScreen.InjectRelativeMouse(act, unchecked((short)nx), unchecked((short)ny), wheel);
+                        else
+                            InjectMouseForActiveMonitor(act, nx, ny, wheel);
+                    }
                     break;
 
                 case RemotePacketType.KeyEvent:
@@ -1007,7 +1184,36 @@ namespace SecureRdpManager
                             for (int i = 0; i < _monitors.Count; i++) if (_monitors[i].IsPrimary) { primary = i; break; }
                             _selectedMonitor = primary;
                             await SendEncryptedAsync(RemotePacketType.MonitorList, PacketCodec.EncodeMonitorList(_monitors, primary), token).ConfigureAwait(false);
+                            await SendCapabilitiesAsync(token).ConfigureAwait(false);
                             StartStreaming(token);
+                        }
+                        else if (cmd == RemoteControlCommand.EnableVideo && _regionMode && !_videoMode)
+                        {
+                            if (H264Encoder.IsAvailable())
+                            {
+                                _videoFailed = false;
+                                _videoMode = true; // the capture thread switches over on its next frame
+                                RaiseStatus("Game mode on (60 fps video).");
+                            }
+                            await SendCapabilitiesAsync(token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.EnableAudio && _regionMode)
+                        {
+                            StartAudio(token);
+                        }
+                        else if (cmd == RemoteControlCommand.DisableAudio)
+                        {
+                            StopAudio();
+                        }
+                        else if (cmd == RemoteControlCommand.RequestDirect && AllowDirect && _regionMode)
+                        {
+                            StartDirectOffer(token);
+                        }
+                        else if (cmd == RemoteControlCommand.DisableVideo && _videoMode)
+                        {
+                            _videoMode = false;
+                            RaiseStatus("Game mode off.");
+                            await SendCapabilitiesAsync(token).ConfigureAwait(false);
                         }
                         else if (cmd == RemoteControlCommand.SelectMonitor && payload.Length >= 2 && _regionMode)
                         {
@@ -1137,6 +1343,140 @@ namespace SecureRdpManager
             await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
         }
 
+        private void StartDirectOffer(CancellationToken sessionToken)
+        {
+            CloseDirect();
+            int gen;
+            CancellationTokenSource cts;
+            lock (_directLock)
+            {
+                gen = ++_directGen;
+                cts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+                _directCts = cts;
+            }
+            var unused = Task.Run(async () =>
+            {
+                TcpListener listener = null;
+                UpnpPortMapper upnp = null;
+                try
+                {
+                    listener = new TcpListener(IPAddress.Any, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    lock (_directLock) { if (gen != _directGen) return; _directListener = listener; }
+
+                    var candidates = new List<IPEndPoint>();
+                    foreach (IPAddress a in DirectLink.LocalAddresses()) candidates.Add(new IPEndPoint(a, port));
+                    if (AllowUpnp) upnp = await UpnpPortMapper.TryMapAsync(port, 3600, 2500).ConfigureAwait(false);
+                    if (upnp != null)
+                    {
+                        candidates.Insert(0, new IPEndPoint(upnp.ExternalIp, port));
+                        lock (_directLock) { if (gen == _directGen) _upnp = upnp; }
+                    }
+                    if (candidates.Count == 0 || cts.IsCancellationRequested) return;
+
+                    byte[] dtoken = DirectLink.NewToken();
+                    await SendEncryptedAsync(RemotePacketType.DirectOffer, DirectLink.EncodeOffer(dtoken, candidates), sessionToken).ConfigureAwait(false);
+
+                    using (var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                    {
+                        acceptCts.CancelAfter(20000);
+                        TcpClient client = await DirectLink.AcceptAsync(listener, dtoken, acceptCts.Token).ConfigureAwait(false);
+                        lock (_directLock)
+                        {
+                            if (client != null && gen == _directGen) _directClient = client;
+                            else if (client != null) client.Close();
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    bool keepMapping;
+                    lock (_directLock)
+                    {
+                        if (gen == _directGen) _directListener = null;
+                        keepMapping = gen == _directGen && _directClient != null;
+                    }
+                    if (upnp != null && !keepMapping)
+                    {
+                        lock (_directLock) { if (_upnp == upnp) _upnp = null; }
+                        var unusedRemove = upnp.RemoveAsync();
+                    }
+                }
+            });
+        }
+
+        /// <summary>The viewer's DirectSwitch arrived over the relay: read from the direct link from now on, then send ours.</summary>
+        private async Task SwitchToDirectAsync(CancellationToken token)
+        {
+            TcpClient client;
+            int gen;
+            lock (_directLock) { client = _directClient; gen = _directGen; }
+            if (client == null || _directSend) return;
+            NetworkStream stream = client.GetStream();
+            _directStream = stream;
+            var unused = Task.Run(() => DirectReceiveLoopAsync(stream, gen, token));
+
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                E2ESessionCipher session = _session;
+                if (session != null && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    byte[] marker = session.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0]);
+                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    _directSend = true;
+                }
+            }
+            finally { _sendLock.Release(); }
+            RaiseStatus(_upnp != null ? "Direct connection active (through your router), skipping the relay." : "Direct connection active (same network), skipping the relay.");
+        }
+
+        private async Task DirectReceiveLoopAsync(NetworkStream stream, int gen, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    byte[] frame = await DirectLink.ReadFrameAsync(stream, token).ConfigureAwait(false);
+                    if (frame == null) break;
+                    await HandleEncryptedFrameAsync(frame, token).ConfigureAwait(false);
+                }
+            }
+            catch { }
+            if (gen != _directGen || token.IsCancellationRequested) return;
+            // The direct link broke mid-session: end this viewer's session cleanly
+            StopStreaming();
+            _transfers.CancelAll("Direct connection lost.");
+            bool wasAuth = _viewerAuthenticated;
+            _viewerAuthenticated = false;
+            ResetViewerSession();
+            if (wasAuth) RaiseViewerDisconnected();
+            RaiseStatus("Direct connection lost — ready for next session.");
+            try { await SendControlTextAsync("{\"type\":\"local_closed\"}", CancellationToken.None).ConfigureAwait(false); } catch { }
+        }
+
+        private void CloseDirect()
+        {
+            TcpListener listener; TcpClient client; UpnpPortMapper upnp; CancellationTokenSource cts;
+            lock (_directLock)
+            {
+                _directGen++;
+                _directSend = false;
+                listener = _directListener; _directListener = null;
+                client = _directClient; _directClient = null;
+                upnp = _upnp; _upnp = null;
+                cts = _directCts; _directCts = null;
+                _directStream = null;
+            }
+            if (cts != null) { try { cts.Cancel(); } catch { } }
+            try { if (listener != null) listener.Stop(); } catch { }
+            try { if (client != null) client.Close(); } catch { }
+            if (upnp != null) { var unused = upnp.RemoveAsync(); }
+        }
+
         private async Task CompleteLoginAsync(string viewerName, CancellationToken token)
         {
             _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
@@ -1233,6 +1573,11 @@ namespace SecureRdpManager
 
         private void ResetViewerSession()
         {
+            CloseDirect();
+            var pads = _pads;
+            _pads = null;
+            _padsFailed = false;
+            if (pads != null) { try { pads.Dispose(); } catch { } }
             CloseShell(null);
             _awaitingTotp = false;
             _pendingViewerName = null;
@@ -1243,6 +1588,23 @@ namespace SecureRdpManager
             _session = null;
             // Keys are wiped when the next session replaces them; disposing here could race a send in flight.
             if (old != null) { var unused = Task.Delay(2000).ContinueWith(t => old.Dispose()); }
+        }
+
+        private uint CurrentCapabilities()
+        {
+            uint flags = HostCapability.RelativeMouse;
+            if (AllowDirect) flags |= HostCapability.Direct;
+            if (H264Encoder.IsAvailable() && !_videoFailed) flags |= HostCapability.VideoH264;
+            if (_videoMode) flags |= HostCapability.VideoActive;
+            if (IsAudioAvailable()) flags |= HostCapability.Audio;
+            if (_padsAvailable < 0) _padsAvailable = VirtualGamepads.IsAvailable() ? 1 : 0;
+            if (_padsAvailable == 1) flags |= HostCapability.Gamepad;
+            return flags;
+        }
+
+        private Task SendCapabilitiesAsync(CancellationToken token)
+        {
+            return SendEncryptedAsync(RemotePacketType.HostCapabilities, PacketCodec.EncodeHostCapabilities(CurrentCapabilities()), token);
         }
 
         private void InjectMouseForActiveMonitor(RemoteMouseAction act, ushort nx, ushort ny, int wheel)
@@ -1264,13 +1626,14 @@ namespace SecureRdpManager
         private void StartStreaming(CancellationToken parentToken)
         {
             StopStreaming();
+            if (!StreamScreen) return;
             _streamCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
             var stToken = _streamCts.Token;
 
             if (_regionMode)
             {
                 // Desktop Duplication blocks in AcquireNextFrame, so it gets its own thread instead of the pool
-                _regionThread = new Thread(() => RegionStreamLoop(stToken, parentToken));
+                _regionThread = new Thread(() => CaptureThreadMain(stToken, parentToken));
                 _regionThread.IsBackground = true;
                 _regionThread.Name = "OneLink screen capture";
                 _regionThread.Start();
@@ -1319,6 +1682,26 @@ namespace SecureRdpManager
             }, stToken);
         }
 
+        /// <summary>Sleeps until the token is cancelled or the time passes. A token whose source was already disposed counts as cancelled.</summary>
+        private static bool WaitCancelled(CancellationToken token, int ms)
+        {
+            if (token.IsCancellationRequested) return true;
+            try { return token.WaitHandle.WaitOne(ms); }
+            catch (ObjectDisposedException) { return true; }
+        }
+
+        private void CaptureThreadMain(CancellationToken streamToken, CancellationToken sessionToken)
+        {
+            while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+            {
+                bool video = _videoMode;
+                if (video) VideoStreamLoop(streamToken, sessionToken);
+                else RegionStreamLoop(streamToken, sessionToken);
+                // A loop that ended without a mode switch hit an error: don't spin
+                if (video == _videoMode && WaitCancelled(streamToken, 250)) break;
+            }
+        }
+
         /// <summary>
         /// Change-driven streaming: capture (Desktop Duplication, falling back to GDI), keep only tiles whose
         /// pixels changed, and send those as JPEG regions. Idle screens send nothing; pointer-only moves send
@@ -1340,7 +1723,7 @@ namespace SecureRdpManager
 
             try
             {
-                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open && !_videoMode)
                 {
                     // Desktop agent only: follow the input desktop (normal desktop <-> UAC / lock screen).
                     // A capturer belongs to the desktop it was created on, so rebuild it after a switch.
@@ -1361,7 +1744,7 @@ namespace SecureRdpManager
                         if (capturer == null)
                         {
                             // Secure desktop (UAC / lock screen) or a mode change in progress: retry shortly
-                            if (streamToken.WaitHandle.WaitOne(500)) break;
+                            if (WaitCancelled(streamToken, 500)) break;
                             continue;
                         }
                         tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
@@ -1375,7 +1758,7 @@ namespace SecureRdpManager
 
                     // Pace before capturing so the frame we send is as fresh as possible
                     long waitMs = MinUpdateIntervalMs - sinceSend.ElapsedMilliseconds;
-                    if (waitMs > 0 && streamToken.WaitHandle.WaitOne((int)waitMs)) break;
+                    if (waitMs > 0 && WaitCancelled(streamToken, (int)waitMs)) break;
 
                     CaptureStatus st = capturer.Capture(tracker, 100, ref cursor);
                     if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
@@ -1387,7 +1770,7 @@ namespace SecureRdpManager
                     }
                     if (st == CaptureStatus.Failed)
                     {
-                        if (streamToken.WaitHandle.WaitOne(100)) break;
+                        if (WaitCancelled(streamToken, 100)) break;
                         continue;
                     }
                     failures = 0;
@@ -1398,7 +1781,7 @@ namespace SecureRdpManager
                     bool cursorMoved = !cursor.SameAs(sentCursor);
                     if (!keyframe && dirty.Count == 0 && !cursorMoved)
                     {
-                        if (!capturer.BlocksUntilChange && streamToken.WaitHandle.WaitOne(40)) break;
+                        if (!capturer.BlocksUntilChange && WaitCancelled(streamToken, 40)) break;
                         continue;
                     }
 
@@ -1427,6 +1810,234 @@ namespace SecureRdpManager
             }
         }
 
+        /// <summary>Game-mode size cap and bitrate per quality preset.</summary>
+        public static void GetVideoSettings(StreamQuality q, out int maxWidth, out int bitrate)
+        {
+            if (q == StreamQuality.Smooth) { maxWidth = 1280; bitrate = 4000000; }
+            else if (q == StreamQuality.HD) { maxWidth = 0; bitrate = 16000000; }
+            else { maxWidth = 1920; bitrate = 8000000; }
+        }
+
+        /// <summary>
+        /// Game mode: capture at up to 60 fps and send H.264 video. Static screens still cost nothing: after
+        /// a change it keeps encoding briefly so the picture sharpens, then goes quiet until the next change.
+        /// </summary>
+        private void VideoStreamLoop(CancellationToken streamToken, CancellationToken sessionToken)
+        {
+            IScreenCapturer capturer = null;
+            DirtyTileTracker tracker = null;
+            H264Encoder encoder = null;
+            int activeMonitor = -1;
+            StreamQuality activeQuality = _quality;
+            CursorState cursor = new CursorState();
+            CursorState sentCursor = new CursorState { X = -1, Y = -1 };
+            bool keyframe = true;
+            bool haveImage = false;
+            int failures = 0;
+            int settleFrames = 0;
+            byte[] nv12 = null;
+            int vw = 0, vh = 0;
+            AdaptiveBitrate abr = null;
+            int seenRtt = _rttSeq;
+            long lastPing = 0;
+            var sinceSend = System.Diagnostics.Stopwatch.StartNew();
+            bool timerRaised = false;
+            _vdFrame = _vdNoChange = _vdLost = _vdFailed = _vdRecreate = _vdEncoded = _vdEmpty = _vdRate = _vdIdle = 0;
+
+            try
+            {
+                timerRaised = TimeBeginPeriod(1) == 0; // 1 ms sleeps for 60 fps pacing
+                while (!streamToken.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open && _videoMode)
+                {
+                    // Desktop agent only: follow the input desktop (normal desktop <-> UAC / lock screen)
+                    if (InputDesktop.Sync() && capturer != null)
+                    {
+                        capturer.Dispose(); capturer = null;
+                        if (tracker != null) { tracker.Dispose(); tracker = null; }
+                    }
+
+                    int wantMonitor = _selectedMonitor;
+                    if (capturer == null || wantMonitor != activeMonitor)
+                    {
+                        if (capturer != null) { capturer.Dispose(); capturer = null; }
+                        if (tracker != null) { tracker.Dispose(); tracker = null; }
+                        string err;
+                        capturer = ScreenCapturerFactory.Create(wantMonitor, out err);
+                        _vdRecreate++;
+                        if (capturer == null)
+                        {
+                            if (WaitCancelled(streamToken, 500)) break;
+                            continue;
+                        }
+                        tracker = new DirtyTileTracker(capturer.Width, capturer.Height);
+                        activeMonitor = wantMonitor;
+                        keyframe = true;
+                        haveImage = false;
+                    }
+
+                    if (_quality != activeQuality) { activeQuality = _quality; abr = null; if (encoder != null) { encoder.Dispose(); encoder = null; } }
+                    if (_keyframeRequested) { _keyframeRequested = false; keyframe = true; }
+
+                    int maxWidth, bitrate;
+                    GetVideoSettings(activeQuality, out maxWidth, out bitrate);
+                    if (abr == null) abr = new AdaptiveBitrate(bitrate, 1500000);
+                    bitrate = encoder != null ? encoder.Bitrate : abr.Bitrate;
+                    int wantW, wantH;
+                    YuvConverter.GetVideoSize(capturer.Width, capturer.Height, maxWidth, out wantW, out wantH);
+                    if (encoder == null || wantW != vw || wantH != vh)
+                    {
+                        if (encoder != null) { encoder.Dispose(); encoder = null; }
+                        string err;
+                        encoder = H264Encoder.TryCreate(wantW, wantH, 60, bitrate, true, out err);
+                        if (encoder == null)
+                        {
+                            _videoFailed = true;
+                            _videoMode = false;
+                            RaiseStatus("Game mode unavailable: " + err);
+                            try { SendCapabilitiesAsync(sessionToken).GetAwaiter().GetResult(); } catch { }
+                            break;
+                        }
+                        VideoEncoderName = encoder.Name;
+                        RaiseStatus("Game mode: " + wantW + "x" + wantH + " @ 60 fps, " + (bitrate / 1000000) + " Mbit/s (" + encoder.Name + ")");
+                        vw = wantW; vh = wantH;
+                        nv12 = new byte[vw * vh * 3 / 2];
+                        keyframe = true; // a new encoder starts with an IDR
+                    }
+
+                    // Round-trip probe twice a second (viewers that understand game mode echo it)
+                    long nowMs = Clock.ElapsedMilliseconds;
+                    if (nowMs - lastPing >= 500)
+                    {
+                        lastPing = nowMs;
+                        SendEncryptedAsync(RemotePacketType.Ping, BitConverter.GetBytes(nowMs), sessionToken).GetAwaiter().GetResult();
+                    }
+                    int rttSeq = _rttSeq;
+                    if (rttSeq != seenRtt)
+                    {
+                        seenRtt = rttSeq;
+                        abr.OnRtt(Interlocked.CompareExchange(ref _lastRttMs, 0, 0), nowMs);
+                    }
+
+                    int interval = abr.FrameIntervalMs;
+                    long waitMs = interval - sinceSend.ElapsedMilliseconds;
+                    if (waitMs > 0 && WaitCancelled(streamToken, (int)waitMs)) break;
+
+                    CaptureStatus st = capturer.Capture(tracker, settleFrames > 0 || keyframe ? interval : 100, ref cursor);
+                    if (st == CaptureStatus.Frame) _vdFrame++;
+                    else if (st == CaptureStatus.NoChange) _vdNoChange++;
+                    else if (st == CaptureStatus.AccessLost) _vdLost++;
+                    else _vdFailed++;
+                    if (st == CaptureStatus.AccessLost || (st == CaptureStatus.Failed && ++failures >= 5))
+                    {
+                        capturer.Dispose();
+                        capturer = null;
+                        failures = 0;
+                        continue;
+                    }
+                    if (st == CaptureStatus.Failed)
+                    {
+                        if (WaitCancelled(streamToken, 100)) break;
+                        continue;
+                    }
+                    failures = 0;
+                    if (st == CaptureStatus.Frame) haveImage = true;
+                    if (!haveImage) continue;
+
+                    bool changed = tracker.TakeDirtyRects().Count > 0;
+                    if (changed) settleFrames = 20;
+                    bool cursorMoved = !cursor.SameAs(sentCursor);
+
+                    var header = new VideoFrameHeader
+                    {
+                        MonitorIndex = (byte)activeMonitor,
+                        SourceWidth = capturer.Width,
+                        SourceHeight = capturer.Height,
+                        VideoWidth = vw,
+                        VideoHeight = vh
+                    };
+                    bool curVisible = cursor.Visible && cursor.X >= 0 && cursor.Y >= 0 && cursor.X < capturer.Width && cursor.Y < capturer.Height;
+                    header.CursorVisible = curVisible;
+                    if (curVisible)
+                    {
+                        header.CursorX = (ushort)Math.Round(cursor.X * 65535.0 / Math.Max(1, capturer.Width - 1));
+                        header.CursorY = (ushort)Math.Round(cursor.Y * 65535.0 / Math.Max(1, capturer.Height - 1));
+                    }
+
+                    if (!keyframe && !changed && settleFrames == 0)
+                    {
+                        _vdIdle++;
+                        if (cursorMoved)
+                        {
+                            SendEncryptedAsync(RemotePacketType.VideoFrame, PacketCodec.EncodeVideoFrame(header, null, 0, 0), sessionToken).GetAwaiter().GetResult();
+                            sentCursor = cursor;
+                            sinceSend.Restart();
+                        }
+                        continue;
+                    }
+                    if (!changed && settleFrames > 0) settleFrames--;
+
+                    YuvConverter.BgraToNv12(tracker.Pixels, tracker.Width, tracker.Height, tracker.Stride, nv12, vw, vh);
+                    if (keyframe && !encoder.ForceKeyframe())
+                    {
+                        // Encoder can't force an IDR: a fresh encoder always starts with one
+                        encoder.Dispose();
+                        encoder = null;
+                        continue;
+                    }
+
+                    byte[] h264 = encoder.Encode(nv12);
+                    sinceSend.Restart();
+                    if (h264 == null || h264.Length == 0) { _vdEmpty++; continue; }
+                    _vdEncoded++;
+                    if (h264.Length > PacketCodec.MaxVideoFrameBytes)
+                    {
+                        keyframe = true; // way over budget: drop it and resync
+                        continue;
+                    }
+                    header.IsKeyframe = H264Bitstream.ContainsIdr(h264, 0, h264.Length);
+                    long sendStart = Clock.ElapsedTicks;
+                    SendEncryptedAsync(RemotePacketType.VideoFrame, PacketCodec.EncodeVideoFrame(header, h264, 0, h264.Length), sessionToken).GetAwaiter().GetResult();
+                    double sendMs = (Clock.ElapsedTicks - sendStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    sentCursor = cursor;
+                    if (abr.OnFrameSent(sendMs, Clock.ElapsedMilliseconds) && abr.Bitrate != encoder.Bitrate)
+                    {
+                        _vdRate++;
+                        if (!encoder.SetBitrate(abr.Bitrate))
+                        {
+                            encoder.Dispose(); // recreated at the new bitrate on the next pass
+                            encoder = null;
+                        }
+                        RaiseStatus("Game mode: connection " + (abr.Bitrate < bitrate ? "busy" : "clear") + ", now " +
+                            (abr.Bitrate / 100000) / 10.0 + " Mbit/s at " + (1000 / abr.FrameIntervalMs) + " fps.");
+                    }
+                    if (header.IsKeyframe) keyframe = false;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                _videoFailed = true;
+                _videoMode = false;
+                RaiseStatus("Game mode stopped: " + ex.Message);
+                try { SendCapabilitiesAsync(sessionToken).GetAwaiter().GetResult(); } catch { }
+            }
+            finally
+            {
+                if (timerRaised) TimeEndPeriod(1);
+                if (encoder != null) encoder.Dispose();
+                if (capturer != null) capturer.Dispose();
+                if (tracker != null) tracker.Dispose();
+                VideoEncoderName = null;
+            }
+        }
+
+        [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+        private static extern uint TimeBeginPeriod(uint ms);
+
+        [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+        private static extern uint TimeEndPeriod(uint ms);
+
         private static int QuickSampleHash(byte[] data)
         {
             if (data == null || data.Length == 0) return 0;
@@ -1437,8 +2048,101 @@ namespace SecureRdpManager
             return hash;
         }
 
+        private static bool IsAudioAvailable()
+        {
+            if (_audioAvailable >= 0) return _audioAvailable == 1;
+            bool ok = false;
+            try
+            {
+                string err;
+                AacEncoder e = AacEncoder.TryCreate(48000, 16000, out err);
+                if (e != null) { ok = true; e.Dispose(); }
+            }
+            catch { ok = false; }
+            _audioAvailable = ok ? 1 : 0;
+            return ok;
+        }
+
+        private void StartAudio(CancellationToken sessionToken)
+        {
+            StopAudio();
+            if (!IsAudioAvailable()) return;
+            _audioCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            var token = _audioCts.Token;
+            _audioThread = new Thread(() => AudioStreamLoop(token, sessionToken));
+            _audioThread.IsBackground = true;
+            _audioThread.Name = "OneLink sound capture";
+            _audioThread.Start();
+        }
+
+        private void StopAudio()
+        {
+            if (_audioCts != null) { try { _audioCts.Cancel(); } catch { } }
+            Thread t = _audioThread;
+            _audioThread = null;
+            if (t != null && t != Thread.CurrentThread) { try { t.Join(1000); } catch { } }
+            if (_audioCts != null) { _audioCts.Dispose(); _audioCts = null; }
+        }
+
+        /// <summary>Captures what this PC plays and sends it as AAC (128 kbit/s) every ~10 ms.</summary>
+        private void AudioStreamLoop(CancellationToken token, CancellationToken sessionToken)
+        {
+            LoopbackCapture capture = null;
+            AacEncoder encoder = null;
+            PcmConverter.StereoResampler resampler = null;
+            var pcm = new List<short>(4096);
+            try
+            {
+                while (!token.IsCancellationRequested && _viewerAuthenticated && _ws != null && _ws.State == WebSocketState.Open)
+                {
+                    if (capture == null)
+                    {
+                        string err;
+                        capture = LoopbackCapture.TryCreate(out err);
+                        if (capture == null)
+                        {
+                            if (WaitCancelled(token, 2000)) break; // no output device right now
+                            continue;
+                        }
+                        int rate = capture.SampleRate == 44100 || capture.SampleRate == 48000 ? capture.SampleRate : 48000;
+                        resampler = new PcmConverter.StereoResampler(capture.SampleRate, rate);
+                        if (encoder == null || encoder.SampleRate != rate)
+                        {
+                            if (encoder != null) encoder.Dispose();
+                            encoder = AacEncoder.TryCreate(rate, 16000, out err);
+                            if (encoder == null) { RaiseStatus("Sound unavailable: " + err); break; }
+                        }
+                    }
+
+                    if (WaitCancelled(token, 10)) break;
+                    pcm.Clear();
+                    if (!capture.Read(pcm))
+                    {
+                        capture.Dispose(); // default device changed or unplugged: reopen
+                        capture = null;
+                        continue;
+                    }
+                    if (pcm.Count == 0) continue;
+                    List<short> resampled = resampler.Process(pcm);
+                    short[] samples = resampled.ToArray();
+                    List<byte[]> frames = encoder.Encode(samples, samples.Length);
+                    for (int i = 0; i < frames.Count; i++)
+                        SendEncryptedAsync(RemotePacketType.AudioFrame, PacketCodec.EncodeAudioFrame(encoder.SampleRate, frames[i]), sessionToken).GetAwaiter().GetResult();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { RaiseStatus("Sound stopped: " + ex.Message); }
+            finally
+            {
+                if (capture != null) capture.Dispose();
+                if (encoder != null) encoder.Dispose();
+            }
+        }
+
         private void StopStreaming()
         {
+            StopAudio();
             if (_streamCts != null)
             {
                 try { _streamCts.Cancel(); } catch { }
@@ -1469,7 +2173,10 @@ namespace SecureRdpManager
                 E2ESessionCipher session = _session;
                 if (session == null) return;
                 byte[] encrypted = session.EncryptPacket(type, payload);
-                if (_ws != null && _ws.State == WebSocketState.Open)
+                NetworkStream direct = _directStream;
+                if (_directSend && direct != null)
+                    await DirectLink.WriteFrameAsync(direct, encrypted, token).ConfigureAwait(false);
+                else if (_ws != null && _ws.State == WebSocketState.Open)
                     await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
             }
             finally
