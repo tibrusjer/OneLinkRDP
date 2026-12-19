@@ -69,6 +69,14 @@ The toolbar at the top of the viewer window has:
 
 It works at the sign-in screen after a restart, on the lock screen and with OneLink closed. In these sessions **More → Restart the partner PC and reconnect** restarts it and reconnects by itself. Turn on **Remember unattended passwords on this PC** to keep the password in Windows Credential Manager so the PC connects in one click (PINs are never saved). After changing relay server, set up unattended access again. Details: [`docs/unattended-access.md`](docs/unattended-access.md).
 
+### Control a PC that has no monitor
+
+A PC without a monitor (a home server, for example) has no desktop for Windows to draw, so the viewer stays black and OneLink tells you why. Give it a virtual screen once:
+- At that PC (or over Windows Remote Desktop): **Settings > Virtual Screen > Add a Virtual Screen**, and approve the Windows prompt.
+- From your viewer, in a session opened with the PC's unattended access password: **More > Add a virtual screen**.
+
+This installs the free, signed [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver), which acts like a 1080p monitor. To remove it, uninstall it in Device Manager under **Display adapters**.
+
 ### Click through admin prompts and the lock screen
 
 Click **Turn on** under *Allow Remote Control* to install a small background helper (administrator rights once). While OneLink is open and sharing, your partner can then answer UAC prompts, use programs running as administrator, unlock the PC and press **Ctrl+Alt+Del**. **Turn off** removes it. Unattended access includes this. Details: [`docs/uac-and-lock-screen.md`](docs/uac-and-lock-screen.md).

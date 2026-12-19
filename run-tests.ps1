@@ -42,6 +42,7 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "UnattendedAccess.cs") `
+    (Join-Path $srcDir "VirtualDisplay.cs") `
     (Join-Path $srcDir "ConnectionLog.cs") `
     (Join-Path $srcDir "Totp.cs") `
     (Join-Path $srcDir "WakeOnLan.cs") `
@@ -91,6 +92,7 @@ $webHostExe = Join-Path $PSScriptRoot "dist\WebViewerHost.exe"
     (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "UnattendedAccess.cs") `
+    (Join-Path $srcDir "VirtualDisplay.cs") `
     (Join-Path $srcDir "ConnectionLog.cs") `
     (Join-Path $srcDir "Totp.cs") `
     (Join-Path $srcDir "WakeOnLan.cs") `

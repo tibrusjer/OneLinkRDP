@@ -190,6 +190,7 @@ namespace SecureRdpManager
                 Path.Combine(Path.GetTempPath(), "OneLink Received"), BeginFileAccess, config.Scalar);
             _engine.SecureAttentionHandler = secureAttention;
             _engine.RestartHandler = RestartPc;
+            _engine.VirtualDisplayHandler = VirtualDisplay.Install;
             _engine.UnattendedTotpSecret = config.TotpSecret;
             // The command prompt runs as the signed-in user, never as SYSTEM; at the sign-in screen there is none.
             _engine.ShellFactory = () =>

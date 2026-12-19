@@ -57,6 +57,7 @@ $sources = @(
     (Join-Path $srcDir "RecordingPlayerWindow.cs"),
     (Join-Path $srcDir "UnattendedSetupWindow.cs"),
     (Join-Path $srcDir "HostService.cs"),
+    (Join-Path $srcDir "VirtualDisplay.cs"),
     (Join-Path $srcDir "HostSessionBar.cs"),
     (Join-Path $srcDir "RemoteViewerWindow.cs"),
     (Join-Path $srcDir "SafeClipboard.cs"),

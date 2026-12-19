@@ -1948,6 +1948,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             rStack.Children.Add(shareActions);
             stack.Children.Add(relayCard);
             stack.Children.Add(BuildHostRelayCard());
+            stack.Children.Add(BuildVirtualDisplayCard());
 
             var updCard = UiTheme.CreateCard("App Updates (Current: v" + AppVersion.Current + ")", "Checks GitHub Releases over HTTPS + TLS 1.2 and verifies SHA-256 before updating.");
             var uStack = (StackPanel)updCard.Child;
@@ -2151,6 +2152,35 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
         }
 
         // ---- HOST A RELAY ON THIS PC ----
+
+        /// <summary>Settings card that installs a virtual monitor, for PCs that run without one.</summary>
+        private UIElement BuildVirtualDisplayCard()
+        {
+            var card = UiTheme.CreateCard("Virtual Screen",
+                "For a PC without a monitor: Windows draws no desktop there, so a partner sees only black. A virtual screen fixes that. " +
+                "It installs the free, signed Virtual Display Driver (acts like a 1080p monitor; remove it in Device Manager > Display adapters).");
+            var st = (StackPanel)card.Child;
+            bool installed = VirtualDisplay.IsInstalled();
+            var btn = UiTheme.CreatePrimaryButton(installed ? "Virtual Screen Installed" : "Add a Virtual Screen");
+            btn.HorizontalAlignment = HorizontalAlignment.Left;
+            btn.IsEnabled = !installed;
+            var status = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
+                Text = "Partners with this PC's unattended access password can also add it from their viewer (More)." };
+            btn.Click += async (s, e) =>
+            {
+                btn.IsEnabled = false;
+                status.Text = "Installing the virtual screen (Windows asks for permission)...";
+                string err = await HostServiceManager.RequestVirtualDisplayAsync();
+                bool ok = err == null && VirtualDisplay.IsInstalled();
+                status.Text = ok ? "Virtual screen added." : (err ?? "Windows did not add the virtual screen.");
+                status.Foreground = ok ? UiTheme.AccentGreenText : UiTheme.AccentAmberText;
+                btn.Content = ok ? "Virtual Screen Installed" : "Add a Virtual Screen";
+                btn.IsEnabled = !ok;
+            };
+            st.Children.Add(btn);
+            st.Children.Add(status);
+            return card;
+        }
 
         private UIElement BuildHostRelayCard()
         {

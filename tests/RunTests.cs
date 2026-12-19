@@ -276,6 +276,13 @@ public static class TestRunner
         Assert(!new AppSettings().AsksConsent, "A viewer with the ID and PIN gets in without approval by default");
         Assert(!new AppSettings { RequireConsentPrompt = true }.AsksConsent, "The old ticked-by-default consent setting no longer asks");
         Assert(new AppSettings { RequireConsentPrompt = true, ConsentPromptSetByUser = true }.AsksConsent, "Consent prompt when the user turned it on");
+        Assert(VirtualDisplay.HashMatches(Encoding.ASCII.GetBytes("abc"), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"),
+            "Virtual screen download check accepts the right SHA-256");
+        Assert(!VirtualDisplay.HashMatches(Encoding.ASCII.GetBytes("abd"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            "Virtual screen download check refuses a changed file");
+        Assert(VirtualDisplay.NefconSha256.Length == 64 && VirtualDisplay.DriverSha256.Length == 64 &&
+               VirtualDisplay.NefconUrl.StartsWith("https://github.com/") && VirtualDisplay.DriverUrl.StartsWith("https://github.com/"),
+            "Virtual screen downloads are pinned GitHub release files");
 
         string httpDowngradeManifest = @"{ ""version"": ""2.0.0"", ""downloadUrl"": ""http://evil.example.com/app.exe"", ""releaseUrl"": ""https://example.com/v2"" }";
         var updHttp = UpdateChecker.ParseManifestJson(httpDowngradeManifest, "1.0.0");
