@@ -210,7 +210,7 @@
     }
   }
 
-  const T = { AuthHello: 1, AuthResult: 2, ScreenFrame: 3, MouseEvent: 4, KeyEvent: 5, ControlCommand: 6, Disconnect: 7, ClipboardText: 8,
+  const T = { AuthHello: 1, AuthResult: 2, ScreenFrame: 3, MouseEvent: 4, KeyEvent: 5, ControlCommand: 6, Disconnect: 7, ClipboardText: 8, FileOffer: 9, FileChunk: 10, FileComplete: 11, FileCancel: 12,
     ScreenUpdate: 13, MonitorList: 14, ChatMessage: 32, HostNotice: 33, TotpRequired: 34, TotpCode: 35, SystemInfo: 37 };
   const CMD = { RequestKeyframe: 1, WinKey: 5, EnableRegionUpdates: 0x10, SelectMonitor: 0x11, SecureAttention: 0x12 };
   const MOUSE = { Move: 0, LeftDown: 1, LeftUp: 2, RightDown: 3, RightUp: 4, MiddleDown: 5, MiddleUp: 6, Wheel: 7 };
@@ -266,6 +266,43 @@
     return { monitors: list, active };
   }
 
+  // ---------- file transfer (src/RemoteTransfer.cs, little-endian) ----------
+  const FILE_CHUNK = 64 * 1024;
+  function encodeFileOffer(id, size, name) {
+    const n = enc.encode(name).subarray(0, 1024), b = new Uint8Array(12 + n.length), v = dv(b);
+    v.setUint32(0, id, true); v.setBigInt64(4, BigInt(size), true); b.set(n, 12);
+    return b;
+  }
+  function encodeFileChunk(id, offset, data) {
+    const b = new Uint8Array(12 + data.length), v = dv(b);
+    v.setUint32(0, id, true); v.setBigInt64(4, BigInt(offset), true); b.set(data, 12);
+    return b;
+  }
+  function encodeFileComplete(id, sha) { const b = new Uint8Array(36); dv(b).setUint32(0, id, true); b.set(sha, 4); return b; }
+  function encodeFileCancel(id, byReceiver, reason) {
+    const r = enc.encode(reason || '').subarray(0, 512), b = new Uint8Array(5 + r.length);
+    dv(b).setUint32(0, id, true); b[4] = byReceiver ? 1 : 0; b.set(r, 5);
+    return b;
+  }
+  function decodeFile(type, p) {
+    if (p.length < 4) return null;
+    const v = dv(p), id = v.getUint32(0, true);
+    if (type === T.FileOffer) {
+      if (p.length < 13) return null;
+      const size = Number(v.getBigInt64(4, true));
+      return size >= 0 ? { id, size, name: dec.decode(p.subarray(12)) } : null;
+    }
+    if (type === T.FileChunk) return p.length >= 12 ? { id, offset: Number(v.getBigInt64(4, true)), data: p.subarray(12) } : null;
+    if (type === T.FileComplete) return p.length === 36 ? { id, sha256: p.slice(4) } : null;
+    if (type === T.FileCancel) return p.length >= 5 ? { id, byReceiver: p[4] === 1, reason: dec.decode(p.subarray(5)) } : null;
+    return null;
+  }
+  /** Keeps a received file name safe to save: no folders, no reserved characters. */
+  function safeFileName(name) {
+    let n = String(name || '').split(/[\\/]/).pop().replace(/[<>:"|?*\u0000-\u001F]/g, '_').trim().replace(/^\.+/, '');
+    return n.slice(0, 200) || 'file';
+  }
+
   /** Browser KeyboardEvent.code -> Windows virtual-key code. */
   const VK = { Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 0xA0, ShiftRight: 0xA1, ControlLeft: 0xA2, ControlRight: 0xA3, AltLeft: 0xA4, AltRight: 0xA5,
     Pause: 0x13, CapsLock: 0x14, Escape: 0x1B, Space: 0x20, PageUp: 0x21, PageDown: 0x22, End: 0x23, Home: 0x24, ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28,
@@ -283,7 +320,7 @@
   }
 
   const api = { ViewerHandshake, SessionCipher, roomToken, deriveScalar, isPin, digits, hasMagic, encodeMouse, encodeKey, decodeScreenUpdate,
-    decodeScreenFrame, decodeMonitorList, vkFromCode, T, CMD, MOUSE, utf8: (s) => enc.encode(s), text: (b) => dec.decode(b),
+    decodeScreenFrame, decodeMonitorList, vkFromCode, encodeFileOffer, encodeFileChunk, encodeFileComplete, encodeFileCancel, decodeFile, safeFileName, FILE_CHUNK, sha256, T, CMD, MOUSE, utf8: (s) => enc.encode(s), text: (b) => dec.decode(b),
     _p256: { G, M, NP, mul, add, encodePoint, decodePoint, N } };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.OneLinkCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

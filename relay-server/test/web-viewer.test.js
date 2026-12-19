@@ -42,7 +42,7 @@ test('credential rules and key codes', () => {
   assert.strictEqual(core.vkFromCode('ArrowLeft'), 0x25);
 });
 
-async function login(partnerId, credential) {
+async function login(partnerId, credential, afterAuth) {
   const hs = await core.ViewerHandshake.create(partnerId, credential); // before the socket, so 'open' isn't missed
   const ws = new WebSocket(RELAY + '?role=client&room=' + encodeURIComponent(await core.roomToken(partnerId)));
   ws.binaryType = 'arraybuffer';
@@ -67,6 +67,7 @@ async function login(partnerId, credential) {
       events.push(pkt);
       if (pkt.type === core.T.AuthResult) {
         if (pkt.payload[0] !== 1) { resolveDone('declined'); return; }
+        if (afterAuth) await afterAuth((type, payload) => cipher.encrypt(type, payload).then((f) => ws.send(f)));
         ws.send(await cipher.encrypt(core.T.ControlCommand, Uint8Array.of(0x25))); // RequestSystemInfo
       }
       if (pkt.type === core.T.SystemInfo) resolveDone('ok:' + core.text(pkt.payload));
@@ -100,6 +101,25 @@ test('browser viewer logs in to the C# host with PIN and password', { skip: !HOS
     assert.match(pin, /^ok:.*Computer name/, 'PIN login + encrypted request/answer: ' + pin);
     const pw = await login(partnerId, 'Garden#2026');
     assert.match(pw, /^ok:/, 'unattended password login: ' + pw);
+    // Clipboard and a file from the browser reach the host intact
+    let out = '';
+    proc.stdout.on('data', (d) => { out += String(d); });
+    const fileData = new Uint8Array(150000).map((_, i) => (i * 7) & 0xFF); // spans three chunks
+    const sent = await login(partnerId, '739412', async (send) => {
+      await send(core.T.ClipboardText, core.utf8('hei fra nettleseren \u00e6\u00f8\u00e5'));
+      await send(core.T.FileOffer, core.encodeFileOffer(41, fileData.length, 'web test.bin'));
+      for (let off = 0; off < fileData.length; off += core.FILE_CHUNK)
+        await send(core.T.FileChunk, core.encodeFileChunk(41, off, fileData.subarray(off, off + core.FILE_CHUNK)));
+      await send(core.T.FileComplete, core.encodeFileComplete(41, await core.sha256(fileData)));
+    });
+    assert.match(sent, /^ok:/);
+    for (let i = 0; i < 100 && !out.includes('FILE'); i++) await new Promise((r) => setTimeout(r, 100));
+    const clip = /CLIP:(\S+)/.exec(out);
+    assert.ok(clip && Buffer.from(clip[1], 'base64').toString('utf8') === 'hei fra nettleseren \u00e6\u00f8\u00e5', 'clipboard reached the host: ' + out.slice(0, 200));
+    const m = /FILE:web test[^:]*\.bin:(\S+)/.exec(out);
+    assert.ok(m, 'file reached the host: ' + out.slice(0, 300));
+    assert.deepStrictEqual(Buffer.from(m[1], 'base64'), Buffer.from(fileData));
+
     const wrong = await login(partnerId, '111111');
     assert.ok(wrong === 'error:WrongPin' || wrong === 'peer_left', 'wrong PIN refused: ' + wrong);
   } finally {

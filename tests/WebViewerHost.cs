@@ -17,6 +17,17 @@ public static class WebViewerHost
             Path.Combine(Path.GetTempPath(), "OneLink WebViewer Test"), null, scalar);
         host.StartAsync().GetAwaiter().GetResult();
         host.SetSessionPin(args[3], name => Task.FromResult(true));
+        // Report what the browser viewer sent, for the test to check
+        host.ClipboardTextReceived += text => { Console.WriteLine("CLIP:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text))); Console.Out.Flush(); };
+        host.TransferProgress += p =>
+        {
+            if (p.Incoming && p.Completed && p.SavedPath != null)
+            {
+                Console.WriteLine("FILE:" + p.FileName + ":" + Convert.ToBase64String(File.ReadAllBytes(p.SavedPath)));
+                Console.Out.Flush();
+            }
+            else if (p.Failed) { Console.WriteLine("FILEFAIL:" + p.Error); Console.Out.Flush(); }
+        };
         Console.WriteLine("READY");
         Console.Out.Flush();
         Console.In.ReadToEnd();

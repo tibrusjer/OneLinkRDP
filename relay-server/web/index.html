@@ -59,6 +59,9 @@
     <span id="status">Connecting...</span>
     <select id="monitors" style="display:none" title="Monitor"></select>
     <button id="btnKbd" title="Show the on-screen keyboard (phones and tablets)">Keyboard</button>
+     <button id="btnClip" title="Send this device's copied text to the partner PC's clipboard">Paste text</button>
+    <button id="btnFile" title="Send files to the partner PC (they arrive in its Downloads\OneLink Received folder)">Send file</button>
+    <input id="filePick" type="file" multiple style="display:none">
     <button id="btnWin" title="Press the Windows key">Win</button>
     <button id="btnCad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
     <button id="btnView" title="Only watch: send no mouse or keyboard">View only</button>
@@ -175,6 +178,8 @@ async function onFrame(data) {
     case C.T.ScreenUpdate: if (authed) await drawUpdate(C.decodeScreenUpdate(p)); break;
     case C.T.ScreenFrame: if (authed) await drawFrame(C.decodeScreenFrame(p)); break;
     case C.T.MonitorList: showMonitors(C.decodeMonitorList(p)); break;
+    case C.T.ClipboardText: if (authed) onHostClipboard(C.text(p)); break;
+    case C.T.FileOffer: case C.T.FileChunk: case C.T.FileComplete: case C.T.FileCancel: if (authed) await onFilePacket(pkt.type, C.decodeFile(pkt.type, p)); break;
     case C.T.HostNotice: if (authed) notice('Partner PC: ' + C.text(p)); break;
     case C.T.ChatMessage: if (authed && p.length) notice('Message from the partner PC: ' + C.text(p)); break;
     case C.T.Disconnect: throw new Error('The partner PC ended the session.');
@@ -309,6 +314,85 @@ kbd.addEventListener('input', (e) => {
   kbd.value = '';
 });
 $('btnKbd').onclick = () => { kbd.focus(); };
+
+// ---- clipboard ----
+let hostClip = '';
+async function onHostClipboard(text) {
+  if (!text) return;
+  hostClip = text;
+  try { await navigator.clipboard.writeText(text); notice('Copied text from the partner PC to this device.'); }
+  catch (_) { notice('The partner PC copied text. Tap here to copy it to this device.'); $('notice').onclick = async () => { try { await navigator.clipboard.writeText(hostClip); notice('Copied.'); } catch (_) { prompt('Copy this text:', hostClip); } }; }
+}
+$('btnClip').onclick = async () => {
+  let text = null;
+  try { text = await navigator.clipboard.readText(); } catch (_) {}
+  if (!text) text = prompt('Text to put on the partner PC\'s clipboard (then press Ctrl+V there):');
+  if (!text) return;
+  if (C.utf8(text).length > 1024 * 1024) { notice('That text is too long (1 MB at most).'); return; }
+  await send(C.T.ClipboardText, C.utf8(text));
+  notice('Text is on the partner PC\'s clipboard. Press Ctrl+V there to paste it.');
+};
+
+// ---- files ----
+const MAX_BROWSER_FILE = 512 * 1024 * 1024; // the page holds a file in memory
+let nextFileId = 1 + Math.floor(Math.random() * 1000000);
+const outgoing = new Map(), incoming = new Map();
+const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+async function waitForBuffer() { while (ws && ws.bufferedAmount > 4 * 1048576) await new Promise((r) => setTimeout(r, 50)); }
+async function sendFile(file) {
+  if (!authed) return;
+  if (file.size > MAX_BROWSER_FILE) { notice(file.name + ' is too big to send from a browser (512 MB at most). Use the OneLink app.'); return; }
+  const id = (nextFileId++) >>> 0, job = { cancelled: false };
+  outgoing.set(id, job);
+  try {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const hash = await C.sha256(data);
+    await send(C.T.FileOffer, C.encodeFileOffer(id, data.length, file.name));
+    let last = 0;
+    for (let off = 0; off < data.length; off += C.FILE_CHUNK) {
+      if (job.cancelled || !authed) return;
+      await send(C.T.FileChunk, C.encodeFileChunk(id, off, data.subarray(off, Math.min(data.length, off + C.FILE_CHUNK))));
+      await waitForBuffer();
+      if (performance.now() - last > 500) { last = performance.now(); notice('Sending ' + file.name + ': ' + Math.floor(off * 100 / data.length) + '%'); }
+    }
+    await send(C.T.FileComplete, C.encodeFileComplete(id, hash));
+    notice('Sent ' + file.name + ' (' + mb(data.length) + ') to Downloads\\OneLink Received on the partner PC.');
+  } catch (err) { notice('Could not send ' + file.name + ': ' + (err.message || err)); }
+  finally { outgoing.delete(id); }
+}
+$('btnFile').onclick = () => $('filePick').click();
+$('filePick').onchange = async () => { const files = Array.from($('filePick').files); $('filePick').value = ''; for (const f of files) await sendFile(f); };
+stage.addEventListener('dragover', (e) => e.preventDefault());
+stage.addEventListener('drop', async (e) => { e.preventDefault(); for (const f of Array.from(e.dataTransfer.files || [])) await sendFile(f); });
+
+async function onFilePacket(type, m) {
+  if (!m) return;
+  if (type === C.T.FileOffer) {
+    if (m.size > MAX_BROWSER_FILE) { await send(C.T.FileCancel, C.encodeFileCancel(m.id, true, 'Too big for the browser viewer (512 MB at most).')); notice(m.name + ' is too big to receive in a browser.'); return; }
+    incoming.set(m.id, { name: C.safeFileName(m.name), size: m.size, buf: new Uint8Array(m.size), got: 0, last: 0 });
+    notice('Receiving ' + C.safeFileName(m.name) + ' (' + mb(m.size) + ')...');
+  } else if (type === C.T.FileChunk) {
+    const f = incoming.get(m.id);
+    if (!f) return;
+    if (m.offset !== f.got || m.offset + m.data.length > f.size) { incoming.delete(m.id); await send(C.T.FileCancel, C.encodeFileCancel(m.id, true, 'Out-of-order data.')); notice('Receiving ' + f.name + ' failed.'); return; }
+    f.buf.set(m.data, m.offset); f.got += m.data.length;
+    if (performance.now() - f.last > 500) { f.last = performance.now(); notice('Receiving ' + f.name + ': ' + Math.floor(f.got * 100 / Math.max(1, f.size)) + '%'); }
+  } else if (type === C.T.FileComplete) {
+    const f = incoming.get(m.id);
+    if (!f) return;
+    incoming.delete(m.id);
+    const hash = await C.sha256(f.buf);
+    if (f.got !== f.size || hash.some((b, i) => b !== m.sha256[i])) { notice(f.name + ' arrived damaged and was thrown away.'); return; }
+    const url = URL.createObjectURL(new Blob([f.buf]));
+    const a = document.createElement('a'); a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    notice('Received ' + f.name + ' (' + mb(f.size) + '). Your browser saved it to its downloads.');
+  } else if (type === C.T.FileCancel) {
+    const out = outgoing.get(m.id); if (out) out.cancelled = true;
+    const f = incoming.get(m.id); incoming.delete(m.id);
+    notice('File transfer stopped' + (f ? ' (' + f.name + ')' : '') + (m.reason ? ': ' + m.reason : '.'));
+  }
+}
 
 // ---- toolbar ----
 $('btnWin').onclick = () => sendCmd(C.CMD.WinKey);

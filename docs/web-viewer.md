@@ -13,7 +13,14 @@ from any modern browser, phones included, with nothing installed. The relay serv
 - Touch: tap = click, long press = right click, drag = left-button drag. **Keyboard** opens the phone's
   on-screen keyboard; typed characters are sent as US-layout key presses.
 
-Not in the browser yet: clipboard, file transfer, recording, drawing, command prompt, restart, privacy mode.
+- Clipboard: text the partner PC copies is put on this device's clipboard (or offered as a tap-to-copy
+  notice where the browser needs a gesture); **Paste text** sends this device's copied text (or typed text)
+  to the PC's clipboard.
+- Files: **Send file** or drag and drop sends files (to *Downloads\OneLink Received* there); files the PC
+  sends are checked against their SHA-256 and saved through the browser's downloads. The page holds a file
+  in memory, so the browser limit is 512 MB each way.
+
+Not in the browser yet: recording, drawing, command prompt, restart, privacy mode.
 
 ## Security
 
@@ -30,7 +37,7 @@ Not in the browser yet: clipboard, file transfer, recording, drawing, command pr
 
 `relay-server/test/web-viewer.test.js` runs the page's protocol code against the real C# host
 (`tests/WebViewerHost.cs`, built by `run-tests.ps1`): PIN login, unattended password login, an encrypted
-request and answer, and a wrong PIN. `relay.test.js` checks that `/web/` is served with its headers.
+request and answer, clipboard text and a multi-chunk file reaching the host intact, and a wrong PIN. `relay.test.js` checks that `/web/` is served with its headers.
 
 ## Deploying
 
