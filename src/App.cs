@@ -14,6 +14,7 @@ namespace SecureRdpManager
                 return 1;
             }
             var app = new Application { ShutdownMode = ShutdownMode.OnLastWindowClose };
+            UiTheme.ApplyAppResources(app);
             app.Startup += (s, e) => { if (!RecordingPlayerWindow.TryOpen(null, path)) app.Shutdown(1); };
             return app.Run();
         }
@@ -50,6 +51,8 @@ namespace SecureRdpManager
             {
                 var app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                UiTheme.ThrowOnResourceError = smokeTest;
+                UiTheme.ApplyAppResources(app);
                 if (!smokeTest)
                 {
                     app.DispatcherUnhandledException += (s, e) =>
