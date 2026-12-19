@@ -589,18 +589,29 @@ namespace SecureRdpManager
             if (err != null) throw new InvalidOperationException(err);
 
             Exception primaryEx = null;
-            try
+            // Right after a session (or a wrong PIN) the host takes a moment to re-join its relay room; until then
+            // the relay says the partner isn't there, so ask again briefly before giving up on this relay.
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                _ws = await ConnectSingleRelayAsync(primaryNorm, _relaySecret, token).ConfigureAwait(false);
-                return primaryNorm;
-            }
-            catch (AuthLockedException)
-            {
-                throw; // the relay is enforcing a wrong-PIN lockout; don't retry elsewhere
-            }
-            catch (Exception ex)
-            {
-                primaryEx = ex;
+                if (attempt > 0) await Task.Delay(1000, token).ConfigureAwait(false);
+                try
+                {
+                    _ws = await ConnectSingleRelayAsync(primaryNorm, _relaySecret, token).ConfigureAwait(false);
+                    return primaryNorm;
+                }
+                catch (AuthLockedException)
+                {
+                    throw; // the relay is enforcing a wrong-PIN lockout; don't retry elsewhere
+                }
+                catch (PartnerNotOnRelayException ex)
+                {
+                    primaryEx = ex;
+                }
+                catch (Exception ex)
+                {
+                    primaryEx = ex;
+                    break;
+                }
             }
 
             string fbErr;

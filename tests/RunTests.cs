@@ -897,7 +897,24 @@ public static class TestRunner
         public readonly List<string> Texts = new List<string>();
         public int StrayFramesSkipped;
 
+        /// <summary>
+        /// Connects like a viewer. After a session ends the host re-joins its relay room, and until it has the relay
+        /// answers 404 ("Unable to connect to the remote server"), so retry for a few seconds as the app does.
+        /// </summary>
         public static async Task<MockViewer> ConnectAsync(string relayUrl, string secret, string partnerId)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { return await ConnectOnceAsync(relayUrl, secret, partnerId).ConfigureAwait(false); }
+                catch (System.Net.WebSockets.WebSocketException)
+                {
+                    if (attempt >= 20) throw;
+                }
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task<MockViewer> ConnectOnceAsync(string relayUrl, string secret, string partnerId)
         {
             var v = new MockViewer();
             if (!string.IsNullOrEmpty(secret)) v._ws.Options.SetRequestHeader("X-Relay-Secret", secret);
