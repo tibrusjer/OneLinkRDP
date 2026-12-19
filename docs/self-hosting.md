@@ -37,7 +37,8 @@ Things to know:
 - The relay runs only while OneLink is open and the PC is awake.
 - If your router doesn't support UPnP, the status line tells you which port to forward to which address. Some internet providers (carrier-grade NAT) don't allow incoming connections at all; OneLink warns when it detects that. Use a Cloudflare Tunnel (option 2 or 4) then.
 - Most home connections get a new public IP address now and then, which breaks setup codes already shared. A free dynamic DNS name (for example from DuckDNS) in **Internet address** avoids that.
-- Port 443 works through the most networks. If another program uses it, pick another port such as 10443 (avoid 8443: many routers use it for their own settings page).
+- Port 443 works through the most networks. If another program uses it, pick another port such as 29473, which hardly any router, game or business service uses (avoid 8443: many routers use it for their own settings page; 10443 is a common VPN port).
+- **DMZ on your router:** if your router sends all incoming traffic to another device (DMZ, sometimes called "exposed host"), that rule can swallow the automatic UPnP forward: OneLink shows the port as forwarded, but nobody can connect from outside. Add a manual port forward for the relay port to this PC in the router's Port Forwarding / Virtual Server page (manual rules win over DMZ), or turn DMZ off.
 - PCs on the same home network may not reach the relay through your public address if your router doesn't support "hairpin" connections.
 
 ## 1. Linux server: one-line installer

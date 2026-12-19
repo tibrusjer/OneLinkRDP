@@ -2282,7 +2282,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 catch (System.Net.Sockets.SocketException ex)
                 {
                     string why = ex.SocketErrorCode == System.Net.Sockets.SocketError.AddressAlreadyInUse
-                        ? "Port " + port + " is already used by another program. Try another port, such as 10443."
+                        ? "Port " + port + " is already used by another program. Try another port, such as 29473."
                         : "Could not listen on port " + port + " (" + ex.Message + ").";
                     SetHostRelayStatus(why, UiTheme.AccentAmberText);
                     return;
