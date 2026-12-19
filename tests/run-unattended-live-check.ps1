@@ -36,7 +36,7 @@ $exe = Join-Path $src "dist\OneLinkRDP.exe"
 $checkExe = Join-Path $src "dist\UnattendedLiveCheck.exe"
 $cleanup = if ($wasInstalled) { "--unattended-off" } else { "--uninstall-service" }
 $elevScript = @"
-& '$checkExe' --write-config $partnerId '$relayUrl' '$secret' '$password' *>> '$elevLog'
+& '$checkExe' --write-config $partnerId '$relayUrl' '$secret' '$password' 2>&1 | Out-File -FilePath '$elevLog' -Append -Encoding ascii
 `$p = Start-Process -FilePath '$exe' -ArgumentList '--install-service' -Wait -PassThru
 "install exit: `$(`$p.ExitCode)" | Out-File -FilePath '$elevLog' -Append -Encoding ascii
 (icacls 'C:\Program Files\OneLink\unattended.json') | Out-File -FilePath '$elevLog' -Append -Encoding ascii
@@ -46,7 +46,7 @@ while (-not (Test-Path '$flag') -and (Get-Date) -lt `$deadline) { Start-Sleep -S
 `$u = Start-Process -FilePath '$exe' -ArgumentList '$cleanup' -Wait -PassThru
 "cleanup ($cleanup) exit: `$(`$u.ExitCode)" | Out-File -FilePath '$elevLog' -Append -Encoding ascii
 "config left: `$(Test-Path 'C:\Program Files\OneLink\unattended.json')" | Out-File -FilePath '$elevLog' -Append -Encoding ascii
-(sc.exe query OneLinkRemote 2>&1) | Out-File -FilePath '$elevLog' -Append -Encoding ascii
+(sc.exe query OneLinkRemote 2>&1 | Out-String) | Out-File -FilePath '$elevLog' -Append -Encoding ascii
 "@
 $elevFile = Join-Path $out "elevated.ps1"
 Set-Content -LiteralPath $elevFile -Value $elevScript -Encoding UTF8
