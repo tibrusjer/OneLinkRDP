@@ -256,11 +256,11 @@ class WsPeer {
 
     socket.setNoDelay(true);
     socket.on('data', (chunk) => this._handleData(chunk));
-    socket.on('error', () => this._cleanup());
+    socket.on('error', (err) => this._cleanup('socket error ' + (err && err.code)));
     // http.Server sockets are half-open capable: treat the peer's FIN as a disconnect so the other side
     // learns about it immediately instead of after the 75 s keepalive reaper.
-    socket.on('end', () => this._cleanup());
-    socket.on('close', () => this._cleanup());
+    socket.on('end', () => this._cleanup('peer closed the TCP connection'));
+    socket.on('close', () => this._cleanup('socket closed'));
   }
 
   sendText(obj) {
@@ -291,9 +291,10 @@ class WsPeer {
     }
   }
 
-  close(code) {
+  close(code, reason) {
     if (this.closed) return;
     this.closed = true;
+    this.closeReason = reason || ('closed with code ' + (code || 1000));
     try {
       const payload = Buffer.allocUnsafe(2);
       payload.writeUInt16BE(code || 1000, 0);
@@ -309,9 +310,10 @@ class WsPeer {
     }
   }
 
-  _cleanup() {
+  _cleanup(reason) {
     if (this.closed) return;
     this.closed = true;
+    this.closeReason = reason || 'send failed';
     try {
       this.socket.destroy();
     } catch (_) {}
@@ -338,7 +340,7 @@ class WsPeer {
 
       if (!masked) {
         // RFC 6455: all client-to-server frames must be masked
-        this.close(1002);
+        this.close(1002, 'unmasked frame');
         return;
       }
 
@@ -355,7 +357,7 @@ class WsPeer {
       }
 
       if (payloadLen > MAX_FRAME_BYTES) {
-        this.close(1009);
+        this.close(1009, 'frame of ' + payloadLen + ' bytes is too large');
         return;
       }
 
@@ -375,7 +377,7 @@ class WsPeer {
         : Buffer.from(this.buffer.subarray(totalLen));
 
       if (opcode === 0x8) {
-        this.close(1000);
+        this.close(1000, 'peer sent a close frame');
         return;
       }
       if (opcode === 0x9) {
@@ -400,7 +402,7 @@ class WsPeer {
       } else if (opcode === 0x0 && this.fragOpcode !== 0) {
         this.fragSize += unmasked.length;
         if (this.fragSize > MAX_FRAME_BYTES) {
-          this.close(1009);
+          this.close(1009, 'message of ' + this.fragSize + '+ bytes is too large');
           return;
         }
         this.fragChunks.push(unmasked);
@@ -636,6 +638,7 @@ server.on('upgrade', (req, socket, head) => {
         }
       };
       peer.onClose = () => {
+        console.warn(`Host left its room: ${peer.closeReason}`);
         rooms.delete(roomToken);
         if (room.client && !room.client.closed) {
           room.client.sendText({ type: 'peer_left' });
@@ -677,14 +680,14 @@ const keepalive = setInterval(() => {
   for (const [, room] of rooms) {
     if (room.host && !room.host.closed) {
       if (now - room.host.lastActivityAt > DEAD_TIMEOUT_MS) {
-        room.host._cleanup();
+        room.host._cleanup('no data for 75 s');
       } else {
         room.host.ping();
       }
     }
     if (room.client && !room.client.closed) {
       if (now - room.client.lastActivityAt > DEAD_TIMEOUT_MS) {
-        room.client._cleanup();
+        room.client._cleanup('no data for 75 s');
       } else {
         room.client.ping();
       }

@@ -18,6 +18,7 @@ public static class WebViewerHost
         // Pretend restarts work (prints RESTART), so the browser viewer's reconnect can be tested
         host.RestartHandler = () => { Console.WriteLine("RESTART"); Console.Out.Flush(); return true; };
         host.SafeModeRestartHandler = () => { Console.WriteLine("RESTART:safe"); Console.Out.Flush(); return null; };
+        host.StatusChanged += text => Console.Error.WriteLine("HOST STATUS: " + text); // shows in the test log
         host.StartAsync().GetAwaiter().GetResult();
         host.SetSessionPin(args[3], name => Task.FromResult(true));
         // Report what the browser viewer sent, for the test to check
