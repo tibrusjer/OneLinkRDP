@@ -588,6 +588,12 @@ namespace SecureRdpManager
         public Func<bool> RestartHandler { get; set; }
 
         /// <summary>
+        /// Restarts the PC in Safe Mode with networking (one boot). Same rules as <see cref="RestartHandler"/>.
+        /// Returns null on success, otherwise the reason it failed.
+        /// </summary>
+        public Func<string> SafeModeRestartHandler { get; set; }
+
+        /// <summary>
         /// Installs a virtual monitor (VirtualDisplay.Install) for a PC without one. Set by unattended access, whose
         /// helper runs with the rights a driver install needs. Returns null on success, otherwise the reason.
         /// </summary>
@@ -1118,7 +1124,7 @@ namespace SecureRdpManager
                         else if (cmd == RemoteControlCommand.QualityHD) _quality = StreamQuality.HD;
                         else if (cmd == RemoteControlCommand.RequestKeyframe) _keyframeRequested = true;
                         else if (_inputPaused && (cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention ||
-                                                  cmd == RemoteControlCommand.RestartHost))
+                                                  cmd == RemoteControlCommand.RestartHost || cmd == RemoteControlCommand.RestartHostSafeMode))
                         {
                             // Paused by the person at this PC: no input of any kind.
                         }
@@ -1148,6 +1154,23 @@ namespace SecureRdpManager
                                 try { ok = restart(); } catch { ok = false; }
                                 notice = ok ? "Restarting now. OneLink reconnects when the PC is back." : "Windows refused to restart the PC.";
                                 RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
+                            }
+                            await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.RestartHostSafeMode)
+                        {
+                            Func<string> restart = SafeModeRestartHandler;
+                            string notice;
+                            if (restart == null || _sessionKind != CredentialKind.UnattendedPassword)
+                                notice = "This PC can only be restarted in Safe Mode in a session opened with its unattended access password.";
+                            else
+                            {
+                                string error;
+                                try { error = restart(); } catch (Exception ex) { error = ex.Message; }
+                                notice = error == null
+                                    ? "Restarting in Safe Mode with networking. OneLink reconnects when the PC is back. The restart after that goes back to normal Windows."
+                                    : error;
+                                RaiseStatus(error == null ? "Partner restarted this PC in Safe Mode." : "Partner asked for a Safe Mode restart: " + error);
                             }
                             await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
                         }
@@ -1349,7 +1372,7 @@ namespace SecureRdpManager
                 try
                 {
                     if (_ws != null && _ws.State == WebSocketState.Open)
-                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                        await _ws.SendAsync(new ArraySegment<byte>(reply), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
                     _session = cipher;
                 }
                 finally
@@ -1449,7 +1472,7 @@ namespace SecureRdpManager
                 if (session != null && _ws != null && _ws.State == WebSocketState.Open)
                 {
                     byte[] marker = session.EncryptPacket(RemotePacketType.DirectSwitch, new byte[0]);
-                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(marker), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
                     _directSend = true;
                 }
             }
@@ -2217,12 +2240,17 @@ namespace SecureRdpManager
             }
         }
 
+        // The token only cancels waiting for our turn to send. It is never passed to ClientWebSocket.SendAsync:
+        // cancelling a send in progress aborts the whole relay connection (the relay sees a TCP reset and drops
+        // this host from its room, so the next viewer gets "host not online"). That happened whenever a session
+        // ended while a screen update was being sent.
         private async Task SendEncryptedAsync(RemotePacketType type, byte[] payload, CancellationToken token)
         {
             if (_ws == null || _ws.State != WebSocketState.Open) return;
             await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
+                if (token.IsCancellationRequested) return; // e.g. a screen update for a session that just ended
                 // Encrypt under the send lock so sequence numbers reach the wire in order.
                 E2ESessionCipher session = _session;
                 if (session == null) return;
@@ -2231,7 +2259,7 @@ namespace SecureRdpManager
                 if (_directSend && direct != null)
                     await DirectLink.WriteFrameAsync(direct, encrypted, token).ConfigureAwait(false);
                 else if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(encrypted), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -2246,7 +2274,7 @@ namespace SecureRdpManager
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Binary, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -2262,7 +2290,7 @@ namespace SecureRdpManager
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
-                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
+                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {

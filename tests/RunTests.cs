@@ -1245,7 +1245,18 @@ public static class TestRunner
             if (!string.IsNullOrEmpty(secret)) v._ws.Options.SetRequestHeader("X-Relay-Secret", secret);
             string err;
             string norm = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
-            await v._ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, "client", RemoteProtocol.DeriveRelayRoomToken(partnerId)), System.Threading.CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await v._ws.ConnectAsync(RelayHelper.BuildWsEndpoint(norm, "client", RemoteProtocol.DeriveRelayRoomToken(partnerId)), System.Threading.CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // ClientWebSocket says only "Unable to connect"; the inner exception has the HTTP status
+                string why = ex.Message;
+                for (Exception inner = ex.InnerException; inner != null; inner = inner.InnerException) why += " / " + inner.Message;
+                v.Dispose();
+                throw new System.IO.IOException("Viewer could not join the relay room: " + why, ex);
+            }
             return v;
         }
 
@@ -2003,12 +2014,12 @@ public static class TestRunner
             // Restart: only unattended-password sessions may restart the PC (they can reconnect afterwards)
             int restarts = 0;
             host.RestartHandler = () => { Interlocked.Increment(ref restarts); return true; };
-            Func<string, string> askRestart = cred =>
+            Func<string, byte, string> askRestartCmd = (cred, cmd) =>
             {
                 string notice = null;
                 RunViewerLogin(relayUrl, secret, partnerId, cred, (v, c) =>
                 {
-                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { RemoteControlCommand.RestartHost })).GetAwaiter().GetResult();
+                    v.SendAsync(c.EncryptPacket(RemotePacketType.ControlCommand, new byte[] { cmd })).GetAwaiter().GetResult();
                     for (int i = 0; i < 200 && notice == null; i++)
                     {
                         byte[] m = v.ReceiveBinaryAsync(5000).GetAwaiter().GetResult();
@@ -2020,11 +2031,23 @@ public static class TestRunner
                 });
                 return notice ?? "none";
             };
+            Func<string, string> askRestart = cred => askRestartCmd(cred, RemoteControlCommand.RestartHost);
             host.SetSessionPin("739412", name => Task.FromResult(true));
             string pinNotice = askRestart("739412");
             Assert(restarts == 0 && pinNotice.Contains("unattended access password"), "A PIN session can't restart the PC (" + pinNotice + ")");
             string pwNotice = askRestart("Garden#2026");
             Assert(restarts == 1 && pwNotice.StartsWith("Restarting"), "An unattended session restarts the PC and is told so (" + pwNotice + ")");
+            // Safe Mode restart: same rule; a failure reason from Windows reaches the viewer
+            int safeRestarts = 0;
+            string safeError = null;
+            host.SafeModeRestartHandler = () => { Interlocked.Increment(ref safeRestarts); return safeError; };
+            string safePin = askRestartCmd("739412", RemoteControlCommand.RestartHostSafeMode);
+            Assert(safeRestarts == 0 && safePin.Contains("unattended access password"), "A PIN session can't restart the PC in Safe Mode (" + safePin + ")");
+            string safePw = askRestartCmd("Garden#2026", RemoteControlCommand.RestartHostSafeMode);
+            Assert(safeRestarts == 1 && restarts == 1 && safePw.StartsWith("Restarting in Safe Mode"), "An unattended session restarts the PC in Safe Mode and is told so (" + safePw + ")");
+            safeError = "Windows refused to turn on Safe Mode (bcdedit exit code 1).";
+            string safeFail = askRestartCmd("Garden#2026", RemoteControlCommand.RestartHostSafeMode);
+            Assert(safeFail == safeError, "The viewer hears why a Safe Mode restart failed (" + safeFail + ")");
             host.ClearSessionPin();
             Assert(hostGot == "Hei! Kan du se skjermen?", "Host receives the viewer's chat message (" + (hostGot ?? "null") + ")");
             Assert(viewerGot == "Ja, takk \u2764", "Viewer receives the host's chat reply (" + (viewerGot ?? "null") + ")");

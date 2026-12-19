@@ -115,6 +115,8 @@ namespace SecureRdpManager
         /// <summary>Open / close a command prompt on the host (unattended-password sessions only, runs as the signed-in user).</summary>
         public const byte ShellOpen = 0x26;
         public const byte ShellClose = 0x27;
+        /// <summary>Restart the remote PC in Safe Mode with networking, for one boot (unattended-password sessions only).</summary>
+        public const byte RestartHostSafeMode = 0x29;
         /// <summary>Install a virtual monitor on a host that has none (unattended-password sessions only).</summary>
         public const byte AddVirtualDisplay = 0x28;
     }

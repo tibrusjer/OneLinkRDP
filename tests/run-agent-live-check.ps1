@@ -20,7 +20,7 @@ Write-Host "run-tests exit: $testsExit"
 Write-Host "== compile AgentLiveCheck"
 $net = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 & "$net\csc.exe" /nologo /target:exe /platform:x64 "/r:$net\System.Numerics.dll" "/r:$net\System.Drawing.dll" "/r:$net\System.Runtime.Serialization.dll" "/r:$net\System.Web.Extensions.dll" "/r:$net\System.Xml.dll" "/r:$net\System.Core.dll" "/out:$src\dist\AgentLiveCheck.exe" `
-  src\AppVersion.cs src\Models.cs src\RelayHelper.cs src\Spake2.cs src\RemoteProtocol.cs src\ScreenCapture.cs src\VideoCodec.cs src\AudioStream.cs src\DirectConnection.cs src\Gamepad.cs src\ScreenHostEngine.cs src\HostAgent.cs src\UnattendedAccess.cs src\ConnectionLog.cs src\Totp.cs src\WakeOnLan.cs src\SystemInfo.cs src\Annotation.cs src\RemoteShell.cs src\RemoteTransfer.cs tests\AgentLiveCheck.cs
+  src\AppVersion.cs src\Models.cs src\RelayHelper.cs src\Spake2.cs src\RemoteProtocol.cs src\ScreenCapture.cs src\VideoCodec.cs src\AudioStream.cs src\DirectConnection.cs src\Gamepad.cs src\ScreenHostEngine.cs src\HostAgent.cs src\UnattendedAccess.cs src\SafeModeRestart.cs src\VirtualDisplay.cs src\ConnectionLog.cs src\Totp.cs src\WakeOnLan.cs src\SystemInfo.cs src\Annotation.cs src\RemoteShell.cs src\RemoteTransfer.cs tests\AgentLiveCheck.cs
 if ($LASTEXITCODE -ne 0) { throw "AgentLiveCheck compile failed" }
 
 # Local relay so the test doesn't depend on the internet relay
