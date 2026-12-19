@@ -484,10 +484,11 @@ namespace SecureRdpManager
                     KillAgent();
                 }
 
-                // Normally only while someone is signed in. With unattended access on, also at the sign-in screen.
+                // Normally only while someone is signed in. With unattended access on, also at the sign-in screen,
+                // and while a closed Remote Desktop session waits (its OneLink window hosts this screen through us).
                 IntPtr userToken;
                 if (WTSQueryUserToken(console, out userToken)) CloseHandle(userToken);
-                else if (!UnattendedConfig.Exists()) return;
+                else if (!UnattendedConfig.Exists() && !WindowsSessions.AnyDisconnected(console)) return;
 
                 try
                 {
