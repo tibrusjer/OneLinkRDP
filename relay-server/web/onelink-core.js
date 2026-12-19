@@ -213,7 +213,7 @@
   const T = { AuthHello: 1, AuthResult: 2, ScreenFrame: 3, MouseEvent: 4, KeyEvent: 5, ControlCommand: 6, Disconnect: 7, ClipboardText: 8, FileOffer: 9, FileChunk: 10, FileComplete: 11, FileCancel: 12,
     ScreenUpdate: 13, MonitorList: 14, ChatMessage: 32, HostNotice: 33, TotpRequired: 34, TotpCode: 35, SystemInfo: 37 };
   const CMD = { RequestKeyframe: 1, WinKey: 5, EnableRegionUpdates: 0x10, SelectMonitor: 0x11, SecureAttention: 0x12,
-    RestartHost: 0x20, PrivacyOn: 0x21, PrivacyOff: 0x22, RequestSystemInfo: 0x25, RestartHostSafeMode: 0x28 };
+    RestartHost: 0x20, PrivacyOn: 0x21, PrivacyOff: 0x22, RequestSystemInfo: 0x25, RestartHostSafeMode: 0x29 };
   const MOUSE = { Move: 0, LeftDown: 1, LeftUp: 2, RightDown: 3, RightUp: 4, MiddleDown: 5, MiddleUp: 6, Wheel: 7 };
 
   const dv = (u8) => new DataView(u8.buffer, u8.byteOffset, u8.byteLength);

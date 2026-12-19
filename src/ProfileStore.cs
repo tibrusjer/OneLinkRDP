@@ -35,6 +35,20 @@ namespace SecureRdpManager
         public bool? RequireConsentPrompt { get; set; }
 
         /// <summary>
+        /// True once the user ticked or cleared "Ask my permission" themselves. Before 0.0.12 the box was ticked by
+        /// default, so a saved true without this flag is the old default: a viewer with the ID and PIN gets in
+        /// without anyone at the host having to approve.
+        /// </summary>
+        [DataMember]
+        public bool? ConsentPromptSetByUser { get; set; }
+
+        /// <summary>Whether someone at this PC must approve each incoming session (off unless the user turned it on).</summary>
+        public bool AsksConsent
+        {
+            get { return RequireConsentPrompt == true && ConsentPromptSetByUser == true; }
+        }
+
+        /// <summary>
         /// false = show the first-run welcome; true = done. null (settings from before 0.0.9)
         /// means an existing user, who doesn't need the welcome.
         /// </summary>
@@ -59,7 +73,7 @@ namespace SecureRdpManager
         {
             AutoCheckUpdates = true;
             AutoStartInternetShare = true;
-            RequireConsentPrompt = true;
+            RequireConsentPrompt = false;
             UpdateFeedUrl = AppVersion.DefaultUpdateFeedUrl;
             RelayServerUrl = AppVersion.DefaultRelayUrl;
             RelaySecret = AppVersion.DefaultRelaySecret;

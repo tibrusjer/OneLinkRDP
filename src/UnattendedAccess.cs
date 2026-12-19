@@ -196,6 +196,7 @@ namespace SecureRdpManager
                 if (error == null) Log("restart-safe-mode", "The remote viewer", 0);
                 return error;
             };
+            _engine.VirtualDisplayHandler = VirtualDisplay.Install;
             _engine.UnattendedTotpSecret = config.TotpSecret;
             // The command prompt runs as the signed-in user, never as SYSTEM; at the sign-in screen there is none.
             _engine.ShellFactory = () =>

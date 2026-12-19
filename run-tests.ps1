@@ -35,10 +35,15 @@ if (-not (Test-Path (Join-Path $PSScriptRoot "dist"))) {
     (Join-Path $srcDir "Spake2.cs") `
     (Join-Path $srcDir "RemoteProtocol.cs") `
     (Join-Path $srcDir "ScreenCapture.cs") `
+    (Join-Path $srcDir "VideoCodec.cs") `
+    (Join-Path $srcDir "AudioStream.cs") `
+    (Join-Path $srcDir "DirectConnection.cs") `
+    (Join-Path $srcDir "Gamepad.cs") `
     (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "UnattendedAccess.cs") `
     (Join-Path $srcDir "SafeModeRestart.cs") `
+    (Join-Path $srcDir "VirtualDisplay.cs") `
     (Join-Path $srcDir "ConnectionLog.cs") `
     (Join-Path $srcDir "Totp.cs") `
     (Join-Path $srcDir "WakeOnLan.cs") `
@@ -81,10 +86,15 @@ $webHostExe = Join-Path $PSScriptRoot "dist\WebViewerHost.exe"
     (Join-Path $srcDir "Spake2.cs") `
     (Join-Path $srcDir "RemoteProtocol.cs") `
     (Join-Path $srcDir "ScreenCapture.cs") `
+    (Join-Path $srcDir "VideoCodec.cs") `
+    (Join-Path $srcDir "AudioStream.cs") `
+    (Join-Path $srcDir "DirectConnection.cs") `
+    (Join-Path $srcDir "Gamepad.cs") `
     (Join-Path $srcDir "ScreenHostEngine.cs") `
     (Join-Path $srcDir "HostAgent.cs") `
     (Join-Path $srcDir "UnattendedAccess.cs") `
     (Join-Path $srcDir "SafeModeRestart.cs") `
+    (Join-Path $srcDir "VirtualDisplay.cs") `
     (Join-Path $srcDir "ConnectionLog.cs") `
     (Join-Path $srcDir "Totp.cs") `
     (Join-Path $srcDir "WakeOnLan.cs") `

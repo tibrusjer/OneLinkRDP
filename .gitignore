@@ -15,3 +15,4 @@ Desktop.ini
 
 # Self-hosted relay settings (may hold your relay secret)
 relay-server/.env
+mono_crash.*

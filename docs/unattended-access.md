@@ -100,7 +100,7 @@ couldn't reconnect after a restart.
 
 ### Restart in Safe Mode
 
-**More > Restart the partner PC in Safe Mode and reconnect** (`ControlCommand 0x28`, same password-only rule)
+**More > Restart the partner PC in Safe Mode and reconnect** (`ControlCommand 0x29`, same password-only rule)
 restarts the remote PC in *Safe Mode with networking*, which helps remove a driver or program that breaks
 normal Windows. The SYSTEM agent (`src/SafeModeRestart.cs`):
 

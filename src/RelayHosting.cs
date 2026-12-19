@@ -255,6 +255,34 @@ namespace SecureRdpManager
             catch { return null; }
         }
 
+        /// <summary>
+        /// True when https://host:port/health answers with this relay's certificate (pin). Used through the public
+        /// address to see which router port really reaches the relay: a manual forward or DMZ on the router can make
+        /// a UPnP forward look fine while nothing gets through. Needs a router that supports hairpin connections.
+        /// </summary>
+        public static bool ProbeRelayHealth(string host, int port, string pin, int timeoutMs)
+        {
+            if (string.IsNullOrEmpty(host) || port <= 0) return false;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                var req = (HttpWebRequest)WebRequest.Create("https://" + host + ":" + port + "/health");
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.UserAgent = "OneLink";
+                bool pinMatched = pin == null;
+                req.ServerCertificateValidationCallback = (sender, cert, chain, errors) =>
+                {
+                    if (cert != null && pin != null && string.Equals(RelayHelper.CertificatePin(cert), pin, StringComparison.OrdinalIgnoreCase)) pinMatched = true;
+                    return pinMatched;
+                };
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var r = new StreamReader(resp.GetResponseStream()))
+                    return pinMatched && resp.StatusCode == HttpStatusCode.OK && r.ReadToEnd().Contains("\"ok\"");
+            }
+            catch { return false; }
+        }
+
         /// <summary>Public IPv4 address as seen from the internet, from api.ipify.org. Null if that fails.</summary>
         public static string LookUpPublicIPv4()
         {

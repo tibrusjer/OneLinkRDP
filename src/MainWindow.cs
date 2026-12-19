@@ -523,9 +523,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             hStack.Children.Add(_copyIdPinBtn);
 
             _consentCheck = UiTheme.CreateCheckBox("Ask my permission before allowing remote control");
-            _consentCheck.IsChecked = !_settings.RequireConsentPrompt.HasValue || _settings.RequireConsentPrompt.Value;
-            _consentCheck.Checked += (s, e) => { _settings.RequireConsentPrompt = true; _settingsStore.Save(_settings); };
-            _consentCheck.Unchecked += (s, e) => { _settings.RequireConsentPrompt = false; _settingsStore.Save(_settings); };
+            _consentCheck.IsChecked = _settings.AsksConsent;
+            _consentCheck.Checked += (s, e) => { _settings.RequireConsentPrompt = true; _settings.ConsentPromptSetByUser = true; _settingsStore.Save(_settings); };
+            _consentCheck.Unchecked += (s, e) => { _settings.RequireConsentPrompt = false; _settings.ConsentPromptSetByUser = true; _settingsStore.Save(_settings); };
             hStack.Children.Add(_consentCheck);
 
             // Opt-in helper service: lets the partner see and use admin (UAC) prompts and the lock screen.
@@ -822,7 +822,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 var tcs = new TaskCompletionSource<bool>();
                 var op = Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    bool requireConsent = !_settings.RequireConsentPrompt.HasValue || _settings.RequireConsentPrompt.Value;
+                    bool requireConsent = _settings.AsksConsent;
                     if (!requireConsent)
                     {
                         tcs.TrySetResult(true);
@@ -1396,13 +1396,19 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             try
             {
+                // While this PC hosts a relay, the partner may still be on the relay in Settings (for example
+                // OneLink's own), so try that one too, with its own secret.
+                bool hosting = _hostedRelay != null && _hostedRelay.IsRunning;
+                string fallbackUrl = hosting ? GetSavedRelayUrl() : RelayHelper.FallbackFor(GetEffectiveRelayUrl());
+                string fallbackSecret = hosting ? GetSavedRelaySecret() : GetEffectiveRelaySecret();
                 var viewer = new RemoteViewerWindow(
                     GetEffectiveRelayUrl(),
-                    RelayHelper.FallbackFor(GetEffectiveRelayUrl()),
+                    fallbackUrl,
                     GetEffectiveRelaySecret(),
                     partnerId,
                     pin,
-                    Environment.MachineName);
+                    Environment.MachineName,
+                    fallbackSecret);
                 bool isPassword = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.UnattendedPassword;
                 bool remember = isPassword && _rememberPasswordCheck.IsChecked == true;
                 DateTime? connectedAt = null;
@@ -1942,6 +1948,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             rStack.Children.Add(shareActions);
             stack.Children.Add(relayCard);
             stack.Children.Add(BuildHostRelayCard());
+            stack.Children.Add(BuildVirtualDisplayCard());
 
             var updCard = UiTheme.CreateCard("App Updates (Current: v" + AppVersion.Current + ")", "Checks GitHub Releases over HTTPS + TLS 1.2 and verifies SHA-256 before updating.");
             var uStack = (StackPanel)updCard.Child;
@@ -2146,6 +2153,35 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
         // ---- HOST A RELAY ON THIS PC ----
 
+        /// <summary>Settings card that installs a virtual monitor, for PCs that run without one.</summary>
+        private UIElement BuildVirtualDisplayCard()
+        {
+            var card = UiTheme.CreateCard("Virtual Screen",
+                "For a PC without a monitor: Windows draws no desktop there, so a partner sees only black. A virtual screen fixes that. " +
+                "It installs the free, signed Virtual Display Driver (acts like a 1080p monitor; remove it in Device Manager > Display adapters).");
+            var st = (StackPanel)card.Child;
+            bool installed = VirtualDisplay.IsInstalled();
+            var btn = UiTheme.CreatePrimaryButton(installed ? "Virtual Screen Installed" : "Add a Virtual Screen");
+            btn.HorizontalAlignment = HorizontalAlignment.Left;
+            btn.IsEnabled = !installed;
+            var status = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
+                Text = "Partners with this PC's unattended access password can also add it from their viewer (More)." };
+            btn.Click += async (s, e) =>
+            {
+                btn.IsEnabled = false;
+                status.Text = "Installing the virtual screen (Windows asks for permission)...";
+                string err = await HostServiceManager.RequestVirtualDisplayAsync();
+                bool ok = err == null && VirtualDisplay.IsInstalled();
+                status.Text = ok ? "Virtual screen added." : (err ?? "Windows did not add the virtual screen.");
+                status.Foreground = ok ? UiTheme.AccentGreenText : UiTheme.AccentAmberText;
+                btn.Content = ok ? "Virtual Screen Installed" : "Add a Virtual Screen";
+                btn.IsEnabled = !ok;
+            };
+            st.Children.Add(btn);
+            st.Children.Add(status);
+            return card;
+        }
+
         private UIElement BuildHostRelayCard()
         {
             var card = UiTheme.CreateCard("Host a Relay on This PC",
@@ -2300,12 +2336,31 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 string shownAddress = address ?? publicIp;
                 // Other PCs use the router's port, which differs from the relay's when the router wouldn't forward that one.
                 int publicPort = fwd.Forwarded ? fwd.ExternalPort : port;
+                // The router may have refused our own port because a manual forward (or DMZ) already holds it. Check
+                // through the public address which port really reaches this relay, so a manual forward wins and a
+                // UPnP forward that the router swallows is never put in the setup code.
+                string probeHost = address ?? publicIp;
+                bool reachedOwnPort = false;
+                if (probeHost != null && fwd.Forwarded && fwd.ExternalPort != port)
+                {
+                    string pin = _hostedRelayPin;
+                    int alt = fwd.ExternalPort;
+                    bool ownWorks = await Task.Run(() => RelayHosting.ProbeRelayHealth(probeHost, port, pin, 5000));
+                    if (ownWorks)
+                    {
+                        await Task.Run(() => RelayHosting.TryRemovePortForward(alt));
+                        fwd.ExternalPort = port;
+                        publicPort = port;
+                        reachedOwnPort = true;
+                    }
+                }
                 _hostedRelayExternalPort = fwd.Forwarded ? fwd.ExternalPort : 0;
                 _hostedRelayPublicUrl = shownAddress != null ? RelayHosting.BuildRelayUrl(shownAddress, publicPort, _hostedRelayPin) : null;
 
                 string lan = RelayHosting.GetLanIPv4() ?? "this PC";
                 string routerNote = fwd.Forwarded
-                    ? (publicPort == port ? "Router: port " + port + " forwarded automatically."
+                    ? (reachedOwnPort ? "Router: port " + port + " reaches this relay (forwarded in your router's settings)."
+                       : publicPort == port ? "Router: port " + port + " forwarded automatically."
                                           : "Router: port " + port + " is taken on your router, so it forwards port " + publicPort + " to this relay instead.") +
                       (fwd.Problem != null ? " " + fwd.Problem : "")
                     : "Router: " + (fwd.Problem ?? "automatic port forwarding didn't work.") + " In your router's settings, forward TCP port " + port + " to " + lan + ".";
