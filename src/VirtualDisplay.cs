@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
+using System.Security.AccessControl;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using Microsoft.Win32;
 
 namespace SecureRdpManager
@@ -59,10 +61,16 @@ namespace SecureRdpManager
         public static string Install()
         {
             if (IsInstalled()) return null;
-            string dir = Path.Combine(Path.GetTempPath(), "OneLinkVirtualDisplay-" + Guid.NewGuid().ToString("N"));
+            // Unpack and run from a folder only administrators and SYSTEM can write to, so no program running as
+            // the user can swap a file between the checksum check and the install.
+            // (Windows\Temp: users may create entries there but not delete or rename other people's.)
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp",
+                "OneLinkVirtualDisplay-" + Guid.NewGuid().ToString("N"));
+            var addedCerts = new X509Certificate2Collection();
+            bool ok = false;
             try
             {
-                Directory.CreateDirectory(dir);
+                CreateAdminOnlyDirectory(dir);
                 string nefZip = Path.Combine(dir, "nefcon.zip");
                 string vddZip = Path.Combine(dir, "vdd.zip");
                 string err = Download(NefconUrl, NefconSha256, nefZip) ?? Download(DriverUrl, DriverSha256, vddZip);
@@ -76,13 +84,19 @@ namespace SecureRdpManager
                 string nefcon = Path.Combine(dir, Environment.Is64BitOperatingSystem ? "x64" : "x86", "nefconw.exe");
                 if (!File.Exists(inf) || !File.Exists(cat) || !File.Exists(nefcon)) return "The driver download is incomplete.";
 
-                // Trust the driver's publisher so Windows installs it without asking (as the driver's own script does).
+                // Trust the driver's publisher so Windows installs it without asking. Only the signing certificate
+                // itself (not the CAs above it) goes into Trusted Publishers, and it comes out again if the install fails.
                 var certs = new X509Certificate2Collection();
                 certs.Import(File.ReadAllBytes(cat));
                 using (var store = new X509Store(StoreName.TrustedPublisher, StoreLocation.LocalMachine))
                 {
                     store.Open(OpenFlags.ReadWrite);
-                    foreach (X509Certificate2 c in certs) store.Add(c);
+                    foreach (X509Certificate2 c in PublisherCertificates(certs))
+                    {
+                        if (store.Certificates.Find(X509FindType.FindByThumbprint, c.Thumbprint, false).Count > 0) continue;
+                        store.Add(c);
+                        addedCerts.Add(c);
+                    }
                 }
 
                 // The driver reads its monitor list from C:\VirtualDisplayDriver\vdd_settings.xml; keep an existing one.
@@ -96,7 +110,7 @@ namespace SecureRdpManager
 
                 int code = Run(nefcon, "install \"" + inf + "\" \"" + HardwareId + "\"", dir, 120000);
                 for (int i = 0; i < 20 && !IsInstalled(); i++) System.Threading.Thread.Sleep(500);
-                if (IsInstalled()) return null;
+                if (IsInstalled()) { ok = true; return null; }
                 return code == 0 ? "Windows did not add the virtual screen." : "Installing the virtual screen driver failed (code " + code + ").";
             }
             catch (Exception ex)
@@ -105,8 +119,50 @@ namespace SecureRdpManager
             }
             finally
             {
+                if (!ok && addedCerts.Count > 0)
+                {
+                    try
+                    {
+                        using (var store = new X509Store(StoreName.TrustedPublisher, StoreLocation.LocalMachine))
+                        {
+                            store.Open(OpenFlags.ReadWrite);
+                            foreach (X509Certificate2 c in addedCerts) store.Remove(c);
+                        }
+                    }
+                    catch { }
+                }
                 try { Directory.Delete(dir, true); } catch { }
             }
+        }
+
+        /// <summary>The end-entity (code signing) certificates of a signature: those that are not a CA.</summary>
+        internal static System.Collections.Generic.List<X509Certificate2> PublisherCertificates(X509Certificate2Collection certs)
+        {
+            var list = new System.Collections.Generic.List<X509Certificate2>();
+            foreach (X509Certificate2 c in certs)
+            {
+                bool isCa = false;
+                foreach (X509Extension ext in c.Extensions)
+                {
+                    var bc = ext as X509BasicConstraintsExtension;
+                    if (bc != null && bc.CertificateAuthority) isCa = true;
+                }
+                if (!isCa && !string.Equals(c.Subject, c.Issuer, StringComparison.Ordinal)) list.Add(c);
+            }
+            return list;
+        }
+
+        private static void CreateAdminOnlyDirectory(string dir)
+        {
+            var sec = new DirectorySecurity();
+            sec.SetAccessRuleProtection(true, false);
+            var inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            if (Directory.Exists(dir)) throw new IOException("The install folder already exists.");
+            Directory.CreateDirectory(dir, sec);
         }
 
         internal static bool HashMatches(byte[] data, string sha256Hex)
