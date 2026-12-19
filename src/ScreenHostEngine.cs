@@ -1683,6 +1683,24 @@ namespace SecureRdpManager
         }
 
         /// <summary>Sleeps until the token is cancelled or the time passes. A token whose source was already disposed counts as cancelled.</summary>
+
+        /// <summary>
+        /// After a few seconds without any picture, tells the viewer once why its window stays black. The usual
+        /// causes are a PC that someone used with Windows Remote Desktop (its own screen is then disconnected),
+        /// a PC with no monitor turned on, or the screen being off or asleep.
+        /// </summary>
+        private void MaybeSendNoPictureNotice(ref bool sent, System.Diagnostics.Stopwatch sinceImage, string problem, CancellationToken token)
+        {
+            if (sent || sinceImage.ElapsedMilliseconds < 5000) return;
+            sent = true;
+            string why = string.IsNullOrWhiteSpace(problem) ? "" : " (" + problem.Trim().TrimEnd('.') + ")";
+            string notice = "The partner PC can't capture its screen right now" + why + ". If Windows Remote Desktop was used on it, " +
+                "its own screen is disconnected: sign in at that PC, or use Ctrl+Alt+Del. A PC without a monitor needs one turned on, or a dummy display plug.";
+            try { SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).GetAwaiter().GetResult(); }
+            catch { }
+            RaiseStatus("No screen picture to send" + why + ".");
+        }
+
         private static bool WaitCancelled(CancellationToken token, int ms)
         {
             if (token.IsCancellationRequested) return true;
@@ -1720,6 +1738,10 @@ namespace SecureRdpManager
             bool haveImage = false;
             int failures = 0;
             var sinceSend = System.Diagnostics.Stopwatch.StartNew();
+            // Tell the viewer when no picture comes, instead of leaving it on a black window.
+            var sinceImage = System.Diagnostics.Stopwatch.StartNew();
+            bool noPictureNoticeSent = false;
+            string captureProblem = null;
 
             try
             {
@@ -1743,6 +1765,8 @@ namespace SecureRdpManager
                         capturer = ScreenCapturerFactory.Create(wantMonitor, out err);
                         if (capturer == null)
                         {
+                            captureProblem = err;
+                            MaybeSendNoPictureNotice(ref noPictureNoticeSent, sinceImage, captureProblem, sessionToken);
                             // Secure desktop (UAC / lock screen) or a mode change in progress: retry shortly
                             if (WaitCancelled(streamToken, 500)) break;
                             continue;
@@ -1770,12 +1794,19 @@ namespace SecureRdpManager
                     }
                     if (st == CaptureStatus.Failed)
                     {
+                        captureProblem = "screen capture failed";
+                        MaybeSendNoPictureNotice(ref noPictureNoticeSent, sinceImage, captureProblem, sessionToken);
                         if (WaitCancelled(streamToken, 100)) break;
                         continue;
                     }
                     failures = 0;
                     if (st == CaptureStatus.Frame) haveImage = true;
-                    if (!haveImage) continue;
+                    if (!haveImage)
+                    {
+                        MaybeSendNoPictureNotice(ref noPictureNoticeSent, sinceImage, captureProblem ?? "Windows isn't drawing this PC's screen", sessionToken);
+                        continue;
+                    }
+                    sinceImage.Restart();
 
                     List<PixelRect> dirty = tracker.TakeDirtyRects();
                     bool cursorMoved = !cursor.SameAs(sentCursor);

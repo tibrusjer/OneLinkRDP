@@ -1098,6 +1098,7 @@ namespace SecureRdpManager
                     var noticeOp = Dispatcher.BeginInvoke(new Action(() =>
                     {
                         if (restarting) UpdateOverlay("Remote PC is restarting", "OneLink reconnects automatically when it's back. This usually takes 1-3 minutes.");
+                        else if (notice.StartsWith("The partner PC can't capture its screen", StringComparison.Ordinal)) UpdateOverlay("No picture from the partner PC", notice);
                         else ShowHostNotice(notice);
                     }));
                     if (noticeOp == null) return;
