@@ -45,6 +45,100 @@ namespace SecureRdpManager
         public static readonly Brush BtnSecondaryHover = Brush("#30415A");
         public static readonly Brush BtnSecondaryBorder = Brush("#364761");
 
+        /// <summary>
+        /// App-wide styles that can't be set per control in code: slim dark scrollbars (rounded thumb, no arrow buttons)
+        /// for every ScrollViewer, list and text box, instead of the light Windows default.
+        /// </summary>
+        public static void ApplyAppResources(Application app)
+        {
+            const string xaml = @"
+<ResourceDictionary xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                    xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+  <Style x:Key='OneLinkScrollThumb' TargetType='Thumb'>
+    <Setter Property='OverridesDefaultStyle' Value='True'/>
+    <Setter Property='IsTabStop' Value='False'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Thumb'>
+          <Border x:Name='Bar' CornerRadius='4' Background='#3A4B66' Margin='2'/>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Bar' Property='Background' Value='#52668A'/></Trigger>
+            <Trigger Property='IsDragging' Value='True'><Setter TargetName='Bar' Property='Background' Value='#3B82F6'/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style x:Key='OneLinkScrollPage' TargetType='RepeatButton'>
+    <Setter Property='OverridesDefaultStyle' Value='True'/>
+    <Setter Property='IsTabStop' Value='False'/>
+    <Setter Property='Focusable' Value='False'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='RepeatButton'><Border Background='Transparent'/></ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style TargetType='ScrollBar'>
+    <Setter Property='OverridesDefaultStyle' Value='True'/>
+    <Setter Property='Background' Value='Transparent'/>
+    <Setter Property='Width' Value='10'/>
+    <Setter Property='MinWidth' Value='10'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='ScrollBar'>
+          <Border Background='{TemplateBinding Background}' CornerRadius='5'>
+            <Track x:Name='PART_Track' IsDirectionReversed='True'>
+              <Track.DecreaseRepeatButton><RepeatButton Style='{StaticResource OneLinkScrollPage}' Command='ScrollBar.PageUpCommand'/></Track.DecreaseRepeatButton>
+              <Track.Thumb><Thumb Style='{StaticResource OneLinkScrollThumb}' MinHeight='24'/></Track.Thumb>
+              <Track.IncreaseRepeatButton><RepeatButton Style='{StaticResource OneLinkScrollPage}' Command='ScrollBar.PageDownCommand'/></Track.IncreaseRepeatButton>
+            </Track>
+          </Border>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property='Orientation' Value='Horizontal'>
+        <Setter Property='Width' Value='Auto'/>
+        <Setter Property='MinWidth' Value='0'/>
+        <Setter Property='Height' Value='10'/>
+        <Setter Property='MinHeight' Value='10'/>
+        <Setter Property='Template'>
+          <Setter.Value>
+            <ControlTemplate TargetType='ScrollBar'>
+              <Border Background='{TemplateBinding Background}' CornerRadius='5'>
+                <Track x:Name='PART_Track' IsDirectionReversed='False'>
+                  <Track.DecreaseRepeatButton><RepeatButton Style='{StaticResource OneLinkScrollPage}' Command='ScrollBar.PageLeftCommand'/></Track.DecreaseRepeatButton>
+                  <Track.Thumb><Thumb Style='{StaticResource OneLinkScrollThumb}' MinWidth='24'/></Track.Thumb>
+                  <Track.IncreaseRepeatButton><RepeatButton Style='{StaticResource OneLinkScrollPage}' Command='ScrollBar.PageRightCommand'/></Track.IncreaseRepeatButton>
+                </Track>
+              </Border>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+  <Style TargetType='ScrollViewer'>
+    <Setter Property='Background' Value='Transparent'/>
+  </Style>
+</ResourceDictionary>";
+            try
+            {
+                var dict = (ResourceDictionary)System.Windows.Markup.XamlReader.Parse(xaml);
+                app.Resources.MergedDictionaries.Add(dict);
+            }
+            catch (Exception ex)
+            {
+                // A styling problem must never stop the app; it falls back to the Windows scrollbars.
+                System.Diagnostics.Debug.WriteLine("OneLink theme resources failed: " + ex.Message);
+                if (ThrowOnResourceError) throw;
+            }
+        }
+
+        /// <summary>The smoke test sets this so a broken style fails CI instead of being skipped quietly.</summary>
+        public static bool ThrowOnResourceError;
+
         public static SolidColorBrush Brush(string hex)
         {
             var b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);

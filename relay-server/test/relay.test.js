@@ -261,3 +261,54 @@ test('client join rate limit per IP', async (t) => {
   // No host online -> 404 for the allowed attempts, then 429.
   assert.deepStrictEqual(statuses, [404, 404, 404, 429]);
 });
+
+test('serves the browser viewer at /web/ with a strict content security policy', async (t) => {
+  const { port, child } = await startRelay({});
+  t.after(() => child.kill());
+  const page = await fetch(`http://127.0.0.1:${port}/web/`);
+  assert.strictEqual(page.status, 200);
+  assert.match(page.headers.get('content-security-policy') || '', /default-src 'none'/);
+  assert.strictEqual(page.headers.get('x-frame-options'), 'DENY');
+  assert.match(await page.text(), /OneLink Web Viewer/);
+  const js = await fetch(`http://127.0.0.1:${port}/web/onelink-core.js`);
+  assert.strictEqual(js.status, 200);
+  assert.match(js.headers.get('content-type') || '', /javascript/);
+  const redirect = await fetch(`http://127.0.0.1:${port}/web`, { redirect: 'manual' });
+  assert.strictEqual(redirect.status, 301);
+  const other = await fetch(`http://127.0.0.1:${port}/web/../server.js`);
+  assert.strictEqual(other.status, 404);
+});
+
+test('command line flags configure the relay (used by the standalone OneLinkRelay binary)', async (t) => {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const env = Object.assign({}, process.env);
+  delete env.PORT;
+  delete env.RELAY_SECRET;
+  const child = spawn(process.execPath, [SERVER_JS, '--port', String(port), '--host=127.0.0.1', '--secret', 'flag-secret'], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => child.kill());
+  let out = '';
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('relay did not start: ' + out)), 5000);
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (out.includes('Relay secret:')) { clearTimeout(timer); resolve(); }
+    });
+  });
+  assert.match(out, new RegExp(`listening on http://127\\.0\\.0\\.1:${port}`));
+  assert.match(out, /Relay secret: on/);
+  const room = crypto.randomBytes(32).toString('hex');
+  const denied = await connect(port, 'host', room, {});
+  assert.strictEqual(denied.status, 401);
+  const host = await connect(port, 'host', room, { 'X-Relay-Secret': 'flag-secret' });
+  assert.strictEqual(host.status, 101);
+  host.close();
+});
+
+test('rejects unknown command line flags', async () => {
+  const child = spawn(process.execPath, [SERVER_JS, '--not-a-setting', '1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const code = await new Promise((resolve) => child.on('exit', resolve));
+  assert.strictEqual(code, 2);
+});

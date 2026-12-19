@@ -5,6 +5,20 @@ namespace SecureRdpManager
 {
     public static class Program
     {
+        /// <summary>OneLinkRDP.exe --play file.onelinkrec (or just the file): opens the recording player alone.</summary>
+        private static int PlayRecording(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !System.IO.File.Exists(path))
+            {
+                MessageBox.Show("Recording not found:\n\n" + (path ?? ""), "OneLink recording", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return 1;
+            }
+            var app = new Application { ShutdownMode = ShutdownMode.OnLastWindowClose };
+            UiTheme.ApplyAppResources(app);
+            app.Startup += (s, e) => { if (!RecordingPlayerWindow.TryOpen(null, path)) app.Shutdown(1); };
+            return app.Run();
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -16,6 +30,11 @@ namespace SecureRdpManager
                 if (mode == "--desktop-agent") return DesktopAgent.Run(args);
                 if (mode == "--install-service") return HostServiceManager.InstallElevated();
                 if (mode == "--uninstall-service") return HostServiceManager.UninstallElevated();
+                if (mode == "--unattended-setup") return HostServiceManager.UnattendedSetupElevated(args);
+                if (mode == "--unattended-off") return HostServiceManager.UnattendedOffElevated();
+                if (mode == "--relay-firewall") return HostServiceManager.RelayFirewallElevated(args);
+                if (mode == "--play" || (args.Length == 1 && args[0].EndsWith(SessionRecordingWriter.Extension, StringComparison.OrdinalIgnoreCase)))
+                    return PlayRecording(mode == "--play" ? (args.Length > 1 ? args[1] : null) : args[0]);
             }
 
             bool smokeTest = false;
@@ -32,6 +51,8 @@ namespace SecureRdpManager
             {
                 var app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                UiTheme.ThrowOnResourceError = smokeTest;
+                UiTheme.ApplyAppResources(app);
                 if (!smokeTest)
                 {
                     app.DispatcherUnhandledException += (s, e) =>

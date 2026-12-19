@@ -34,6 +34,27 @@ namespace SecureRdpManager
         [DataMember]
         public bool? RequireConsentPrompt { get; set; }
 
+        /// <summary>
+        /// false = show the first-run welcome; true = done. null (settings from before 0.0.9)
+        /// means an existing user, who doesn't need the welcome.
+        /// </summary>
+        [DataMember]
+        public bool? WelcomeCompleted { get; set; }
+
+        /// <summary>Host a relay inside the app ("Host a Relay on This PC"); started with the app while true.</summary>
+        [DataMember]
+        public bool? SelfHostRelay { get; set; }
+
+        [DataMember]
+        public int? SelfHostPort { get; set; }
+
+        [DataMember]
+        public string SelfHostSecret { get; set; }
+
+        /// <summary>Optional host name others use to reach the hosted relay (a dynamic DNS name); empty = detect the public IP.</summary>
+        [DataMember]
+        public string SelfHostAddress { get; set; }
+
         public AppSettings()
         {
             AutoCheckUpdates = true;

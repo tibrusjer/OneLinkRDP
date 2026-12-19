@@ -30,6 +30,8 @@ namespace SecureRdpManager
     {
         bool IsRunning { get; }
         bool IsViewerConnected { get; }
+        /// <summary>The connected viewer got in with the unattended password.</summary>
+        bool IsViewerUnattended { get; }
         string ActiveRelayUrl { get; }
         string ReceiveFolder { get; }
         event Action<string> StatusChanged;
@@ -37,10 +39,25 @@ namespace SecureRdpManager
         event Action ViewerDisconnected;
         event Action<string> ClipboardTextReceived;
         event Action<FileTransferProgress> TransferProgress;
+        /// <summary>A chat message from the viewer. Raised on a background thread.</summary>
+        event Action<string> ChatReceived;
         Task StartAsync();
         Task DisconnectViewerAsync();
         void SendClipboardText(string text);
         Task SendFileAsync(string path);
+        void SendChat(string text);
+        /// <summary>Pauses (or resumes) the viewer's mouse and keyboard. The viewer keeps seeing the screen.</summary>
+        void SetInputPaused(bool paused);
+        /// <summary>Allows or blocks the shared clipboard and file transfer for this session (both allowed at each login).</summary>
+        void SetTransferPermissions(bool clipboard, bool files);
+        /// <summary>The viewer asked for privacy mode on (true) or off. Only raised for unattended sessions.</summary>
+        event Action<bool> PrivacyModeRequested;
+        /// <summary>The viewer started (true) or stopped recording the session on their PC.</summary>
+        event Action<bool> ViewerRecordingChanged;
+        /// <summary>The viewer draws on this PC's screen (desktop pixel coordinates).</summary>
+        event Action<AnnotationEvent> AnnotationReceived;
+        /// <summary>Shows a one-line notice in the viewer.</summary>
+        void SendNotice(string text);
     }
 
     public static class NativeInputAndScreen
@@ -436,13 +453,27 @@ namespace SecureRdpManager
         private readonly string _relaySecret;
         private readonly string _partnerId;
         private readonly string _roomToken;
-        private readonly BigInteger _pinScalar;
+        /// <summary>The temporary session PIN and who answers its consent prompt. Null while no PIN is set.</summary>
+        private sealed class PinCredential
+        {
+            public BigInteger Scalar;
+            public Func<string, Task<bool>> Consent;
+        }
+
+        private volatile PinCredential _pin;
         private readonly PinAttemptLimiter _pinLimiter;
-        private readonly Func<string, Task<bool>> _consentCallback;
+        // Unattended password (opt-in, set by an administrator). Its own wrong-guess limiter.
+        private readonly bool _hasUnattended;
+        private readonly BigInteger _unattendedScalar;
+        private readonly PinAttemptLimiter _unattendedLimiter;
+        // How the current viewer got in. Only set once the SPAKE2 confirmation checked out.
+        private volatile PinCredential _sessionPin;
+        private volatile CredentialKind _sessionKind;
 
         // Per-viewer session state. Only touched from the receive loop, except _session which the
         // streaming task and DisconnectViewerAsync read (encrypt-and-send happens under _sendLock).
         private RemoteHandshake _handshake;
+        private PinCredential _handshakePin;
         private volatile E2ESessionCipher _session;
 
         private CancellationTokenSource _cts;
@@ -523,6 +554,23 @@ namespace SecureRdpManager
         public event Action<string> ClipboardTextReceived;
         /// <summary>File transfer progress in either direction. Raised on a background thread.</summary>
         public event Action<FileTransferProgress> TransferProgress;
+        public event Action<string> ChatReceived;
+        public event Action<bool> PrivacyModeRequested;
+        public event Action<bool> ViewerRecordingChanged;
+        public event Action<AnnotationEvent> AnnotationReceived;
+        private bool _annotationUnsupportedSent;
+
+        /// <summary>
+        /// Starts the command prompt for a viewer. Null: a prompt as this process's user, refused when this process
+        /// is SYSTEM. The unattended host sets it to start cmd.exe as the signed-in user (null result = nobody signed in).
+        /// </summary>
+        public Func<IRemoteShell> ShellFactory { get; set; }
+        private readonly object _shellLock = new object();
+        private IRemoteShell _shell;
+        private Task _shellSendChain = Task.FromResult(true);
+        public bool IsShellOpen { get { lock (_shellLock) return _shell != null; } }
+        /// <summary>A viewer used a wrong PIN or password. Raised on a background thread.</summary>
+        public event Action<CredentialKind> WrongCredential;
 
         public bool IsRunning { get; private set; }
         public string ActiveRelayUrl { get { return _relayWsUrl; } }
@@ -533,6 +581,56 @@ namespace SecureRdpManager
         /// </summary>
         public Func<bool> SecureAttentionHandler { get; set; }
 
+        /// <summary>
+        /// Restarts the PC. Only the unattended host sets it, and it's only used for viewers who got in with the
+        /// unattended password, since they can reconnect after the restart and PIN viewers can't.
+        /// </summary>
+        public Func<bool> RestartHandler { get; set; }
+
+        private volatile bool _inputPaused;
+        private volatile bool _clipboardBlocked;
+        private volatile bool _filesBlocked;
+
+        /// <summary>Optional second factor for unattended-password sessions (RFC 6238 secret). Null = off.</summary>
+        public byte[] UnattendedTotpSecret { get; set; }
+        private bool _awaitingTotp;
+        private string _pendingViewerName;
+        private long _lastTotpStep = -1;
+
+        public bool InputPaused { get { return _inputPaused; } }
+
+        public bool ClipboardAllowed { get { return !_clipboardBlocked; } }
+        public bool FilesAllowed { get { return !_filesBlocked; } }
+
+        public void SetTransferPermissions(bool clipboard, bool files)
+        {
+            bool changed = _clipboardBlocked == clipboard || _filesBlocked == files;
+            _clipboardBlocked = !clipboard;
+            _filesBlocked = !files;
+            if (!changed) return;
+            if (!files) _transfers.CancelAll("The person at the partner PC turned off file transfer.", true);
+            SendNotice("The person at the partner PC " + (clipboard && files ? "allowed clipboard sync and file transfer." :
+                !clipboard && !files ? "turned off clipboard sync and file transfer." :
+                clipboard ? "allowed clipboard sync and turned off file transfer." : "turned off clipboard sync and allowed file transfer."));
+        }
+
+        public void SetInputPaused(bool paused)
+        {
+            if (_inputPaused == paused) return;
+            _inputPaused = paused;
+            if (paused) CloseShell("The person at the partner PC paused your control, so the command prompt was closed.");
+            if (!_viewerAuthenticated || _cts == null) return;
+            byte[] notice = Encoding.UTF8.GetBytes(paused
+                ? "The person at the partner PC paused your mouse and keyboard. You can still see the screen."
+                : "The person at the partner PC gave you back mouse and keyboard control.");
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.HostNotice, notice, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
         public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback)
             : this(relayUrl, partnerId, sessionPin, relaySecret, consentCallback, null, null)
         {
@@ -542,6 +640,16 @@ namespace SecureRdpManager
         /// <param name="fileAccessScope">Optional wrapper for file-system calls (see FileTransferManager.FileAccessScope).</param>
         public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback,
             string receiveFolder, Func<IDisposable> fileAccessScope)
+            : this(relayUrl, partnerId, sessionPin, relaySecret, consentCallback, receiveFolder, fileAccessScope, null)
+        {
+            if (sessionPin == null) throw new ArgumentNullException("sessionPin");
+        }
+
+        /// <param name="sessionPin">Temporary PIN, or null to start without one (see <see cref="SetSessionPin"/>).</param>
+        /// <param name="unattendedScalar">From <see cref="RemoteHandshake.DeriveUnattendedScalar"/>: lets viewers in with the
+        /// unattended password and without a consent prompt. Null = PIN only.</param>
+        public ScreenHostEngine(string relayUrl, string partnerId, string sessionPin, string relaySecret, Func<string, Task<bool>> consentCallback,
+            string receiveFolder, Func<IDisposable> fileAccessScope, BigInteger? unattendedScalar)
         {
             string err;
             _relayWsUrl = RelayHelper.NormalizeAndValidateRelayUrl(relayUrl, out err);
@@ -550,30 +658,98 @@ namespace SecureRdpManager
             _partnerId = RemoteProtocol.FormatPartnerId(partnerId);
             _roomToken = RemoteProtocol.DeriveRelayRoomToken(partnerId);
             _relaySecret = (relaySecret ?? "").Trim();
-            _pinScalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin);
+            if (sessionPin != null)
+                _pin = new PinCredential { Scalar = RemoteHandshake.DerivePinScalar(partnerId, sessionPin), Consent = consentCallback };
             _pinLimiter = new PinAttemptLimiter();
-            _consentCallback = consentCallback;
             AllowDirect = true;
             StreamScreen = true;
             AllowUpnp = true;
+            _hasUnattended = unattendedScalar.HasValue;
+            if (_hasUnattended) _unattendedScalar = unattendedScalar.Value;
+            _unattendedLimiter = new PinAttemptLimiter();
             _transfers = new FileTransferManager(string.IsNullOrEmpty(receiveFolder) ? FileTransferManager.DefaultReceiveFolder() : receiveFolder, SendEncryptedAsync);
             _transfers.FileAccessScope = fileAccessScope;
             _transfers.Progress += p => { var h = TransferProgress; if (h != null) h(p); };
         }
 
         public bool IsViewerConnected { get { return _viewerAuthenticated; } }
-        public string ReceiveFolder { get { return _transfers.ReceiveFolder; } }
+
+        /// <summary>True when the connected viewer got in with the unattended password (no consent prompt).</summary>
+        public bool IsViewerUnattended { get { return _viewerAuthenticated && _sessionKind == CredentialKind.UnattendedPassword; } }
+
+        public string PartnerId { get { return _partnerId; } }
+        public bool HasSessionPin { get { return _pin != null; } }
+        public bool HasUnattendedPassword { get { return _hasUnattended; } }
+
+        /// <summary>
+        /// Sets (or replaces) the temporary session PIN. A viewer who got in with the previous PIN is disconnected,
+        /// just as a new PIN does without the helper.
+        /// </summary>
+        public void SetSessionPin(string sessionPin, Func<string, Task<bool>> consentCallback)
+        {
+            var cred = new PinCredential { Scalar = RemoteHandshake.DerivePinScalar(_partnerId, sessionPin), Consent = consentCallback };
+            PinCredential old = _pin;
+            _pin = cred;
+            if (old != null) DisconnectIfUsing(old);
+        }
+
+        /// <summary>Removes the session PIN (the OneLink window stopped sharing). Unattended viewers stay connected.</summary>
+        public void ClearSessionPin()
+        {
+            PinCredential old = _pin;
+            _pin = null;
+            if (old != null) DisconnectIfUsing(old);
+        }
+
+        private void DisconnectIfUsing(PinCredential cred)
+        {
+            if (_sessionPin == cred)
+            {
+                var unused = DisconnectViewerAsync();
+            }
+        }
+        public string ReceiveFolder
+        {
+            get { return _transfers.ReceiveFolder; }
+            set { _transfers.ReceiveFolder = value; }
+        }
 
         /// <summary>Sends text copied on this PC to the connected viewer's clipboard.</summary>
         public void SendClipboardText(string text)
         {
-            if (!_viewerAuthenticated || string.IsNullOrEmpty(text) || _cts == null) return;
+            if (!_viewerAuthenticated || string.IsNullOrEmpty(text) || _cts == null || _clipboardBlocked) return;
             byte[] payload = TransferCodec.EncodeClipboardText(text);
             if (payload.Length > TransferCodec.MaxClipboardBytes) return;
             var token = _cts.Token;
             var unused = Task.Run(async () =>
             {
                 try { await SendEncryptedAsync(RemotePacketType.ClipboardText, payload, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        public void SendNotice(string text)
+        {
+            if (!_viewerAuthenticated || _cts == null || string.IsNullOrEmpty(text)) return;
+            byte[] payload = Encoding.UTF8.GetBytes(text.Length > 300 ? text.Substring(0, 300) : text);
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.HostNotice, payload, token).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        /// <summary>Sends a chat message to the connected viewer.</summary>
+        public void SendChat(string text)
+        {
+            if (!_viewerAuthenticated || _cts == null) return;
+            byte[] payload;
+            try { payload = ChatCodec.Encode(text); } catch (ArgumentException) { return; }
+            var token = _cts.Token;
+            var unused = Task.Run(async () =>
+            {
+                try { await SendEncryptedAsync(RemotePacketType.ChatMessage, payload, token).ConfigureAwait(false); }
                 catch { }
             });
         }
@@ -731,11 +907,27 @@ namespace SecureRdpManager
                 if (string.IsNullOrWhiteSpace(viewerName)) viewerName = "Remote Viewer";
                 if (viewerName.Length > 64) viewerName = viewerName.Substring(0, 64);
 
-                bool approved = true;
-                if (_consentCallback != null)
+                // PIN sessions ask the person at this PC (if they turned that on). Unattended-password sessions
+                // don't: nobody may be there, which is the point of unattended access.
+                if (_awaitingTotp) return; // already asked for the code
+                if (_sessionKind == CredentialKind.UnattendedPassword && UnattendedTotpSecret != null)
                 {
-                    try { approved = await _consentCallback(viewerName).ConfigureAwait(false); }
-                    catch { approved = false; }
+                    _awaitingTotp = true;
+                    _pendingViewerName = viewerName;
+                    await SendEncryptedAsync(RemotePacketType.TotpRequired, new byte[0], token).ConfigureAwait(false);
+                    return;
+                }
+
+                bool approved = true;
+                PinCredential pinCred = _sessionPin;
+                if (_sessionKind == CredentialKind.SessionPin)
+                {
+                    if (pinCred == null || pinCred != _pin) approved = false; // PIN changed or removed meanwhile
+                    else if (pinCred.Consent != null)
+                    {
+                        try { approved = await pinCred.Consent(viewerName).ConfigureAwait(false); }
+                        catch { approved = false; }
+                    }
                 }
 
                 if (!approved)
@@ -746,17 +938,44 @@ namespace SecureRdpManager
                     return;
                 }
 
-                _viewerAuthenticated = true;
-                byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
-                await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
-                RaiseStatus("Remote control active (" + viewerName + ")");
-                RaiseViewerConnected(viewerName);
-                StartStreaming(token);
+                await CompleteLoginAsync(viewerName, token).ConfigureAwait(false);
+                return;
+            }
+
+            if (type == RemotePacketType.TotpCode && _awaitingTotp && !_viewerAuthenticated)
+            {
+                _awaitingTotp = false;
+                string code = payload.Length <= 16 ? Encoding.ASCII.GetString(payload) : "";
+                byte[] secret = UnattendedTotpSecret;
+                long step = secret == null ? -1 : Totp.Verify(secret, code, DateTime.UtcNow);
+                if (step < 0 || step <= _lastTotpStep) // wrong, or a code that was already used
+                {
+                    TimeSpan lockout = _unattendedLimiter.RecordFailure();
+                    var wrong = WrongCredential;
+                    if (wrong != null) { try { wrong(CredentialKind.UnattendedPassword); } catch { } }
+                    RaiseStatus("Blocked connection attempt (wrong authenticator code)" +
+                        (lockout > TimeSpan.Zero ? ". New attempts locked for " + (int)Math.Ceiling(lockout.TotalSeconds) + " s." : "."));
+                    await SendEncryptedAsync(RemotePacketType.AuthResult, BuildAuthResultPayload(false, "Wrong authenticator code."), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"auth_failed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+                _lastTotpStep = step;
+                _unattendedLimiter.RecordSuccess();
+                await CompleteLoginAsync(_pendingViewerName ?? "Remote Viewer", token).ConfigureAwait(false);
                 return;
             }
 
             if (!_viewerAuthenticated)
                 return;
+
+            if (type == RemotePacketType.FileOffer && _filesBlocked)
+            {
+                uint offerId; long offerSize; string offerName;
+                if (TransferCodec.TryDecodeFileOffer(payload, out offerId, out offerSize, out offerName))
+                    await SendEncryptedAsync(RemotePacketType.FileCancel, TransferCodec.EncodeFileCancel(offerId, TransferCodec.CancelByReceiver,
+                        "The person at the partner PC turned off file transfer."), token).ConfigureAwait(false);
+                return;
+            }
 
             if (_transfers.HandlePacket(type, payload))
                 return;
@@ -796,7 +1015,62 @@ namespace SecureRdpManager
                     }
                     break;
 
+                case RemotePacketType.ChatMessage:
+                    string chatText;
+                    if (ChatCodec.TryDecode(payload, out chatText))
+                    {
+                        var chat = ChatReceived;
+                        if (chat != null) chat(chatText);
+                    }
+                    break;
+
+                case RemotePacketType.ShellInput:
+                {
+                    IRemoteShell sh;
+                    lock (_shellLock) sh = _shell;
+                    if (sh != null && !_inputPaused && payload.Length <= PipeShell.MaxLineChars * 4)
+                        sh.WriteLine(Encoding.UTF8.GetString(payload));
+                    break;
+                }
+
+                case RemotePacketType.Annotation:
+                {
+                    AnnotationOp aop; uint color; List<ushort> pts;
+                    if (!AnnotationCodec.TryDecode(payload, out aop, out color, out pts)) break;
+                    var draw = AnnotationReceived;
+                    if (draw == null)
+                    {
+                        if (!_annotationUnsupportedSent)
+                        {
+                            _annotationUnsupportedSent = true;
+                            SendNotice("Drawing needs OneLink to be open on the partner PC.");
+                        }
+                        break;
+                    }
+                    List<MonitorDescriptor> mons = _monitors;
+                    if (mons == null) { try { mons = ScreenCapturerFactory.ListMonitors(); } catch { mons = null; } }
+                    int sel = _selectedMonitor;
+                    MonitorDescriptor mon = null;
+                    if (mons != null && mons.Count > 0)
+                    {
+                        mon = sel >= 0 && sel < mons.Count ? mons[sel] : mons[0];
+                        if (!_regionMode) foreach (var m in mons) if (m.IsPrimary) mon = m;
+                    }
+                    if (mon == null) break;
+                    var evt = new AnnotationEvent { Op = aop, Color = color };
+                    for (int i = 0; i + 1 < pts.Count; i += 2)
+                    {
+                        int px, py;
+                        AnnotationCodec.ToPixels(pts[i], pts[i + 1], mon, out px, out py);
+                        evt.Points.Add(px);
+                        evt.Points.Add(py);
+                    }
+                    try { draw(evt); } catch { }
+                    break;
+                }
+
                 case RemotePacketType.ClipboardText:
+                    if (_clipboardBlocked) break;
                     string clipText;
                     if (TransferCodec.TryDecodeClipboardText(payload, out clipText) && clipText.Length > 0)
                     {
@@ -806,6 +1080,7 @@ namespace SecureRdpManager
                     break;
 
                 case RemotePacketType.MouseEvent:
+                    if (_inputPaused) break;
                     RemoteMouseAction act;
                     ushort nx, ny;
                     int wheel;
@@ -821,6 +1096,7 @@ namespace SecureRdpManager
                     break;
 
                 case RemotePacketType.KeyEvent:
+                    if (_inputPaused) break;
                     bool isUp;
                     ushort vk;
                     if (PacketCodec.TryDecodeKeyEvent(payload, out isUp, out vk))
@@ -835,6 +1111,11 @@ namespace SecureRdpManager
                         else if (cmd == RemoteControlCommand.QualityBalanced) _quality = StreamQuality.Balanced;
                         else if (cmd == RemoteControlCommand.QualityHD) _quality = StreamQuality.HD;
                         else if (cmd == RemoteControlCommand.RequestKeyframe) _keyframeRequested = true;
+                        else if (_inputPaused && (cmd == RemoteControlCommand.WinKey || cmd == RemoteControlCommand.SecureAttention ||
+                                                  cmd == RemoteControlCommand.RestartHost))
+                        {
+                            // Paused by the person at this PC: no input of any kind.
+                        }
                         else if (cmd == RemoteControlCommand.WinKey)
                         {
                             NativeInputAndScreen.InjectKey(false, 0x5B); // LWin down
@@ -848,6 +1129,52 @@ namespace SecureRdpManager
                             RaiseStatus(sent
                                 ? "Partner sent Ctrl+Alt+Del."
                                 : "Partner pressed Ctrl+Alt+Del, but that needs admin prompt & lock screen control turned on.");
+                        }
+                        else if (cmd == RemoteControlCommand.RestartHost)
+                        {
+                            Func<bool> restart = RestartHandler;
+                            string notice;
+                            if (restart == null || _sessionKind != CredentialKind.UnattendedPassword)
+                                notice = "This PC can only be restarted remotely in a session opened with its unattended access password.";
+                            else
+                            {
+                                bool ok;
+                                try { ok = restart(); } catch { ok = false; }
+                                notice = ok ? "Restarting now. OneLink reconnects when the PC is back." : "Windows refused to restart the PC.";
+                                RaiseStatus(ok ? "Partner restarted this PC." : "Partner asked for a restart, but Windows refused.");
+                            }
+                            await SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.ShellOpen)
+                        {
+                            OpenShell(token);
+                        }
+                        else if (cmd == RemoteControlCommand.ShellClose)
+                        {
+                            CloseShell(null);
+                        }
+                        else if (cmd == RemoteControlCommand.RequestSystemInfo)
+                        {
+                            byte[] info = await Task.Run(() => SystemInfo.Encode(SystemInfo.Collect())).ConfigureAwait(false);
+                            await SendEncryptedAsync(RemotePacketType.SystemInfo, info, token).ConfigureAwait(false);
+                        }
+                        else if (cmd == RemoteControlCommand.RecordingStarted || cmd == RemoteControlCommand.RecordingStopped)
+                        {
+                            bool on = cmd == RemoteControlCommand.RecordingStarted;
+                            RaiseStatus(on ? "The partner started recording this session." : "The partner stopped recording this session.");
+                            var rec = ViewerRecordingChanged;
+                            if (rec != null) { try { rec(on); } catch { } }
+                        }
+                        else if (cmd == RemoteControlCommand.PrivacyOn || cmd == RemoteControlCommand.PrivacyOff)
+                        {
+                            bool on = cmd == RemoteControlCommand.PrivacyOn;
+                            var privacy = PrivacyModeRequested;
+                            if (on && _sessionKind != CredentialKind.UnattendedPassword)
+                                SendNotice("Privacy mode is only available in sessions opened with the PC's unattended access password.");
+                            else if (privacy == null)
+                                SendNotice(on ? "Privacy mode needs OneLink to be open on the partner PC." : null);
+                            else
+                                privacy(on);
                         }
                         else if (cmd == RemoteControlCommand.EnableRegionUpdates && !_regionMode)
                         {
@@ -925,19 +1252,34 @@ namespace SecureRdpManager
                 return;
             }
 
-            if (hsType == HandshakeMessageType.ViewerShare)
+            if (hsType == HandshakeMessageType.ViewerShare || hsType == HandshakeMessageType.ViewerSharePassword)
             {
+                bool unattended = hsType == HandshakeMessageType.ViewerSharePassword;
+                PinCredential pin = _pin;
+                if (unattended ? !_hasUnattended : pin == null)
+                {
+                    RaiseStatus(unattended
+                        ? "Blocked a connection attempt with a password: unattended access isn't turned on."
+                        : "Blocked a connection attempt with a PIN: this PC isn't sharing with a PIN right now.");
+                    await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.CredentialNotAvailable, 0), token).ConfigureAwait(false);
+                    await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
+                    return;
+                }
+
                 TimeSpan remaining;
-                if (_pinLimiter.IsLockedOut(out remaining))
+                if ((unattended ? _unattendedLimiter : _pinLimiter).IsLockedOut(out remaining))
                 {
                     int secs = (int)Math.Ceiling(remaining.TotalSeconds);
-                    RaiseStatus("Blocked a connection attempt — too many wrong PINs (locked for " + secs + " s).");
+                    RaiseStatus("Blocked a connection attempt — too many wrong " + (unattended ? "passwords" : "PINs") + " (locked for " + secs + " s).");
                     await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.LockedOut, secs), token).ConfigureAwait(false);
                     await SendControlTextAsync("{\"type\":\"local_closed\"}", token).ConfigureAwait(false);
                     return;
                 }
 
-                var hs = RemoteHandshake.ForHost(_partnerId, _pinScalar);
+                var hs = unattended
+                    ? RemoteHandshake.ForHost(_partnerId, _unattendedScalar, CredentialKind.UnattendedPassword)
+                    : RemoteHandshake.ForHost(_partnerId, pin.Scalar, CredentialKind.SessionPin);
+                _handshakePin = unattended ? null : pin;
                 byte[] reply;
                 if (!hs.TryHandleViewerShare(body, out reply))
                 {
@@ -956,20 +1298,30 @@ namespace SecureRdpManager
                 _handshake = null;
                 byte[] reply;
                 E2ESessionCipher cipher;
+                bool unattended = hs.Kind == CredentialKind.UnattendedPassword;
+                PinAttemptLimiter limiter = unattended ? _unattendedLimiter : _pinLimiter;
+                string what = unattended ? "wrong unattended password" : "wrong Session PIN";
                 if (!hs.TryHandleViewerConfirm(body, out reply, out cipher))
                 {
-                    TimeSpan lockout = _pinLimiter.RecordFailure();
+                    TimeSpan lockout = limiter.RecordFailure();
+                    var wrong = WrongCredential;
+                    if (wrong != null) { try { wrong(hs.Kind); } catch { } }
                     int secs = (int)Math.Ceiling(lockout.TotalSeconds);
                     RaiseStatus(secs > 0
-                        ? "Blocked connection attempt (wrong Session PIN). New attempts locked for " + secs + " s."
-                        : "Blocked connection attempt (wrong Session PIN).");
+                        ? "Blocked connection attempt (" + what + "). New attempts locked for " + secs + " s."
+                        : "Blocked connection attempt (" + what + ").");
                     await SendRawAsync(RemoteHandshake.EncodeError(HandshakeErrorCode.WrongPin, secs), token).ConfigureAwait(false);
                     // Tells the relay to count a failed attempt for this room/IP and drop the viewer.
                     await SendControlTextAsync("{\"type\":\"auth_failed\"}", token).ConfigureAwait(false);
                     return;
                 }
 
-                _pinLimiter.RecordSuccess();
+                // With an authenticator code still to come, the password alone doesn't clear earlier failures,
+                // or someone who knows the password could guess codes forever.
+                if (!(unattended && UnattendedTotpSecret != null)) limiter.RecordSuccess();
+                _sessionKind = hs.Kind;
+                _sessionPin = unattended ? null : _handshakePin;
+                _handshakePin = null;
                 await _sendLock.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
@@ -1125,6 +1477,100 @@ namespace SecureRdpManager
             if (upnp != null) { var unused = upnp.RemoveAsync(); }
         }
 
+        private async Task CompleteLoginAsync(string viewerName, CancellationToken token)
+        {
+            _inputPaused = false; // every session starts with control (the session bar starts as "Pause control")
+            _clipboardBlocked = false;
+            _filesBlocked = false;
+            _annotationUnsupportedSent = false;
+            _viewerAuthenticated = true;
+            byte[] okMsg = BuildAuthResultPayload(true, Environment.MachineName);
+            await SendEncryptedAsync(RemotePacketType.AuthResult, okMsg, token).ConfigureAwait(false);
+            RaiseStatus("Remote control active (" + viewerName + (_sessionKind == CredentialKind.UnattendedPassword ? ", unattended" : "") + ")");
+            RaiseViewerConnected(viewerName);
+            // Lets the viewer wake this PC later (Wake-on-LAN); older viewers ignore unknown packets.
+            byte[] macs = WakeOnLan.EncodeList(WakeOnLan.GetLocalMacs());
+            if (macs.Length > 0)
+            {
+                try { await SendEncryptedAsync(RemotePacketType.HostMacAddresses, macs, token).ConfigureAwait(false); } catch { }
+            }
+            StartStreaming(token);
+        }
+
+        private void OpenShell(CancellationToken token)
+        {
+            string refusal = null;
+            if (_sessionKind != CredentialKind.UnattendedPassword)
+                refusal = "The command prompt is only available in sessions opened with the PC's unattended access password.";
+            else if (_inputPaused)
+                refusal = "The person at the partner PC paused your control.";
+            if (refusal == null)
+            {
+                lock (_shellLock) { if (_shell != null) return; } // already open
+                IRemoteShell shell = null;
+                try
+                {
+                    Func<IRemoteShell> factory = ShellFactory;
+                    if (factory != null) shell = factory();
+                    else if (!PipeShell.RunningAsSystem()) shell = PipeShell.StartAsCurrentUser();
+                    if (shell == null) refusal = "Nobody is signed in to the partner PC, so there is no user to run the command prompt as.";
+                }
+                catch (Exception ex)
+                {
+                    refusal = "Could not start the command prompt: " + ex.Message;
+                }
+                if (shell != null)
+                {
+                    IRemoteShell opened = shell;
+                    opened.Output += text => QueueShellPacket(RemotePacketType.ShellOutput, text, token);
+                    opened.Exited += code =>
+                    {
+                        bool mine;
+                        lock (_shellLock) { mine = _shell == opened; if (mine) _shell = null; }
+                        if (mine) QueueShellPacket(RemotePacketType.ShellClosed, "The command prompt ended (exit code " + code + ").", token);
+                        try { opened.Dispose(); } catch { }
+                    };
+                    lock (_shellLock) _shell = opened;
+                    RaiseStatus("The partner opened a command prompt on this PC.");
+                    return;
+                }
+            }
+            QueueShellPacket(RemotePacketType.ShellClosed, refusal, token);
+        }
+
+        /// <summary>Closes the command prompt; tells the viewer why when <paramref name="reason"/> is set.</summary>
+        private void CloseShell(string reason)
+        {
+            IRemoteShell sh;
+            lock (_shellLock) { sh = _shell; _shell = null; }
+            if (sh == null) return;
+            try { sh.Dispose(); } catch { }
+            RaiseStatus("The partner's command prompt was closed.");
+            CancellationTokenSource cts = _cts;
+            if (reason != null && cts != null && _viewerAuthenticated) QueueShellPacket(RemotePacketType.ShellClosed, reason, cts.Token);
+        }
+
+        /// <summary>Shell packets go out strictly in order (output chunks must not overtake each other).</summary>
+        private void QueueShellPacket(RemotePacketType type, string text, CancellationToken token)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            byte[] payload = Encoding.UTF8.GetBytes(text);
+            lock (_shellLock)
+            {
+                _shellSendChain = _shellSendChain.ContinueWith(async t =>
+                {
+                    if (token.IsCancellationRequested || !_viewerAuthenticated) return;
+                    for (int off = 0; off < payload.Length; off += 16384)
+                    {
+                        int n = Math.Min(16384, payload.Length - off);
+                        byte[] part = new byte[n];
+                        Buffer.BlockCopy(payload, off, part, 0, n);
+                        try { await SendEncryptedAsync(type, part, token).ConfigureAwait(false); } catch { return; }
+                    }
+                }, TaskScheduler.Default).Unwrap();
+            }
+        }
+
         private void ResetViewerSession()
         {
             CloseDirect();
@@ -1132,7 +1578,12 @@ namespace SecureRdpManager
             _pads = null;
             _padsFailed = false;
             if (pads != null) { try { pads.Dispose(); } catch { } }
+            CloseShell(null);
+            _awaitingTotp = false;
+            _pendingViewerName = null;
             _handshake = null;
+            _handshakePin = null;
+            _sessionPin = null;
             var old = _session;
             _session = null;
             // Keys are wiped when the next session replaces them; disposing here could race a send in flight.

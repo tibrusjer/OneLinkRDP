@@ -23,7 +23,7 @@ namespace SecureRdpManager
         public const string DisplayName = "OneLink Remote Access Helper";
         private const string Description =
             "Lets OneLink remote sessions you allow see and use admin (UAC) prompts and the lock screen. " +
-            "Only active while OneLink is open and sharing.";
+            "Only active while OneLink is open and sharing, unless unattended access is turned on.";
 
         private const string PolicyKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
         private const string OurKey = @"SOFTWARE\OneLink";
@@ -34,6 +34,9 @@ namespace SecureRdpManager
         public const int ExitCopyFailed = 11;
         public const int ExitScFailed = 12;
         public const int ExitStartFailed = 13;
+        public const int ExitCancelled = 14;
+        public const int ExitConfigFailed = 15;
+        public const int ExitBadArguments = 16;
 
         public static string InstallDir
         {
@@ -81,6 +84,52 @@ namespace SecureRdpManager
             return RunElevatedAsync("--uninstall-service");
         }
 
+        /// <summary>
+        /// Turns on unattended access, or changes its password: runs this exe elevated, which asks for the password
+        /// itself, saves it, and installs or updates the helper. Returns null on success, "Cancelled." if the user
+        /// backed out.
+        /// </summary>
+        public static Task<string> RequestUnattendedSetupAsync(string partnerId, string relayUrl, string relaySecret)
+        {
+            return RunElevatedAsync("--unattended-setup " + RemoteProtocol.NormalizeDigits(partnerId) + " " +
+                ToArg(relayUrl) + " " + ToArg(relaySecret));
+        }
+
+        public static Task<string> RequestUnattendedOffAsync()
+        {
+            return RunElevatedAsync("--unattended-off");
+        }
+
+        /// <summary>Adds the Windows Firewall rule that lets other PCs reach the relay hosted in this app (UAC prompt).</summary>
+        public static Task<string> RequestRelayFirewallAsync(int port)
+        {
+            return RunElevatedAsync("--relay-firewall " + port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>Elevated: "--relay-firewall port" adds or replaces the rule for this exe and port.</summary>
+        public static int RelayFirewallElevated(string[] args)
+        {
+            if (!IsAdmin()) return ExitNotAdmin;
+            int port;
+            if (args.Length < 2 || !int.TryParse(args[1], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) ||
+                port < 1 || port > 65535)
+                return ExitBadArguments;
+            string self = Process.GetCurrentProcess().MainModule.FileName;
+            return RelayHosting.AddFirewallRuleElevated(port, self) == 0 ? ExitOk : ExitConfigFailed;
+        }
+
+        // Base64 so URLs and secrets survive the command line unchanged ("-" stands for empty).
+        private static string ToArg(string value)
+        {
+            return string.IsNullOrEmpty(value) ? "-" : Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value));
+        }
+
+        private static string FromArg(string arg)
+        {
+            if (string.IsNullOrEmpty(arg) || arg == "-") return "";
+            return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(arg));
+        }
+
         private static Task<string> RunElevatedAsync(string arg)
         {
             return Task.Run(() =>
@@ -92,7 +141,7 @@ namespace SecureRdpManager
                     using (Process p = Process.Start(psi))
                     {
                         if (p == null) return "Could not start the installer.";
-                        if (!p.WaitForExit(120000)) return "The installer did not finish in time.";
+                        if (!p.WaitForExit(600000)) return "The installer did not finish in time.";
                         switch (p.ExitCode)
                         {
                             case ExitOk: return null;
@@ -100,6 +149,9 @@ namespace SecureRdpManager
                             case ExitCopyFailed: return "Could not copy OneLink to " + InstallDir + ".";
                             case ExitScFailed: return "Windows refused to register the service.";
                             case ExitStartFailed: return "The service was installed but did not start.";
+                            case ExitCancelled: return "Cancelled.";
+                            case ExitConfigFailed: return arg.StartsWith("--relay-firewall") ? "Windows Firewall refused the rule." : "Could not save the unattended access settings.";
+                            case ExitBadArguments: return "OneLink passed the helper invalid settings.";
                             default: return "The installer failed (code " + p.ExitCode + ").";
                         }
                     }
@@ -171,10 +223,69 @@ namespace SecureRdpManager
             return ExitOk;
         }
 
+        /// <summary>Elevated: "--unattended-setup partnerId relayB64 secretB64".</summary>
+        public static int UnattendedSetupElevated(string[] args)
+        {
+            if (!IsAdmin()) return ExitNotAdmin;
+            string partnerId, relayUrl, relaySecret;
+            try
+            {
+                partnerId = args[1];
+                relayUrl = FromArg(args[2]);
+                relaySecret = args.Length > 3 ? FromArg(args[3]) : "";
+            }
+            catch { return ExitBadArguments; }
+
+            UnattendedConfig existing = UnattendedConfig.TryLoad();
+            byte[] totp;
+            string password = UnattendedSetupWindow.Ask(partnerId, existing != null,
+                existing != null && RemoteProtocol.NormalizeDigits(existing.PartnerId) == RemoteProtocol.NormalizeDigits(partnerId) ? existing.TotpSecret : null,
+                out totp);
+            if (password == null) return ExitCancelled;
+
+            try
+            {
+                UnattendedConfig cfg = UnattendedConfig.Create(partnerId, relayUrl, relaySecret, password);
+                cfg.TotpSecret = totp;
+                cfg.Save();
+            }
+            catch (ArgumentException) { return ExitBadArguments; }
+            catch { return ExitConfigFailed; }
+
+            // Installs the helper if needed (or updates it to this version) and restarts it, so the agent loads
+            // the new password and starts hosting.
+            int rc = InstallElevated();
+            if (rc != ExitOk && rc != ExitStartFailed) UnattendedConfig.Delete(); // don't leave a password without a helper
+            return rc;
+        }
+
+        /// <summary>Elevated: "--unattended-off". Keeps the helper for UAC prompts and the lock screen.</summary>
+        public static int UnattendedOffElevated()
+        {
+            if (!IsAdmin()) return ExitNotAdmin;
+            UnattendedConfig.Delete();
+            if (IsInstalled())
+            {
+                StopService();
+                try
+                {
+                    using (var sc = new ServiceController(ServiceName))
+                    {
+                        sc.Start();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+                    }
+                }
+                catch { return ExitStartFailed; }
+            }
+            return ExitOk;
+        }
+
         public static int UninstallElevated()
         {
             if (!IsAdmin()) return ExitNotAdmin;
             StopService();
+            UnattendedConfig.Delete(); // no helper, no unattended access
+            try { File.Delete(ConnectionLog.UnattendedLogPath); } catch { } // so the folder can go too
             if (IsInstalled() && Sc("delete " + ServiceName) != 0) return ExitScFailed;
             RestoreSoftwareSas();
 
@@ -358,9 +469,10 @@ namespace SecureRdpManager
                     KillAgent();
                 }
 
+                // Normally only while someone is signed in. With unattended access on, also at the sign-in screen.
                 IntPtr userToken;
-                if (!WTSQueryUserToken(console, out userToken)) return; // nobody signed in yet
-                CloseHandle(userToken);
+                if (WTSQueryUserToken(console, out userToken)) CloseHandle(userToken);
+                else if (!UnattendedConfig.Exists()) return;
 
                 try
                 {

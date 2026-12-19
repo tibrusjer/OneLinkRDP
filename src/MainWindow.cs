@@ -10,7 +10,7 @@ using System.Windows.Media;
 
 namespace SecureRdpManager
 {
-    public class MainWindow : Window
+    public partial class MainWindow : Window
     {
         private readonly ProfileStore _store;
         private readonly AppSettingsStore _settingsStore;
@@ -22,6 +22,9 @@ namespace SecureRdpManager
         private IRemoteHost _screenHost;
         private TextBlock _elevatedStatusText;
         private Button _elevatedToggleBtn;
+        private Button _unattendedSetupBtn;
+        private Button _unattendedOffBtn;
+        private TextBlock _unattendedStatusText;
         private string _elevatedNote;
         private HostSessionBar _sessionBar;
         private ClipboardWatcher _hostClipboard;
@@ -64,6 +67,17 @@ namespace SecureRdpManager
         private TextBox _partnerIdInput;
         private TextBox _partnerPinInput;
         private TextBlock _connectHintText;
+        private HostChatWindow _hostChat;
+        private PrivacyMode _privacy;
+        private AnnotationOverlay _annotation;
+        private DateTime _hostSessionStartUtc;
+        private bool _hostSessionLogged;
+        private string _hostViewerName;
+        private readonly AddressBookStore _addressBookStore = new AddressBookStore();
+        private List<AddressBookEntry> _addressBook;
+        private StackPanel _addressBookPanel;
+        private TextBlock _addressBookEmptyText;
+        private CheckBox _rememberPasswordCheck;
 
         // Home — Bottom Quick Info
         private TextBlock _homeFooterHint;
@@ -96,6 +110,15 @@ namespace SecureRdpManager
         private TextBox _settingsRelaySecretBox;
         private CheckBox _autoStartShareCheck;
         private TextBlock _relaySettingsStatusText;
+        private TextBlock _relayModeText;
+        private EmbeddedRelayServer _hostedRelay;
+        private string _hostedRelayPin;
+        private string _hostedRelayPublicUrl;
+        private int _hostedRelayExternalPort;
+        private TextBox _hostRelayPortBox, _hostRelayAddressBox;
+        private Button _hostRelayBtn, _hostRelayCopyBtn;
+        private TextBlock _hostRelayStatusText;
+        private bool _hostRelayBusy;
         private TextBox _updateFeedBox;
         private CheckBox _autoUpdateCheck;
         private TextBlock _updateStatusText;
@@ -137,6 +160,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             if (!RemoteProtocol.IsValidPartnerId(_settings.PartnerId))
             {
                 _settings.PartnerId = RemoteProtocol.GeneratePartnerId();
+                // A brand-new Partner ID means OneLink has never run for this user: welcome them.
+                if (_settings.WelcomeCompleted != true)
+                    _settings.WelcomeCompleted = false;
                 _settingsStore.Save(_settings);
             }
             _myPartnerId = RemoteProtocol.FormatPartnerId(_settings.PartnerId);
@@ -156,6 +182,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             RdpConfigBuilder.CleanupStaleTempFiles();
             BuildLayout();
             SwitchView(0);
+            if (_smokeTestMode) ShowWelcome(); // lay out the welcome screen in the smoke test too
             RefreshRdpReadiness();
             BindProfileList(0);
             UpdateHostPills(false, "Connecting...");
@@ -176,6 +203,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 StopHostAutoLoop();
                 CloseSessionBar();
                 if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+                if (_hostedRelay != null) { _hostedRelay.Dispose(); _hostedRelay = null; }
                 _discovery.Dispose();
                 RdpConfigBuilder.CleanupStaleTempFiles();
             };
@@ -184,9 +212,18 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 Loaded += (s, e) =>
                 {
+                    InstallInfo.SyncInstalledVersion(AppVersion.Current);
+                    if (_settings.WelcomeCompleted == false)
+                        ShowWelcome();
+
                     if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(GetEffectiveUpdateFeedUrl()))
                         CheckForUpdatesAsync(false);
 
+                    if (_settings.SelfHostRelay == true)
+                    {
+                        var unused = StartupWithHostedRelayAsync();
+                        return;
+                    }
                     bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
                     if (autoShare && !string.IsNullOrWhiteSpace(GetEffectiveRelayUrl()))
                         StartHostAutoLoop();
@@ -286,6 +323,11 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _topNetPill.Margin = new Thickness(0, 0, 8, 0);
             rightTools.Children.Add(_topNetPill);
 
+            var helpBtn = UiTheme.CreateGhostButton("Help");
+            helpBtn.ToolTip = "Show the welcome guide again";
+            helpBtn.Click += (s, e) => ShowWelcome();
+            rightTools.Children.Add(helpBtn);
+
             var updBtn = UiTheme.CreateGhostButton("Updates");
             updBtn.Click += (s, e) => CheckForUpdatesAsync(true);
             rightTools.Children.Add(updBtn);
@@ -366,6 +408,12 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             Grid.SetRow(footer, 3);
             root.Children.Add(footer);
 
+            // ---- FIRST-RUN WELCOME (covers everything while shown) ----
+            _welcomeOverlay = BuildWelcomeOverlay();
+            Grid.SetRow(_welcomeOverlay, 0);
+            Grid.SetRowSpan(_welcomeOverlay, 4);
+            root.Children.Add(_welcomeOverlay);
+
             Content = root;
         }
 
@@ -418,7 +466,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             hStack.Children.Add(new TextBlock
             {
-                Text = "Give your Partner ID and temporary PIN to the person connecting to this PC.",
+                Text = "Give these two numbers to someone you trust so they can see and control this PC. The PIN changes every time OneLink starts.",
                 FontSize = 12.5,
                 Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
@@ -462,6 +510,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             pinWrap.Margin = new Thickness(0, 12, 0, 0);
             hStack.Children.Add(pinWrap);
 
+            _hostGuide = BuildHostGuide();
+            _hostGuide.Margin = new Thickness(0, 14, 0, 0);
+            hStack.Children.Add(_hostGuide);
+
             // Big Copy ID & PIN button
             _copyIdPinBtn = UiTheme.CreatePrimaryButton("Copy ID & Password");
             _copyIdPinBtn.FontSize = 14.5;
@@ -494,6 +546,33 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             };
             elevRow.Children.Add(_elevatedStatusText);
             hStack.Children.Add(elevRow);
+
+            // Unattended access: a permanent password that works with nobody at the PC, even after a restart.
+            var unRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var unButtons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _unattendedOffBtn = UiTheme.CreateSecondaryButton("Turn off");
+            _unattendedOffBtn.Padding = new Thickness(10, 4, 10, 4);
+            _unattendedOffBtn.FontSize = 12;
+            _unattendedOffBtn.Margin = new Thickness(0, 0, 6, 0);
+            _unattendedOffBtn.Click += UnattendedOff_Click;
+            _unattendedSetupBtn = UiTheme.CreateSecondaryButton("Set up");
+            _unattendedSetupBtn.Padding = new Thickness(10, 4, 10, 4);
+            _unattendedSetupBtn.FontSize = 12;
+            _unattendedSetupBtn.Click += UnattendedSetup_Click;
+            unButtons.Children.Add(_unattendedOffBtn);
+            unButtons.Children.Add(_unattendedSetupBtn);
+            DockPanel.SetDock(unButtons, Dock.Right);
+            unRow.Children.Add(unButtons);
+            _unattendedStatusText = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            unRow.Children.Add(_unattendedStatusText);
+            hStack.Children.Add(unRow);
             RefreshElevatedHelperUi();
 
             var hostFoot = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
@@ -503,6 +582,13 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _hostToggleBtn.Click += ToggleHostSharing_Click;
             DockPanel.SetDock(_hostToggleBtn, Dock.Right);
             hostFoot.Children.Add(_hostToggleBtn);
+            var historyBtn = UiTheme.CreateGhostButton("History");
+            historyBtn.FontSize = 12;
+            historyBtn.Margin = new Thickness(0, 0, 6, 0);
+            historyBtn.ToolTip = "Who connected to this PC, and where you connected to";
+            historyBtn.Click += (s, e) => ShowConnectionHistory();
+            DockPanel.SetDock(historyBtn, Dock.Right);
+            hostFoot.Children.Add(historyBtn);
 
             _hostStatusHint = new TextBlock
             {
@@ -534,12 +620,15 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             });
             cStack.Children.Add(new TextBlock
             {
-                Text = "Enter your partner's 9-digit ID and PIN — opens their live desktop directly inside OneLink over the internet.",
+                Text = "Enter your partner's 9-digit ID and PIN to see and control their screen.",
                 FontSize = 12.5,
                 Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 16)
             });
+
+            _viewerGuide = BuildViewerGuide();
+            cStack.Children.Add(_viewerGuide);
 
             _partnerIdInput = UiTheme.CreateTextBox(18);
             _partnerIdInput.FontFamily = new FontFamily("Consolas");
@@ -553,14 +642,14 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _partnerPinInput.FontFamily = new FontFamily("Consolas");
             _partnerPinInput.Padding = new Thickness(12, 10, 12, 10);
             _partnerPinInput.KeyDown += (s, e) => { if (e.Key == Key.Enter) ConnectToPartner_Click(s, e); };
-            var pinInHint = UiTheme.CreateInputWithPlaceholder(_partnerPinInput, "6-digit Session PIN");
-            var pinInWrap = UiTheme.WrapField("Session Password (PIN)", pinInHint);
+            var pinInHint = UiTheme.CreateInputWithPlaceholder(_partnerPinInput, "6-digit Session PIN, or unattended password");
+            var pinInWrap = UiTheme.WrapField("Session PIN or password", pinInHint);
             pinInWrap.Margin = new Thickness(0, 12, 0, 0);
             cStack.Children.Add(pinInWrap);
 
             _connectHintText = new TextBlock
             {
-                Text = "Works on Windows Home & Pro • No 127.x • No 192.168 • No router setup.",
+                Text = "Works over the internet on any Windows 10 or 11 PC. No router or network setup needed.",
                 FontSize = 12,
                 Foreground = UiTheme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,
@@ -587,6 +676,50 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             Grid.SetColumn(pasteGoBtn, 2);
             cBtnGrid.Children.Add(pasteGoBtn);
             cStack.Children.Add(cBtnGrid);
+
+            _rememberPasswordCheck = UiTheme.CreateCheckBox("Remember unattended passwords on this PC");
+            _rememberPasswordCheck.Margin = new Thickness(2, 10, 0, 0);
+            _rememberPasswordCheck.IsChecked = true;
+            _rememberPasswordCheck.ToolTip = "Saved in Windows Credential Manager for your Windows account. Session PINs are never saved.";
+            cStack.Children.Add(_rememberPasswordCheck);
+
+            // Address book: favorites and recent partner PCs
+            var abHeader = new DockPanel { Margin = new Thickness(2, 14, 0, 4) };
+            var recordingsBtn = UiTheme.CreateGhostButton("Recordings");
+            recordingsBtn.FontSize = 11.5;
+            recordingsBtn.Padding = new Thickness(8, 2, 8, 2);
+            recordingsBtn.ToolTip = "Play a session you recorded (More \u25BE \u2192 Record this session in the viewer)";
+            recordingsBtn.Click += (s, e) => PickAndPlayRecording(this);
+            DockPanel.SetDock(recordingsBtn, Dock.Right);
+            abHeader.Children.Add(recordingsBtn);
+            abHeader.Children.Add(new TextBlock
+            {
+                Text = "Recent & favorites",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = UiTheme.TextMuted,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 2)
+            });
+            cStack.Children.Add(abHeader);
+            _addressBookEmptyText = new TextBlock
+            {
+                Text = "Computers you connect to show up here. Star the ones you use often.",
+                FontSize = 12,
+                Foreground = UiTheme.TextMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 0, 0, 0)
+            };
+            cStack.Children.Add(_addressBookEmptyText);
+            _addressBookPanel = new StackPanel();
+            cStack.Children.Add(new ScrollViewer
+            {
+                Content = _addressBookPanel,
+                MaxHeight = 260,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            });
+            _addressBook = _smokeTestMode ? new List<AddressBookEntry>() : _addressBookStore.Load();
+            RefreshAddressBookUi();
 
             Grid.SetColumn(ctrlCard, 2);
             twoCol.Children.Add(ctrlCard);
@@ -769,11 +902,20 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             };
             active.ViewerConnected += viewerName =>
             {
+                // Unattended sessions are logged by the helper itself (tamper-proof log in Program Files)
+                _hostSessionLogged = !active.IsViewerUnattended;
+                _hostSessionStartUtc = DateTime.UtcNow;
+                if (_hostSessionLogged) LogConnection("in", viewerName, "pin", "connected", 0);
                 var op = Dispatcher.BeginInvoke(new Action(() => ShowSessionBar(viewerName)));
                 if (op == null) return;
             };
             active.ViewerDisconnected += () =>
             {
+                if (_hostSessionLogged)
+                {
+                    _hostSessionLogged = false;
+                    LogConnection("in", _hostViewerName, "pin", "ended", (int)(DateTime.UtcNow - _hostSessionStartUtc).TotalSeconds);
+                }
                 var op = Dispatcher.BeginInvoke(new Action(CloseSessionBar));
                 if (op == null) return;
             };
@@ -782,6 +924,43 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 var op = Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_hostClipboard != null) _hostClipboard.SetFromRemote(text);
+                }));
+                if (op == null) return;
+            };
+            active.AnnotationReceived += a =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_annotation == null)
+                    {
+                        if (a.Op == AnnotationOp.Clear) return;
+                        _annotation = new AnnotationOverlay();
+                        _annotation.Show();
+                    }
+                    _annotation.Apply(a);
+                }));
+                if (op == null) return;
+            };
+            active.ViewerRecordingChanged += on =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_sessionBar != null) _sessionBar.SetRecording(on);
+                    SetStatus(on ? "The partner is recording this session." : "The partner stopped recording this session.");
+                }));
+                if (op == null) return;
+            };
+            active.PrivacyModeRequested += on =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() => SetPrivacyMode(active, on)));
+                if (op == null) return;
+            };
+            active.ChatReceived += text =>
+            {
+                var op = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    ShowHostChat(false);
+                    _hostChat.Panel.AddMessage(false, _hostViewerName ?? "Partner", text);
                 }));
                 if (op == null) return;
             };
@@ -799,7 +978,7 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             _screenHost = active;
             string hostDomain = "";
-            try { hostDomain = new Uri(active.ActiveRelayUrl).Host; } catch { hostDomain = active.ActiveRelayUrl; }
+            hostDomain = RelayDisplayName(active.ActiveRelayUrl);
 
             UpdateHostPills(true, "Ready (" + hostDomain + ")");
             _hostToggleBtn.Content = "Stop Sharing";
@@ -842,6 +1021,62 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             else
                 _elevatedStatusText.Text = "Admin prompts & lock screen: on (starts with the next sharing session).";
             _elevatedToggleBtn.Content = installed ? "Turn off" : "Turn on";
+
+            if (_unattendedStatusText == null) return;
+            bool unattended = !_smokeTestMode && UnattendedConfig.Exists();
+            _unattendedStatusText.Text = unattended
+                ? "Unattended access: on. Connect from anywhere with this PC's ID and your password, even after a restart and with OneLink closed."
+                : "Unattended access: off. Set a permanent password to reach this PC when nobody is at it.";
+            _unattendedSetupBtn.Content = unattended ? "Change password" : "Set up";
+            _unattendedOffBtn.Visibility = unattended ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private async void UnattendedSetup_Click(object sender, RoutedEventArgs e)
+        {
+            await RunUnattendedChangeAsync(() =>
+                HostServiceManager.RequestUnattendedSetupAsync(_myPartnerId, GetEffectiveRelayUrl(), GetEffectiveRelaySecret()),
+                UnattendedConfig.Exists() ? "Changed the unattended access password." : "Turned on unattended access.");
+        }
+
+        private async void UnattendedOff_Click(object sender, RoutedEventArgs e)
+        {
+            var answer = MessageBox.Show(
+                "Turn off unattended access? This PC can then only be reached with the Session PIN while OneLink is open.\n\n" +
+                "Windows will ask for administrator rights.",
+                "Unattended access", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (answer != MessageBoxResult.Yes) return;
+            await RunUnattendedChangeAsync(HostServiceManager.RequestUnattendedOffAsync, "Turned off unattended access.");
+        }
+
+        /// <summary>Runs an elevated unattended-access change. The helper restarts, so hosting is restarted around it.</summary>
+        private async Task RunUnattendedChangeAsync(Func<Task<string>> change, string doneMessage)
+        {
+            _unattendedSetupBtn.IsEnabled = false;
+            _unattendedOffBtn.IsEnabled = false;
+            _elevatedToggleBtn.IsEnabled = false;
+            bool wasSharing = _screenHost != null && _screenHost.IsRunning;
+
+            StopHostAutoLoop();
+            CloseSessionBar();
+            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+
+            string error = await change();
+            if (error == null) await Task.Delay(2500); // the helper restarts its agent
+            _elevatedNote = null;
+            _unattendedSetupBtn.IsEnabled = true;
+            _unattendedOffBtn.IsEnabled = true;
+            _elevatedToggleBtn.IsEnabled = true;
+
+            if (error != null && error != "Cancelled.")
+                MessageBox.Show(error, "Unattended access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetStatus(error == null ? doneMessage : "Unattended access: " + error);
+
+            if (wasSharing)
+            {
+                await TryStartScreenHostAsync(false);
+                StartHostAutoLoop();
+            }
+            RefreshElevatedHelperUi();
         }
 
         private async void ToggleElevatedHelper_Click(object sender, RoutedEventArgs e)
@@ -857,6 +1092,13 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                     "  • use programs running as administrator,\n" +
                     "  • see the lock screen, unlock this PC and press Ctrl+Alt+Del.\n\n" +
                     "It does nothing when OneLink is closed or sharing is stopped. Windows will ask for administrator rights.\n\nTurn it on?",
+                    "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return;
+            }
+            else if (UnattendedConfig.Exists())
+            {
+                var answer = MessageBox.Show(
+                    "Turning off the helper also turns off unattended access, so this PC can then only be reached with the Session PIN while OneLink is open.\n\nTurn it off?",
                     "Admin prompts & lock screen", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (answer != MessageBoxResult.Yes) return;
             }
@@ -889,10 +1131,66 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             RefreshElevatedHelperUi();
         }
 
+        private void SetPrivacyMode(IRemoteHost host, bool on)
+        {
+            if (!on)
+            {
+                if (_privacy != null)
+                {
+                    _privacy.Dispose();
+                    _privacy = null;
+                    host.SendNotice("Privacy mode is off. The screen on the partner PC is visible again.");
+                    SetStatus("Privacy mode off.");
+                }
+                return;
+            }
+            if (_privacy != null || !host.IsViewerConnected) return;
+            string error;
+            _privacy = PrivacyMode.TryStart(out error);
+            host.SendNotice(_privacy != null
+                ? "Privacy mode is on: the partner PC's screen is black and its own mouse and keyboard are ignored."
+                : error);
+            SetStatus(_privacy != null ? "Privacy mode on (requested by the remote viewer)." : "Privacy mode refused: " + error);
+        }
+
+        private void ShowHostChat(bool activate)
+        {
+            if (_hostChat == null)
+            {
+                _hostChat = new HostChatWindow(_hostViewerName ?? "partner");
+                _hostChat.Panel.SendRequested += text =>
+                {
+                    var host = _screenHost;
+                    if (host == null || !host.IsViewerConnected) { _hostChat.Panel.AddNotice("Nobody is connected."); return; }
+                    host.SendChat(text);
+                    _hostChat.Panel.AddMessage(true, null, ChatCodec.Clean(text));
+                };
+                _hostChat.Closed += (s, e) => _hostChat = null;
+                _hostChat.ShowActivated = activate;
+                _hostChat.Show();
+            }
+            else if (activate)
+            {
+                _hostChat.Activate();
+            }
+        }
+
         private void ShowSessionBar(string viewerName)
         {
             CloseSessionBar();
+            _hostViewerName = viewerName;
             _sessionBar = new HostSessionBar(viewerName);
+            _sessionBar.ChatRequested += () => ShowHostChat(true);
+            _sessionBar.PauseInputRequested += paused =>
+            {
+                if (_screenHost != null) _screenHost.SetInputPaused(paused);
+                SetStatus(paused ? "Paused the partner's mouse and keyboard." : "Gave the partner back mouse and keyboard control.");
+            };
+            _sessionBar.PermissionsChanged += (clipboard, files) =>
+            {
+                if (_screenHost != null) _screenHost.SetTransferPermissions(clipboard, files);
+                SetStatus("Partner may use: " + (clipboard ? "clipboard" : "no clipboard") + ", " + (files ? "file transfer" : "no file transfer") + ".");
+            };
             _sessionBar.StopRequested += async () =>
             {
                 if (_screenHost != null)
@@ -931,6 +1229,19 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             }
         }
 
+        /// <summary>Lets the user pick a .onelinkrec file (starting in Videos\OneLink Recordings) and plays it.</summary>
+        internal static void PickAndPlayRecording(Window owner)
+        {
+            string folder = SessionRecordingWriter.DefaultFolder();
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Open a OneLink recording",
+                Filter = "OneLink recordings (*.onelinkrec)|*.onelinkrec|All files (*.*)|*.*",
+                InitialDirectory = System.IO.Directory.Exists(folder) ? folder : Environment.GetFolderPath(Environment.SpecialFolder.MyVideos)
+            };
+            if (dlg.ShowDialog(owner) == true) RecordingPlayerWindow.TryOpen(owner, dlg.FileName);
+        }
+
         internal static void OpenFolder(string folder)
         {
             try
@@ -943,6 +1254,12 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
         private void CloseSessionBar()
         {
+            if (_privacy != null) { _privacy.Dispose(); _privacy = null; } // never outlive the session
+            if (_annotation != null) { _annotation.Close(); _annotation = null; }
+            if (_hostChat != null)
+            {
+                try { _hostChat.Panel.AddNotice("Session ended."); } catch { }
+            }
             if (_sessionBar != null)
             {
                 try { _sessionBar.Close(); } catch { }
@@ -966,7 +1283,9 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 _screenHost = null;
                 UpdateHostPills(false, "Stopped");
                 _hostToggleBtn.Content = "Start Sharing";
-                _hostStatusHint.Text = "Remote control sharing paused.";
+                _hostStatusHint.Text = UnattendedConfig.Exists()
+                    ? "PIN sharing paused. Unattended access stays on (your password still works)."
+                    : "Remote control sharing paused.";
                 SetStatus("Stopped remote control sharing.");
                 return;
             }
@@ -1061,9 +1380,10 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
                 return;
             }
 
-            if (!RemoteProtocol.IsValidPin(pin))
+            bool isPin = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.SessionPin;
+            if (isPin ? !RemoteProtocol.IsValidPin(pin) : pin.Length < RemoteProtocol.MinUnattendedPasswordLength)
             {
-                MessageBox.Show("Enter the 6-digit Session Password (PIN) shown on the remote PC.", "PIN Required", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Enter the 6-digit Session PIN shown on the remote PC, or its unattended access password.", "PIN Required", MessageBoxButton.OK, MessageBoxImage.Information);
                 _partnerPinInput.Focus();
                 return;
             }
@@ -1078,11 +1398,42 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 var viewer = new RemoteViewerWindow(
                     GetEffectiveRelayUrl(),
-                    AppVersion.FallbackRelayUrl,
+                    RelayHelper.FallbackFor(GetEffectiveRelayUrl()),
                     GetEffectiveRelaySecret(),
                     partnerId,
                     pin,
                     Environment.MachineName);
+                bool isPassword = RemoteProtocol.ClassifyCredential(pin) == CredentialKind.UnattendedPassword;
+                bool remember = isPassword && _rememberPasswordCheck.IsChecked == true;
+                DateTime? connectedAt = null;
+                string via = isPassword ? "password" : "pin";
+                string shownId = RemoteProtocol.FormatPartnerId(partnerId);
+                viewer.Closed += (s2, e2) =>
+                {
+                    if (connectedAt.HasValue)
+                        LogConnection("out", shownId, via, "ended", (int)(DateTime.UtcNow - connectedAt.Value).TotalSeconds);
+                };
+                viewer.Authenticated += remoteName =>
+                {
+                    if (!connectedAt.HasValue) LogConnection("out", shownId, via, "connected", 0);
+                    connectedAt = DateTime.UtcNow;
+                    AddressBookStore.RecordConnection(_addressBook, partnerId, remoteName, DateTime.UtcNow);
+                    _addressBookStore.Save(_addressBook);
+                    if (remember)
+                    {
+                        try { CredentialVault.SaveOneLinkPassword(partnerId, pin); }
+                        catch (Exception ex) { SetStatus("Could not remember the password: " + ex.Message); }
+                    }
+                    RefreshAddressBookUi();
+                };
+                viewer.MacAddressesReceived += macs =>
+                {
+                    AddressBookEntry known = AddressBookStore.Find(_addressBook, partnerId);
+                    if (known == null) return;
+                    known.MacAddresses = macs;
+                    _addressBookStore.Save(_addressBook);
+                    RefreshAddressBookUi();
+                };
                 viewer.Show();
                 SetStatus("Opened internet remote control session for " + RemoteProtocol.FormatPartnerId(partnerId) + ".");
             }
@@ -1090,6 +1441,273 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             {
                 MessageBox.Show("Could not open remote viewer:\n\n" + ex.Message, "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        // ------------------------------------------------------------------ connection history
+
+        private static void LogConnection(string direction, string peer, string via, string ev, int seconds)
+        {
+            ConnectionLog.Append(ConnectionLog.UserLogPath, new ConnectionLogEntry
+            {
+                Utc = DateTime.UtcNow,
+                Direction = direction,
+                Peer = peer,
+                Via = via,
+                Event = ev,
+                Seconds = seconds
+            });
+        }
+
+        private void ShowConnectionHistory()
+        {
+            var w = new Window
+            {
+                Title = "OneLink connection history",
+                Width = 560,
+                Height = 520,
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = UiTheme.BgCanvas
+            };
+            var stack = new StackPanel { Margin = new Thickness(18) };
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Sessions to and from this PC, newest first. Unattended sessions are recorded by the background helper, so they're listed even when OneLink was closed.",
+                Foreground = UiTheme.TextMuted,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            });
+            List<ConnectionLogEntry> entries = ConnectionLog.ReadAll(300);
+            if (entries.Count == 0)
+                stack.Children.Add(new TextBlock { Text = "No sessions yet.", Foreground = UiTheme.TextSecondary });
+            foreach (ConnectionLogEntry entry in entries)
+            {
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var when = new TextBlock
+                {
+                    Text = entry.Utc.ToLocalTime().ToString("d MMM HH:mm"),
+                    Foreground = UiTheme.TextMuted,
+                    FontSize = 12,
+                    Width = 96
+                };
+                DockPanel.SetDock(when, Dock.Left);
+                row.Children.Add(when);
+                bool alert = entry.Event == "wrong-credential" || entry.Event == "restart";
+                row.Children.Add(new TextBlock
+                {
+                    Text = (entry.Direction == "in" ? "⬇ " : "⬆ ") + entry.Describe(),
+                    Foreground = alert ? UiTheme.AccentAmberText : UiTheme.TextPrimary,
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                stack.Children.Add(row);
+            }
+            w.Content = new ScrollViewer { Content = stack, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            w.ShowDialog();
+        }
+
+        // ------------------------------------------------------------------ address book
+
+        private void RefreshAddressBookUi()
+        {
+            if (_addressBookPanel == null) return;
+            _addressBookPanel.Children.Clear();
+            _addressBookEmptyText.Visibility = _addressBook.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            foreach (AddressBookEntry entry in _addressBook)
+                _addressBookPanel.Children.Add(BuildAddressBookRow(entry));
+        }
+
+        private UIElement BuildAddressBookRow(AddressBookEntry entry)
+        {
+            bool hasPassword = !_smokeTestMode && CredentialVault.HasOneLinkPassword(entry.PartnerId);
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var star = UiTheme.CreateGhostButton(entry.Favorite ? "★" : "☆");
+            star.FontSize = 15;
+            star.Padding = new Thickness(6, 2, 6, 2);
+            star.Foreground = entry.Favorite ? UiTheme.AccentAmberText : UiTheme.TextMuted;
+            star.ToolTip = entry.Favorite ? "Remove from favorites" : "Add to favorites";
+            star.Click += (s, e) =>
+            {
+                entry.Favorite = !entry.Favorite;
+                AddressBookStore.Sort(_addressBook);
+                _addressBookStore.Save(_addressBook);
+                RefreshAddressBookUi();
+            };
+            Grid.SetColumn(star, 0);
+            grid.Children.Add(star);
+
+            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) };
+            text.Children.Add(new TextBlock
+            {
+                Text = entry.DisplayName,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiTheme.TextPrimary,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            string sub = entry.DisplayId;
+            if (entry.LastConnectedUtc > DateTime.MinValue) sub += "  ·  " + FormatLastUsed(entry.LastConnectedUtc);
+            if (hasPassword) sub += "  ·  password saved";
+            text.Children.Add(new TextBlock { Text = sub, FontSize = 11.5, Foreground = UiTheme.TextMuted });
+            Grid.SetColumn(text, 1);
+            grid.Children.Add(text);
+
+            var connect = UiTheme.CreateSecondaryButton("Connect");
+            connect.FontSize = 12;
+            connect.Padding = new Thickness(10, 4, 10, 4);
+            connect.Click += (s, e) => ConnectToAddressBookEntry(entry);
+            Grid.SetColumn(connect, 2);
+            grid.Children.Add(connect);
+
+            var more = UiTheme.CreateGhostButton("⋯");
+            more.FontSize = 14;
+            more.Padding = new Thickness(8, 2, 8, 2);
+            more.Margin = new Thickness(4, 0, 0, 0);
+            more.ToolTip = "Rename, forget password, remove";
+            var menu = new ContextMenu();
+            var rename = new MenuItem { Header = "Rename..." };
+            rename.Click += (s, e) => RenameAddressBookEntry(entry);
+            menu.Items.Add(rename);
+            if (hasPassword)
+            {
+                var forget = new MenuItem { Header = "Forget saved password" };
+                forget.Click += (s, e) =>
+                {
+                    CredentialVault.DeleteOneLinkPassword(entry.PartnerId);
+                    SetStatus("Forgot the saved password for " + entry.DisplayName + ".");
+                    RefreshAddressBookUi();
+                };
+                menu.Items.Add(forget);
+            }
+            if (entry.CanWake)
+            {
+                var wake = new MenuItem { Header = "Wake up (Wake-on-LAN)" };
+                wake.Click += (s, e) => WakeAddressBookEntry(entry);
+                menu.Items.Insert(0, wake);
+            }
+            var remove = new MenuItem { Header = "Remove from list" };
+            remove.Click += (s, e) =>
+            {
+                CredentialVault.DeleteOneLinkPassword(entry.PartnerId);
+                _addressBook.Remove(entry);
+                _addressBookStore.Save(_addressBook);
+                RefreshAddressBookUi();
+            };
+            menu.Items.Add(remove);
+            more.ContextMenu = menu;
+            more.Click += (s, e) => { menu.PlacementTarget = more; menu.IsOpen = true; };
+            Grid.SetColumn(more, 3);
+            grid.Children.Add(more);
+
+            var row = new Border
+            {
+                Background = UiTheme.BgInput,
+                BorderBrush = UiTheme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 6, 8, 6),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = grid,
+                ToolTip = "Double-click to connect"
+            };
+            row.MouseLeftButtonDown += (s, e) => { if (e.ClickCount == 2) ConnectToAddressBookEntry(entry); };
+            return row;
+        }
+
+        private static string FormatLastUsed(DateTime utc)
+        {
+            TimeSpan ago = DateTime.UtcNow - utc;
+            if (ago.TotalMinutes < 1) return "just now";
+            if (ago.TotalHours < 1) return (int)ago.TotalMinutes + " min ago";
+            if (ago.TotalDays < 1) return (int)ago.TotalHours + " h ago";
+            if (ago.TotalDays < 2) return "yesterday";
+            return utc.ToLocalTime().ToString("d MMM");
+        }
+
+        /// <summary>Fills in the ID (and a saved password). Connects at once when a password is saved.</summary>
+        private void ConnectToAddressBookEntry(AddressBookEntry entry)
+        {
+            _partnerIdInput.Text = entry.DisplayId;
+            string saved;
+            if (CredentialVault.TryGetOneLinkPassword(entry.PartnerId, out saved))
+            {
+                _partnerPinInput.Text = saved;
+                ConnectToPartner_Click(this, new RoutedEventArgs());
+                _partnerPinInput.Clear(); // don't leave the password on screen
+                return;
+            }
+            _partnerPinInput.Clear();
+            _partnerPinInput.Focus();
+            SetStatus("Enter the PIN or password for " + entry.DisplayName + ", then click Connect.");
+        }
+
+        private void RenameAddressBookEntry(AddressBookEntry entry)
+        {
+            string name = PromptForText("Rename computer", "Name for " + entry.DisplayId + ":", entry.DisplayName);
+            if (name == null) return;
+            AddressBookStore.Rename(entry, name);
+            _addressBookStore.Save(_addressBook);
+            RefreshAddressBookUi();
+        }
+
+        private void WakeAddressBookEntry(AddressBookEntry entry)
+        {
+            try
+            {
+                int sent = WakeOnLan.Send(entry.MacAddresses);
+                SetStatus(sent > 0
+                    ? "Sent a wake-up signal to " + entry.DisplayName + ". It works when that PC is on the same network as this one and has Wake-on-LAN turned on. Give it a minute, then connect."
+                    : "Could not send a wake-up signal (no usable network).");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Could not send a wake-up signal: " + ex.Message);
+            }
+        }
+
+        /// <summary>Small modal text prompt. Returns null when cancelled.</summary>
+        private string PromptForText(string title, string label, string initial)
+        {
+            var w = new Window
+            {
+                Title = title,
+                Width = 380,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                Background = UiTheme.BgCanvas,
+                ShowInTaskbar = false
+            };
+            var stack = new StackPanel { Margin = new Thickness(20) };
+            var box = UiTheme.CreateTextBox();
+            box.Text = initial ?? "";
+            box.MaxLength = AddressBookStore.MaxNameLength;
+            stack.Children.Add(UiTheme.WrapField(label, box));
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = UiTheme.CreateSecondaryButton("Cancel");
+            cancel.Padding = new Thickness(12, 6, 12, 6);
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            cancel.IsCancel = true;
+            var ok = UiTheme.CreatePrimaryButton("Save");
+            ok.Padding = new Thickness(12, 6, 12, 6);
+            ok.IsDefault = true;
+            string result = null;
+            ok.Click += (s, e) => { result = box.Text; w.Close(); };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(ok);
+            stack.Children.Add(buttons);
+            w.Content = stack;
+            w.Loaded += (s, e) => { box.Focus(); box.SelectAll(); };
+            w.ShowDialog();
+            return result;
         }
 
         // =========================================================================
@@ -1248,18 +1866,28 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             var stack = new StackPanel { MaxWidth = 820, HorizontalAlignment = HorizontalAlignment.Left };
 
-            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Both PCs connect outbound over encrypted WSS (port 443) — zero open firewall ports.");
+            var relayCard = UiTheme.CreateCard("Internet Relay Server", "Both PCs connect outbound over encrypted WSS (port 443), so no firewall ports need opening. OneLink's free relay is used unless you host your own.");
             var rStack = (StackPanel)relayCard.Child;
             var rGrid = new Grid();
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
             rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
 
-            _settingsRelayUrlBox = UiTheme.CreateTextBox(); _settingsRelayUrlBox.Text = GetEffectiveRelayUrl();
-            var ruWrap = UiTheme.WrapField("Relay URL (wss://...)", _settingsRelayUrlBox); Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
-            _settingsRelaySecretBox = UiTheme.CreateTextBox(); _settingsRelaySecretBox.Text = GetEffectiveRelaySecret();
+            _settingsRelayUrlBox = UiTheme.CreateTextBox(); _settingsRelayUrlBox.Text = GetSavedRelayUrl();
+            _settingsRelayUrlBox.TextChanged += (s, e) =>
+            {
+                // Pasting a relay setup code into the URL box fills in the URL and the secret.
+                string t = (_settingsRelayUrlBox.Text ?? "").Trim();
+                if (t.StartsWith(RelayHelper.SetupCodePrefix, StringComparison.OrdinalIgnoreCase)) ApplyRelaySetupCode(t);
+            };
+            var ruWrap = UiTheme.WrapField("Relay URL (wss://...) or setup code", _settingsRelayUrlBox); Grid.SetColumn(ruWrap, 0); rGrid.Children.Add(ruWrap);
+            _settingsRelaySecretBox = UiTheme.CreateTextBox(); _settingsRelaySecretBox.Text = GetSavedRelaySecret();
             var rsWrap = UiTheme.WrapField("Optional Relay Secret", _settingsRelaySecretBox); Grid.SetColumn(rsWrap, 2); rGrid.Children.Add(rsWrap);
             rStack.Children.Add(rGrid);
+
+            _relayModeText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+            rStack.Children.Add(_relayModeText);
+            UpdateRelayModeText();
 
             _autoStartShareCheck = UiTheme.CreateCheckBox("Automatically connect to the internet relay when the app starts");
             _autoStartShareCheck.IsChecked = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
@@ -1268,10 +1896,52 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
 
             var rActions = new StackPanel { Orientation = Orientation.Horizontal };
             var saveRelayBtn = UiTheme.CreatePrimaryButton("Save & Reconnect"); saveRelayBtn.Click += SaveRelaySettings_Click; rActions.Children.Add(saveRelayBtn);
-            _relaySettingsStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+            var checkRelayBtn = UiTheme.CreateSecondaryButton("Check Relay"); checkRelayBtn.Margin = new Thickness(8, 0, 0, 0);
+            checkRelayBtn.Click += CheckRelay_Click; rActions.Children.Add(checkRelayBtn);
+            var builtInRelayBtn = UiTheme.CreateSecondaryButton("Use OneLink's Relay"); builtInRelayBtn.Margin = new Thickness(8, 0, 0, 0);
+            builtInRelayBtn.Click += (s, e) =>
+            {
+                _settingsRelayUrlBox.Text = AppVersion.DefaultRelayUrl;
+                _settingsRelaySecretBox.Text = AppVersion.DefaultRelaySecret;
+                SetRelayStatus("Press Save & Reconnect to switch back to OneLink's free relay.", UiTheme.TextMuted);
+            };
+            rActions.Children.Add(builtInRelayBtn);
+            _relaySettingsStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 0, 0, 0), MaxWidth = 300 };
             rActions.Children.Add(_relaySettingsStatusText);
             rStack.Children.Add(rActions);
+
+            var selfHost = new TextBlock { FontSize = 12, Foreground = UiTheme.TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 16, 0, 6),
+                Text = "Every PC that connects to another must use the same relay. To host one on this PC, use the card below. For a server or VPS (Linux installer, Docker, Render, OneLinkRelay.exe), see the guide." };
+            rStack.Children.Add(selfHost);
+            var shareActions = new StackPanel { Orientation = Orientation.Horizontal };
+            var guideBtn = UiTheme.CreateGhostButton("Self-Hosting Guide");
+            guideBtn.Click += (s, e) => { try { Process.Start(new ProcessStartInfo(AppVersion.SelfHostingGuideUrl) { UseShellExecute = true }); } catch { } };
+            shareActions.Children.Add(guideBtn);
+            var copyCodeBtn = UiTheme.CreateGhostButton("Copy Setup Code"); copyCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+            copyCodeBtn.Click += (s, e) =>
+            {
+                string err;
+                string norm = RelayHelper.NormalizeAndValidateRelayUrl(_settingsRelayUrlBox.Text, out err);
+                if (err != null) { MessageBox.Show(err, "Invalid Relay URL", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+                if (SafeClipboard.TrySetText(RelayHelper.BuildSetupCode(norm, _settingsRelaySecretBox.Text), this))
+                    SetRelayStatus("Setup code copied. On the other PC, paste it into the Relay URL box and press Save & Reconnect.", UiTheme.AccentGreenText);
+            };
+            shareActions.Children.Add(copyCodeBtn);
+            var pasteCodeBtn = UiTheme.CreateGhostButton("Paste Setup Code"); pasteCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+            pasteCodeBtn.Click += (s, e) =>
+            {
+                string text;
+                if (!SafeClipboard.TryGetText(out text) || string.IsNullOrWhiteSpace(text))
+                {
+                    SetRelayStatus("The clipboard is empty. Copy the setup code first.", UiTheme.AccentAmberText);
+                    return;
+                }
+                ApplyRelaySetupCode(text);
+            };
+            shareActions.Children.Add(pasteCodeBtn);
+            rStack.Children.Add(shareActions);
             stack.Children.Add(relayCard);
+            stack.Children.Add(BuildHostRelayCard());
 
             var updCard = UiTheme.CreateCard("App Updates (Current: v" + AppVersion.Current + ")", "Checks GitHub Releases over HTTPS + TLS 1.2 and verifies SHA-256 before updating.");
             var uStack = (StackPanel)updCard.Child;
@@ -1337,18 +2007,101 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             tb.Text = text;
         }
 
+        /// <summary>The relay this PC uses: the one hosted in this app while it runs, otherwise the one in Settings.</summary>
         private string GetEffectiveRelayUrl()
+        {
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+                return RelayHosting.BuildRelayUrl("127.0.0.1", _hostedRelay.Port, _hostedRelayPin);
+            return GetSavedRelayUrl();
+        }
+
+        private string GetEffectiveRelaySecret()
+        {
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+                return _settings.SelfHostSecret ?? "";
+            return GetSavedRelaySecret();
+        }
+
+        /// <summary>
+        /// How to show a relay to the user: its host name, or while this PC hosts the relay, the public address other
+        /// PCs use (connecting to 127.0.0.1 is only this PC's own way in).
+        /// </summary>
+        private string RelayDisplayName(string relayUrl)
+        {
+            Uri u;
+            if (!Uri.TryCreate(RelayHelper.StripPin(relayUrl ?? ""), UriKind.Absolute, out u)) return relayUrl ?? "";
+            if (_hostedRelay != null && u.IsLoopback)
+            {
+                Uri pub;
+                if (_hostedRelayPublicUrl != null && Uri.TryCreate(RelayHelper.StripPin(_hostedRelayPublicUrl), UriKind.Absolute, out pub))
+                    return pub.IsDefaultPort ? pub.Host : pub.Host + ":" + pub.Port;
+                return "relay on this PC";
+            }
+            return u.Host;
+        }
+
+        private string GetSavedRelayUrl()
         {
             if (_settings != null && !string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
                 return _settings.RelayServerUrl.Trim();
             return (AppVersion.DefaultRelayUrl ?? "").Trim();
         }
 
-        private string GetEffectiveRelaySecret()
+        private string GetSavedRelaySecret()
         {
             if (_settings != null && !string.IsNullOrWhiteSpace(_settings.RelaySecret))
                 return _settings.RelaySecret.Trim();
             return (AppVersion.DefaultRelaySecret ?? "").Trim();
+        }
+
+        private void SetRelayStatus(string text, Brush color)
+        {
+            _relaySettingsStatusText.Text = text;
+            _relaySettingsStatusText.Foreground = color;
+        }
+
+        private void UpdateRelayModeText()
+        {
+            if (_relayModeText == null) return;
+            string url = GetEffectiveRelayUrl();
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+            {
+                _relayModeText.Text = "This PC hosts its own relay (see below) and uses it. The relay above is used again when you stop hosting.";
+                return;
+            }
+            _relayModeText.Text = RelayHelper.IsBuiltInRelay(url)
+                ? "Using OneLink's free relay."
+                : "Using your own relay. Only PCs set to this relay (and its secret) can connect to this PC.";
+        }
+
+        private void ApplyRelaySetupCode(string code)
+        {
+            string url, secret, err;
+            if (!RelayHelper.TryParseSetupCode(code, out url, out secret, out err))
+            {
+                SetRelayStatus(err, UiTheme.AccentAmberText);
+                return;
+            }
+            _settingsRelayUrlBox.Text = url;
+            _settingsRelaySecretBox.Text = secret;
+            SetRelayStatus("Setup code read. Press Save & Reconnect to use this relay.", UiTheme.AccentGreenText);
+        }
+
+        private async void CheckRelay_Click(object sender, RoutedEventArgs e)
+        {
+            var btn = sender as Button;
+            if (btn != null) btn.IsEnabled = false;
+            SetRelayStatus("Checking...", UiTheme.TextMuted);
+            try
+            {
+                string problem = await RelayHelper.CheckRelayAsync(_settingsRelayUrlBox.Text, (_settingsRelaySecretBox.Text ?? "").Trim());
+                if (problem == null) SetRelayStatus("The relay works and accepts the secret.", UiTheme.AccentGreenText);
+                else SetRelayStatus(problem, UiTheme.AccentAmberText);
+            }
+            finally
+            {
+                if (btn != null) btn.IsEnabled = true;
+            }
         }
 
         private async void SaveRelaySettings_Click(object sender, RoutedEventArgs e)
@@ -1367,23 +2120,264 @@ Write-Host ""Current User: $env:USERDOMAIN\$env:USERNAME""";
             _settings.RelaySecret = (_settingsRelaySecretBox.Text ?? "").Trim();
             _settings.AutoStartInternetShare = _autoStartShareCheck.IsChecked == true;
             _settingsStore.Save(_settings);
+            UpdateRelayModeText();
 
-            StopHostAutoLoop();
-            CloseSessionBar();
-            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+            if (_hostedRelay != null && _hostedRelay.IsRunning)
+            {
+                SetRelayStatus("Saved. This PC keeps using the relay it hosts until you stop hosting.", UiTheme.TextMuted);
+                return;
+            }
 
             if (!string.IsNullOrWhiteSpace(_settings.RelayServerUrl))
             {
-                bool ok = await TryStartScreenHostAsync(true);
-                _relaySettingsStatusText.Text = ok ? "Connected to " + _settings.RelayServerUrl : "Saved (relay offline)";
+                bool ok = await ReconnectHostAsync(true);
+                _relaySettingsStatusText.Text = ok ? "Connected to " + RelayHelper.StripPin(_settings.RelayServerUrl) : "Saved (relay offline)";
                 _relaySettingsStatusText.Foreground = ok ? UiTheme.AccentGreenText : UiTheme.AccentAmberText;
-                if (ok && _settings.AutoStartInternetShare == true) StartHostAutoLoop();
             }
             else
             {
+                StopHostAutoLoop();
+                CloseSessionBar();
+                if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
                 _relaySettingsStatusText.Text = "Relay URL cleared.";
                 _relaySettingsStatusText.Foreground = UiTheme.TextMuted;
             }
+        }
+
+        // ---- HOST A RELAY ON THIS PC ----
+
+        private UIElement BuildHostRelayCard()
+        {
+            var card = UiTheme.CreateCard("Host a Relay on This PC",
+                "Run your own relay right here, with no server to rent. OneLink opens Windows Firewall for it and asks your router to forward the port when it can.");
+            var st = (StackPanel)card.Child;
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+            _hostRelayPortBox = UiTheme.CreateTextBox();
+            _hostRelayPortBox.Text = (_settings.SelfHostPort ?? RelayHosting.DefaultPort).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var pWrap = UiTheme.WrapField("Port", _hostRelayPortBox); Grid.SetColumn(pWrap, 0); grid.Children.Add(pWrap);
+            _hostRelayAddressBox = UiTheme.CreateTextBox();
+            _hostRelayAddressBox.Text = _settings.SelfHostAddress ?? "";
+            var aWrap = UiTheme.WrapField("Internet address (optional, e.g. a dynamic DNS name; blank = automatic)", _hostRelayAddressBox);
+            Grid.SetColumn(aWrap, 2); grid.Children.Add(aWrap);
+            st.Children.Add(grid);
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
+            _hostRelayBtn = UiTheme.CreatePrimaryButton("Start Hosting");
+            _hostRelayBtn.Click += async (s, e) =>
+            {
+                if (_hostedRelay != null) await StopHostedRelayAsync();
+                else await StartHostedRelayAsync(true);
+            };
+            actions.Children.Add(_hostRelayBtn);
+            _hostRelayCopyBtn = UiTheme.CreateSecondaryButton("Copy Setup Code for Other PCs");
+            _hostRelayCopyBtn.Margin = new Thickness(8, 0, 0, 0);
+            _hostRelayCopyBtn.IsEnabled = false;
+            _hostRelayCopyBtn.Click += (s, e) =>
+            {
+                if (_hostedRelayPublicUrl == null)
+                {
+                    MessageBox.Show("OneLink couldn't find this PC's internet address. Type it (or a dynamic DNS name) in the Internet address box, then stop and start hosting.",
+                        "Internet Address Needed", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                if (SafeClipboard.TrySetText(RelayHelper.BuildSetupCode(_hostedRelayPublicUrl, _settings.SelfHostSecret), this))
+                    SetStatus("Setup code copied. On the other PC: Settings > Paste Setup Code > Save & Reconnect.");
+            };
+            actions.Children.Add(_hostRelayCopyBtn);
+            st.Children.Add(actions);
+
+            _hostRelayStatusText = new TextBlock { FontSize = 12, Foreground = UiTheme.TextMuted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
+                Text = "The relay runs while OneLink is open and starts again with OneLink until you stop it." };
+            st.Children.Add(_hostRelayStatusText);
+            return card;
+        }
+
+        private void UpdateHostRelayUi()
+        {
+            if (_hostRelayBtn == null) return;
+            bool running = _hostedRelay != null;
+            _hostRelayBtn.Content = running ? "Stop Hosting" : "Start Hosting";
+            _hostRelayBtn.IsEnabled = !_hostRelayBusy;
+            _hostRelayCopyBtn.IsEnabled = running && !_hostRelayBusy;
+            _hostRelayPortBox.IsEnabled = !running && !_hostRelayBusy;
+            _hostRelayAddressBox.IsEnabled = !running && !_hostRelayBusy;
+        }
+
+        private void SetHostRelayStatus(string text, Brush color)
+        {
+            if (_hostRelayStatusText == null) return;
+            _hostRelayStatusText.Text = text;
+            _hostRelayStatusText.Foreground = color;
+        }
+
+        /// <summary>
+        /// Starts the relay in this app: certificate, firewall rule (UAC prompt only when the user pressed the button),
+        /// listening socket, router port forwarding, then moves this PC's own sharing onto it.
+        /// </summary>
+        private async Task StartHostedRelayAsync(bool userInitiated)
+        {
+            if (_hostRelayBusy || _hostedRelay != null) return;
+            int port;
+            string portText = _hostRelayPortBox != null ? _hostRelayPortBox.Text : (_settings.SelfHostPort ?? RelayHosting.DefaultPort).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!int.TryParse((portText ?? "").Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) || port < 1 || port > 65535)
+            {
+                if (userInitiated) MessageBox.Show("Enter a port number from 1 to 65535 (443 works best).", "Invalid Port", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            string addressText = _hostRelayAddressBox != null ? _hostRelayAddressBox.Text : _settings.SelfHostAddress;
+            string address = null;
+            if (!string.IsNullOrWhiteSpace(addressText))
+            {
+                address = RelayHosting.NormalizePublicAddress(addressText);
+                if (address == null)
+                {
+                    if (userInitiated) MessageBox.Show("Enter just a host name or IP address, like myhome.duckdns.org, or leave it blank.", "Invalid Address", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
+            _hostRelayBusy = true;
+            UpdateHostRelayUi();
+            try
+            {
+                _settings.SelfHostPort = port;
+                _settings.SelfHostAddress = address ?? "";
+                if (string.IsNullOrEmpty(_settings.SelfHostSecret)) _settings.SelfHostSecret = RelayHosting.GenerateSecret();
+                _settingsStore.Save(_settings);
+                string secret = _settings.SelfHostSecret;
+
+                SetHostRelayStatus("Starting the relay...", UiTheme.TextMuted);
+                System.Security.Cryptography.X509Certificates.X509Certificate2 cert;
+                try { cert = await Task.Run(() => RelayHosting.GetOrCreateCertificate()); }
+                catch (Exception ex)
+                {
+                    SetHostRelayStatus("Could not create the relay's certificate: " + ex.Message, UiTheme.AccentAmberText);
+                    return;
+                }
+
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                string firewallNote;
+                if (await Task.Run(() => RelayHosting.FirewallRuleExists(port, exe)))
+                {
+                    firewallNote = "Windows Firewall: allowed.";
+                }
+                else if (userInitiated)
+                {
+                    SetHostRelayStatus("Allowing OneLink through Windows Firewall (Windows asks for permission)...", UiTheme.TextMuted);
+                    string fwErr = await HostServiceManager.RequestRelayFirewallAsync(port);
+                    firewallNote = fwErr == null ? "Windows Firewall: allowed."
+                        : "Windows Firewall: not changed (" + fwErr.TrimEnd('.') + "). If Windows asks whether to allow OneLink, choose Allow.";
+                }
+                else
+                {
+                    firewallNote = "Windows Firewall has no rule for the relay yet: press Stop Hosting, then Start Hosting, to add it.";
+                }
+
+                var server = new EmbeddedRelayServer(new EmbeddedRelayOptions { Port = port, Secret = secret, Certificate = cert });
+                try { server.Start(); }
+                catch (System.Net.Sockets.SocketException ex)
+                {
+                    string why = ex.SocketErrorCode == System.Net.Sockets.SocketError.AddressAlreadyInUse
+                        ? "Port " + port + " is already used by another program. Try another port, such as 29473."
+                        : "Could not listen on port " + port + " (" + ex.Message + ").";
+                    SetHostRelayStatus(why, UiTheme.AccentAmberText);
+                    return;
+                }
+                _hostedRelay = server;
+                _hostedRelayPin = RelayHelper.CertificatePin(cert);
+                _settings.SelfHostRelay = true;
+                _settingsStore.Save(_settings);
+                UpdateHostRelayUi();
+
+                SetHostRelayStatus("Relay running. Setting up router port forwarding...", UiTheme.TextMuted);
+                RelayHosting.PortForwardResult fwd = await Task.Run(() => RelayHosting.TryForwardPort(port));
+                string publicIp = fwd.PublicAddress;
+                if (address == null && publicIp == null) publicIp = await Task.Run(() => RelayHosting.LookUpPublicIPv4());
+                string shownAddress = address ?? publicIp;
+                // Other PCs use the router's port, which differs from the relay's when the router wouldn't forward that one.
+                int publicPort = fwd.Forwarded ? fwd.ExternalPort : port;
+                _hostedRelayExternalPort = fwd.Forwarded ? fwd.ExternalPort : 0;
+                _hostedRelayPublicUrl = shownAddress != null ? RelayHosting.BuildRelayUrl(shownAddress, publicPort, _hostedRelayPin) : null;
+
+                string lan = RelayHosting.GetLanIPv4() ?? "this PC";
+                string routerNote = fwd.Forwarded
+                    ? (publicPort == port ? "Router: port " + port + " forwarded automatically."
+                                          : "Router: port " + port + " is taken on your router, so it forwards port " + publicPort + " to this relay instead.") +
+                      (fwd.Problem != null ? " " + fwd.Problem : "")
+                    : "Router: " + (fwd.Problem ?? "automatic port forwarding didn't work.") + " In your router's settings, forward TCP port " + port + " to " + lan + ".";
+                string addrNote = _hostedRelayPublicUrl != null
+                    ? "Other PCs reach it at " + RelayHelper.StripPin(_hostedRelayPublicUrl).Replace("/ws", "") + ". Press Copy Setup Code and send it to them."
+                    : "OneLink couldn't find this PC's internet address. Type it in the Internet address box.";
+                bool allGood = fwd.Forwarded && fwd.Problem == null && _hostedRelayPublicUrl != null && firewallNote == "Windows Firewall: allowed.";
+                SetHostRelayStatus("Relay running on port " + port + ".\n" + firewallNote + "\n" + routerNote + "\n" + addrNote,
+                    allGood ? UiTheme.AccentGreenText : UiTheme.AccentAmberText);
+
+                UpdateRelayModeText();
+                await ReconnectHostAsync(false);
+            }
+            finally
+            {
+                _hostRelayBusy = false;
+                UpdateHostRelayUi();
+            }
+        }
+
+        private async Task StopHostedRelayAsync()
+        {
+            if (_hostRelayBusy || _hostedRelay == null) return;
+            _hostRelayBusy = true;
+            UpdateHostRelayUi();
+            try
+            {
+                int forwarded = _hostedRelayExternalPort;
+                _hostedRelay.Dispose();
+                _hostedRelay = null;
+                _hostedRelayPublicUrl = null;
+                _settings.SelfHostRelay = false;
+                _settingsStore.Save(_settings);
+                SetHostRelayStatus("Relay stopped. This PC uses the relay above again.", UiTheme.TextMuted);
+                UpdateRelayModeText();
+                if (forwarded > 0) await Task.Run(() => RelayHosting.TryRemovePortForward(forwarded));
+                _hostedRelayExternalPort = 0;
+                await ReconnectHostAsync(false);
+            }
+            finally
+            {
+                _hostRelayBusy = false;
+                UpdateHostRelayUi();
+            }
+        }
+
+        /// <summary>Drops this PC's current relay connection and connects again to the effective relay.</summary>
+        private async Task<bool> ReconnectHostAsync(bool userInitiated)
+        {
+            bool wasSharing = _screenHost != null && _screenHost.IsRunning;
+            StopHostAutoLoop();
+            CloseSessionBar();
+            if (_screenHost != null) { _screenHost.Dispose(); _screenHost = null; }
+            if (string.IsNullOrWhiteSpace(GetEffectiveRelayUrl())) return false;
+            bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
+            if (userInitiated)
+            {
+                bool ok = await TryStartScreenHostAsync(true);
+                if (ok && autoShare) StartHostAutoLoop();
+                return ok;
+            }
+            // The auto loop connects now and keeps retrying, so sharing survives a relay that is still starting.
+            if (wasSharing || autoShare) StartHostAutoLoop();
+            return true;
+        }
+
+        private async Task StartupWithHostedRelayAsync()
+        {
+            await StartHostedRelayAsync(false);
+            if (_hostedRelay != null) return; // StartHostedRelayAsync reconnected sharing to it
+            bool autoShare = !_settings.AutoStartInternetShare.HasValue || _settings.AutoStartInternetShare.Value;
+            if (autoShare && !string.IsNullOrWhiteSpace(GetEffectiveRelayUrl())) StartHostAutoLoop();
         }
 
         private void LaunchQuickAssist()

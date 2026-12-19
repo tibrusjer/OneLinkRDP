@@ -15,6 +15,11 @@ namespace SecureRdpManager
         public event Action StopRequested;
         public event Action SendFileRequested;
         public event Action OpenReceivedFolderRequested;
+        public event Action ChatRequested;
+        /// <summary>Argument: true = pause the viewer's mouse and keyboard, false = give control back.</summary>
+        public event Action<bool> PauseInputRequested;
+        /// <summary>(clipboard allowed, files allowed)</summary>
+        public event Action<bool, bool> PermissionsChanged;
 
         private readonly TextBlock _transferText;
 
@@ -62,6 +67,54 @@ namespace SecureRdpManager
             };
             row.Children.Add(sendBtn);
 
+            var chatBtn = UiTheme.CreateSecondaryButton("Chat");
+            chatBtn.Padding = new Thickness(10, 4, 10, 4);
+            chatBtn.FontSize = 11.5;
+            chatBtn.Margin = new Thickness(0, 0, 6, 0);
+            chatBtn.ToolTip = "Chat with the person controlling this PC";
+            chatBtn.Click += (s, e) =>
+            {
+                var h = ChatRequested;
+                if (h != null) h();
+            };
+            row.Children.Add(chatBtn);
+
+            var pauseBtn = UiTheme.CreateSecondaryButton("Pause control");
+            pauseBtn.Padding = new Thickness(10, 4, 10, 4);
+            pauseBtn.FontSize = 11.5;
+            pauseBtn.Margin = new Thickness(0, 0, 6, 0);
+            pauseBtn.ToolTip = "Stop the partner's mouse and keyboard for now. They can still see the screen.";
+            bool paused = false;
+            pauseBtn.Click += (s, e) =>
+            {
+                paused = !paused;
+                pauseBtn.Content = paused ? "Resume control" : "Pause control";
+                var h = PauseInputRequested;
+                if (h != null) h(paused);
+            };
+            row.Children.Add(pauseBtn);
+
+            var allowMenu = new ContextMenu();
+            var clipItem = new MenuItem { Header = "Shared clipboard", IsCheckable = true, IsChecked = true };
+            var filesItem = new MenuItem { Header = "File transfer", IsCheckable = true, IsChecked = true };
+            RoutedEventHandler permChanged = (s, e) =>
+            {
+                var h = PermissionsChanged;
+                if (h != null) h(clipItem.IsChecked, filesItem.IsChecked);
+            };
+            clipItem.Click += permChanged;
+            filesItem.Click += permChanged;
+            allowMenu.Items.Add(clipItem);
+            allowMenu.Items.Add(filesItem);
+            var allowBtn = UiTheme.CreateSecondaryButton("Allow \u25BE");
+            allowBtn.Padding = new Thickness(10, 4, 10, 4);
+            allowBtn.FontSize = 11.5;
+            allowBtn.Margin = new Thickness(0, 0, 6, 0);
+            allowBtn.ToolTip = "Choose what the partner may use in this session";
+            allowBtn.ContextMenu = allowMenu;
+            allowBtn.Click += (s, e) => { allowMenu.PlacementTarget = allowBtn; allowMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; allowMenu.IsOpen = true; };
+            row.Children.Add(allowBtn);
+
             var stopBtn = UiTheme.CreateDangerButton("Stop Session");
             stopBtn.Padding = new Thickness(10, 4, 10, 4);
             stopBtn.FontSize = 11.5;
@@ -103,6 +156,28 @@ namespace SecureRdpManager
         }
 
         /// <summary>Shows a one-line file transfer status under the buttons (null hides it).</summary>
+        /// <summary>Shows or hides "Being recorded by the partner" under the buttons.</summary>
+        public void SetRecording(bool on)
+        {
+            if (_recordingText == null)
+            {
+                _recordingText = new TextBlock
+                {
+                    Text = "\u25CF  The partner is recording this session",
+                    Foreground = UiTheme.AccentRedText,
+                    FontFamily = new FontFamily("Segoe UI"),
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(0, 4, 0, 0)
+                };
+                var stack = _transferText.Parent as Panel;
+                if (stack != null) stack.Children.Add(_recordingText);
+            }
+            _recordingText.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private TextBlock _recordingText;
+
         public void SetTransferStatus(string text)
         {
             _transferText.Text = text ?? "";
