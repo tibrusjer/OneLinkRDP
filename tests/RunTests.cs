@@ -1007,6 +1007,9 @@ public static class TestRunner
                 Assert(unpinned != null, "Self-signed relay certificate refused without a pin");
                 string wrongPin = RelayHelper.CheckRelayAsync("wss://127.0.0.1:" + relay.Port + "#sha256=" + new string('0', 64), secret).GetAwaiter().GetResult();
                 Assert(wrongPin != null, "Self-signed relay certificate refused with the wrong pin");
+                Assert(RelayHosting.ProbeRelayHealth("127.0.0.1", relay.Port, realPin, 5000), "Port probe reaches the hosted relay with its pin");
+                Assert(!RelayHosting.ProbeRelayHealth("127.0.0.1", relay.Port, new string('1', 64), 5000), "Port probe refuses a relay with another certificate");
+                Assert(!RelayHosting.ProbeRelayHealth("127.0.0.1", 1, realPin, 2000), "Port probe fails on a closed port");
                 url = RelayHosting.BuildRelayUrl("127.0.0.1", relay.Port, realPin);
             }
             else
