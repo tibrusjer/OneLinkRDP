@@ -1716,12 +1716,40 @@ namespace SecureRdpManager
         {
             if (sent || sinceImage.ElapsedMilliseconds < 5000) return;
             sent = true;
-            string why = string.IsNullOrWhiteSpace(problem) ? "" : " (" + problem.Trim().TrimEnd('.') + ")";
-            string notice = "The partner PC can't capture its screen right now" + why + ". If Windows Remote Desktop was used on it, " +
-                "its own screen is disconnected: sign in at that PC, or use Ctrl+Alt+Del. A PC without a monitor needs a virtual screen (More > Add a virtual screen), a monitor turned on, or a dummy display plug.";
+            string notice;
+            if (IsInDetachedSession())
+            {
+                // The usual case on a server: OneLink was opened through Windows Remote Desktop, which was then
+                // closed. Windows draws nothing for that session, so no program in it can capture a picture.
+                notice = "The partner PC can't capture its screen: OneLink there runs in a Windows Remote Desktop session, and Windows doesn't draw " +
+                    "that session once Remote Desktop is closed. Fix it once on that PC: Unattended access > Set up. Then connect with that password " +
+                    "and you see the PC's own screen (its sign-in screen if nobody is signed in there).";
+                RaiseStatus("No screen picture to send: this Windows session isn't on the PC's screen (Remote Desktop). Set up unattended access to fix it.");
+            }
+            else
+            {
+                string why = string.IsNullOrWhiteSpace(problem) ? "" : " (" + problem.Trim().TrimEnd('.') + ")";
+                notice = "The partner PC can't capture its screen right now" + why + ". If it has no monitor, add a virtual screen " +
+                    "(More > Add a virtual screen, or Settings > Virtual Screen on that PC), turn a monitor on, or use a dummy display plug.";
+                RaiseStatus("No screen picture to send" + why + ".");
+            }
             try { SendEncryptedAsync(RemotePacketType.HostNotice, Encoding.UTF8.GetBytes(notice), token).GetAwaiter().GetResult(); }
             catch { }
-            RaiseStatus("No screen picture to send" + why + ".");
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern uint WTSGetActiveConsoleSessionId();
+
+        /// <summary>True when this process runs in a Windows session that isn't the one on the PC's own screen.</summary>
+        internal static bool IsInDetachedSession()
+        {
+            try
+            {
+                if (Environment.OSVersion.Platform != PlatformID.Win32NT) return false;
+                uint console = WTSGetActiveConsoleSessionId();
+                return console != 0xFFFFFFFF && console != (uint)System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            }
+            catch { return false; }
         }
 
         private static bool WaitCancelled(CancellationToken token, int ms)
